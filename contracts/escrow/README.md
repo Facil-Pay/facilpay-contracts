@@ -1294,6 +1294,30 @@ On release the payout is split across the configured beneficiaries proportionall
 
 ---
 
+## Merchant Assignment (issue #997)
+
+The merchant side of an escrow can be assigned to a new merchant (for example when the merchant sells its business). The assignment is two-step and needs the customer's consent.
+
+| Function | Parameters | Returns | Who may call | Required state |
+| --- | --- | --- | --- | --- |
+| `assign_escrow_merchant` | `merchant: Address`, `escrow_id: u64`, `new_merchant: Address` | `Result<(), Error>` | The escrow's current merchant | Escrow is not `Disputed` or `Resolved` |
+| `accept_merchant_assignment` | `customer: Address`, `escrow_id: u64` | `Result<(), Error>` | The escrow's customer | A pending assignment exists; escrow is not `Disputed` or `Resolved` |
+
+- `assign_escrow_merchant` stores a pending assignment for the escrow. It does not change `escrow.merchant`. A new proposal replaces any pending one.
+- `accept_merchant_assignment` completes the transfer: `escrow.merchant` becomes `new_merchant`, the transfer is appended to `get_transfer_history(escrow_id)` with `authorised_by` set to the customer, and the pending assignment is removed.
+- If the escrow's merchant changes (for example through `transfer_escrow_beneficiary`) after a proposal was made, the proposal is stale. `accept_merchant_assignment` discards it and returns `ActionError::MerchantAssignmentNotFound`.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | `assign_escrow_merchant`: caller is not the current merchant; `accept_merchant_assignment`: caller is not the customer |
+| `ActionError::TransferNotAllowed` | `305` | Escrow is `Disputed` or `Resolved` |
+| `ActionError::SameBeneficiary` | `306` | `assign_escrow_merchant`: `new_merchant` is the current merchant |
+| `ActionError::MerchantAssignmentNotFound` | `349` | `accept_merchant_assignment`: no pending assignment, or the proposal is stale |
+
+| Event | Topic | Payload fields | Fires when |
+| --- | --- | --- | --- |
+| `BeneficiaryTransferred` | `beneficiary_transferred` | `escrow_id`, `old_merchant`, `new_merchant` | `accept_merchant_assignment` succeeds |
+
 ## Multi-Party and Multi-Token Escrows
 
 Two escrow variants exist alongside the standard single-customer/single-merchant/single-token `Escrow`: a **multi-party** escrow that splits one token's payout across several participants once a weighted quorum approves, and a **multi-token** escrow that locks several different tokens under one agreement for a single customer/merchant pair.

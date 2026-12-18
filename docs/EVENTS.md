@@ -83,7 +83,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `AnalyticsReset` | `analytics_reset` | `reset_by: Address`<br>`reset_at: u64` | `reset_analytics` |
 | `AppealExpired` | `appeal_expired` | `appeal_id: u64`<br>`escrow_id: u64`<br>`upheld_in_favor_of: Address`<br>`expired_at: u64` | `expire_appeal` |
 | `AppealResolved` | `appeal_resolved` | `appeal_id: u64`<br>`escrow_id: u64`<br>`in_favor_of: Address`<br>`resolved_at: u64` | `resolve_appeal` |
-| `BeneficiaryTransferred` | `beneficiary_transferred` | `escrow_id: u64`<br>`old_merchant: Address`<br>`new_merchant: Address` | `transfer_beneficiary`, `transfer_escrow_beneficiary` |
+| `BeneficiaryTransferred` | `beneficiary_transferred` | `escrow_id: u64`<br>`old_merchant: Address`<br>`new_merchant: Address` | `transfer_beneficiary`, `transfer_escrow_beneficiary`, `accept_merchant_assignment` |
 | `CancelledWithinCoolingOff` | `cancelled_within_cooling_off` | `escrow_id: u64`<br>`customer: Address`<br>`amount: i128` | `cancel_within_cooling_off` |
 | `CollateralDeposited` | `collateral_deposited` | `escrow_id: u64`<br>`party: Address`<br>`amount: i128` | `dispute_escrow`, `dispute_escrow_with_reason` |
 | `CollateralForfeited` | `collateral_forfeited` | `escrow_id: u64`<br>`party: Address`<br>`amount: i128` | `resolve_appeal`, `internal_resolve_dispute` (internal, used by `auto_resolve_with_oracle`, `execute_queued_action`, `resolve_dispute`) |

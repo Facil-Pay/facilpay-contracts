@@ -122,6 +122,8 @@ pub enum ParticipantKey {
     AccumulatedFees(Address),
     BeneficiaryTransferHistory(u64, u64),
     BeneficiaryTransferCount(u64),
+    // Issue #997: pending merchant-side assignment (escrow_id) -> (from, to)
+    PendingMerchantAssignment(u64),
 }
 
 #[derive(Clone)]
@@ -337,6 +339,8 @@ pub enum ActionError {
     MaxNotesPerEscrowReached = 347,
     // Issue #885: absolute fee cap
     InvalidMaxFee = 348,
+    // Issue #997: merchant-side escrow assignment
+    MerchantAssignmentNotFound = 349,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -383,7 +387,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (300..=338).contains(&code) {
+            if (300..=338).contains(&code) || (346..=349).contains(&code) {
                 return Ok(Error::Action(unsafe {
                     core::mem::transmute::<u32, ActionError>(code)
                 }));
@@ -13512,6 +13516,148 @@ impl EscrowContract {
         Ok(())
     }
 
+    /// Proposes assigning the merchant side of an escrow to `new_merchant` (issue #997).
+    /// The assignment only takes effect once the customer calls `accept_merchant_assignment`.
+    /// A new proposal replaces any pending one for the same escrow.
+    ///
+    /// # Errors
+    /// `BasicError::Unauthorized` if `merchant` is not the escrow's current merchant,
+    /// `ActionError::TransferNotAllowed` if the escrow is disputed or resolved,
+    /// `ActionError::SameBeneficiary` if `new_merchant` is the current merchant.
+    pub fn assign_escrow_merchant(
+        env: Env,
+        merchant: Address,
+        escrow_id: u64,
+        new_merchant: Address,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        merchant.require_auth();
+        Self::require_not_paused(&env, "assign_escrow_merchant")?;
+
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+        {
+            return Err(Error::Escrow(EscrowError::NotFound));
+        }
+
+        let escrow = EscrowContract::get_escrow(&env, escrow_id);
+        if merchant != escrow.merchant {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        match escrow.status {
+            EscrowStatus::Disputed | EscrowStatus::Resolved => {
+                return Err(Error::Action(ActionError::TransferNotAllowed));
+            }
+            _ => {}
+        }
+
+        if new_merchant == escrow.merchant {
+            return Err(Error::Action(ActionError::SameBeneficiary));
+        }
+
+        env.storage().instance().set(
+            &DataKey::Participant(ParticipantKey::PendingMerchantAssignment(escrow_id)),
+            &(escrow.merchant, new_merchant),
+        );
+
+        Ok(())
+    }
+
+    /// Accepts a pending merchant assignment as the customer and completes the transfer (issue #997).
+    /// The transfer is appended to `get_transfer_history` and emits `BeneficiaryTransferred`.
+    ///
+    /// # Errors
+    /// `BasicError::Unauthorized` if `customer` is not the escrow's customer,
+    /// `ActionError::TransferNotAllowed` if the escrow is disputed or resolved,
+    /// `ActionError::MerchantAssignmentNotFound` if no assignment is pending or the
+    /// merchant has changed since it was proposed.
+    pub fn accept_merchant_assignment(
+        env: Env,
+        customer: Address,
+        escrow_id: u64,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        customer.require_auth();
+        Self::require_not_paused(&env, "accept_merchant_assignment")?;
+
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+        {
+            return Err(Error::Escrow(EscrowError::NotFound));
+        }
+
+        let mut escrow = EscrowContract::get_escrow(&env, escrow_id);
+        if customer != escrow.customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        match escrow.status {
+            EscrowStatus::Disputed | EscrowStatus::Resolved => {
+                return Err(Error::Action(ActionError::TransferNotAllowed));
+            }
+            _ => {}
+        }
+
+        let pending_key =
+            DataKey::Participant(ParticipantKey::PendingMerchantAssignment(escrow_id));
+        let (from, to): (Address, Address) = env
+            .storage()
+            .instance()
+            .get(&pending_key)
+            .ok_or(Error::Action(ActionError::MerchantAssignmentNotFound))?;
+        if from != escrow.merchant {
+            // Merchant changed after the proposal was made; the stale assignment is discarded.
+            env.storage().instance().remove(&pending_key);
+            return Err(Error::Action(ActionError::MerchantAssignmentNotFound));
+        }
+
+        let now = env.ledger().timestamp();
+        let count: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Participant(
+                ParticipantKey::BeneficiaryTransferCount(escrow_id),
+            ))
+            .unwrap_or(0);
+
+        let transfer = BeneficiaryTransfer {
+            escrow_id,
+            from: from.clone(),
+            to: to.clone(),
+            transferred_at: now,
+            authorised_by: customer,
+        };
+
+        env.storage().instance().set(
+            &DataKey::Participant(ParticipantKey::BeneficiaryTransferHistory(escrow_id, count)),
+            &transfer,
+        );
+        env.storage().instance().set(
+            &DataKey::Participant(ParticipantKey::BeneficiaryTransferCount(escrow_id)),
+            &(count + 1),
+        );
+
+        escrow.merchant = to.clone();
+        env.storage()
+            .instance()
+            .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
+        env.storage().instance().remove(&pending_key);
+
+        BeneficiaryTransferred {
+            escrow_id,
+            old_merchant: from,
+            new_merchant: to,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
     // ── MULTI-PARTY DISPUTE ────────────────────────────────────────────────
 
     /// Files or manages a dispute for an escrow.
@@ -16991,6 +17137,7 @@ mod verification_test;
 //
 // #[cfg(test)]
 // mod beneficiary_transfer_test;
+mod merchant_assignment_test;
 //
 // #[cfg(test)]
 // mod multi_party_dispute_test;
