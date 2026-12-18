@@ -14392,6 +14392,49 @@ impl EscrowContract {
     pub fn expire_escrow(env: Env, keeper: Address, escrow_id: u64) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         Self::require_not_paused(&env, "expire_escrow")?;
+        let escrow = Self::check_expirable(&env, escrow_id)?;
+        Self::execute_expiry(&env, &keeper, escrow_id, escrow)
+    }
+
+    /// Expires every eligible escrow in `escrow_ids` and skips the rest.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `keeper` - Address of the keeper calling this function (will receive rewards).
+    /// * `escrow_ids` - Escrows to expire; length must not exceed the configured batch limit.
+    ///
+    /// # Returns
+    /// The ids that were expired, in input order.
+    ///
+    /// Ineligible ids (see `expire_escrow`) are skipped and do not fail the batch.
+    ///
+    /// # Errors
+    /// - `EscrowError::BatchTooLarge` if `escrow_ids` exceeds the batch limit.
+    /// - `BasicError::ContractPaused` if the contract is paused.
+    pub fn expire_escrows_batch(
+        env: Env,
+        keeper: Address,
+        escrow_ids: Vec<u64>,
+    ) -> Result<Vec<u64>, Error> {
+        Self::bump_instance_ttl(&env);
+        Self::require_not_paused(&env, "expire_escrows_batch")?;
+        if escrow_ids.len() > Self::get_batch_limit(env.clone()) {
+            return Err(Error::Escrow(EscrowError::BatchTooLarge));
+        }
+
+        let mut expired = Vec::new(&env);
+        for escrow_id in escrow_ids.iter() {
+            // Eligibility is checked before any state is written, so skipping is side-effect free.
+            if let Ok(escrow) = Self::check_expirable(&env, escrow_id) {
+                Self::execute_expiry(&env, &keeper, escrow_id, escrow)?;
+                expired.push_back(escrow_id);
+            }
+        }
+        Ok(expired)
+    }
+
+    /// Returns the escrow if it can be expired now, otherwise the reason it cannot.
+    fn check_expirable(env: &Env, escrow_id: u64) -> Result<Escrow, Error> {
         if !env
             .storage()
             .instance()
@@ -14399,7 +14442,7 @@ impl EscrowContract {
         {
             return Err(Error::Escrow(EscrowError::NotFound));
         }
-        let mut escrow = Self::get_escrow(&env, escrow_id);
+        let escrow = Self::get_escrow(env, escrow_id);
 
         match escrow.status {
             EscrowStatus::Released | EscrowStatus::Resolved | EscrowStatus::Cancelled => {
@@ -14412,7 +14455,16 @@ impl EscrowContract {
         if escrow.expiry_timestamp == 0 || env.ledger().timestamp() < escrow.expiry_timestamp {
             return Err(Error::Escrow(EscrowError::EscrowNotExpired));
         }
+        Ok(escrow)
+    }
 
+    /// Cancels an escrow already validated by `check_expirable` and refunds it.
+    fn execute_expiry(
+        env: &Env,
+        keeper: &Address,
+        escrow_id: u64,
+        mut escrow: Escrow,
+    ) -> Result<(), Error> {
         escrow.status = EscrowStatus::Cancelled;
         env.storage()
             .instance()

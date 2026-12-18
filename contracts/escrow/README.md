@@ -1029,6 +1029,23 @@ keeper_reward = platform_fee * global_config.keeper_reward_bps / 10000
 
 The reward is carved from the **platform fee**, not the principal. An escrow with `fee_bps = 0` produces no platform fee and therefore no keeper reward regardless of `keeper_reward_bps`. The customer always receives at minimum `escrow.amount - platform_fee`.
 
+#### Batch expiry
+
+`expire_escrows_batch(keeper, escrow_ids: Vec<u64>) -> Result<Vec<u64>, Error>` lets a keeper expire several escrows in one call. Each id is processed exactly as `expire_escrow` would process it, with the same keeper reward, refund and events.
+
+- The length of `escrow_ids` must not exceed the configured batch limit (`get_batch_limit`, default `50`, set with `set_batch_limit`). Larger batches fail with `EscrowError::BatchTooLarge` (`221`) before anything is processed.
+- Ineligible ids are skipped rather than failing the batch. An id is skipped when it does not exist, is already `Released`, `Resolved` or `Cancelled`, is `Disputed`, or has not reached its expiry. This includes duplicates of an id already expired earlier in the same call.
+- Eligibility is checked before any state is written for an id, so a skipped id has no side effects.
+- Returns the ids that were expired, in input order.
+- Like `expire_escrow`, no admin role is required and the contract must not be paused.
+
+| Error | Code | Condition |
+| :---- | :--- | :-------- |
+| `EscrowError::BatchTooLarge` | `221` | `escrow_ids.len()` exceeds the batch limit |
+| `BasicError::ContractPaused` | `103` | Contract is globally paused |
+
+Events are emitted per expired escrow: `EscrowExpired` for every expired id, and `KeeperReward` when a reward is paid. No separate batch event is emitted.
+
 #### Disputed escrows are blocked
 
 `expire_escrow` returns `EscrowError::InvalidStatus` (code `201`) when the escrow is in `Disputed` state. Active disputes must be resolved or withdrawn before expiry can be triggered.
@@ -1215,6 +1232,7 @@ Renewal records persist for the lifetime of the contract's instance storage (see
 | `set_global_expiry_config` | `(admin: Address, default_expiry_seconds: u64, keeper_reward_bps: u32) -> Result<(), Error>` | Multisig admin | `Ok(())` |
 | `is_escrow_expired` | `(escrow_id: u64) -> bool` | None | `true` when past deadline |
 | `expire_escrow` | `(keeper: Address, escrow_id: u64) -> Result<(), Error>` | None (any caller) | `Ok(())` |
+| `expire_escrows_batch` | `(keeper: Address, escrow_ids: Vec<u64>) -> Result<Vec<u64>, Error>` | None (any caller) | Ids that were expired |
 | `set_renewal_config` | `(admin: Address, config: EscrowRenewalConfig) -> Result<(), Error>` | Multisig admin | `Ok(())` |
 | `extend_escrow_expiry` | `(caller: Address, escrow_id: u64, new_expiry_timestamp: u64) -> Result<(), Error>` | Customer or merchant | `Ok(())` |
 
