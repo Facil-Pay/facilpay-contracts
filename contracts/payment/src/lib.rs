@@ -57,6 +57,8 @@ pub enum ConfigKey {
     RecurringPaymentBatchLimit,
     // Issue #903: cap on open payment requests per (merchant, customer)
     MaxOpenRequests,
+    // Issue #971: loyalty tiers as (lifetime_volume_threshold, multiplier_bps), ascending
+    LoyaltyTiers,
 }
 
 #[derive(Clone)]
@@ -162,6 +164,8 @@ pub enum FeatureKey {
     RouteOptions(Address, Address),
     PendingChannelSettlement(u64),
     SubscriptionLastAnnouncedCycle(u64),
+    // Issue #971: tier index a customer was last placed in by a loyalty tier change
+    CustomerLoyaltyTier(Address),
 }
 
 #[derive(Clone)]
@@ -408,6 +412,8 @@ pub enum FeatureExtError {
     // Issue #901: rolling reserve on merchant payouts
     InvalidRollingReserve = 551,
     NoReleasableReserve = 552,
+    // Issue #971: loyalty tiers must have ascending thresholds and non-zero multipliers
+    InvalidLoyaltyTiers = 553,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -455,7 +461,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (550..=552).contains(&code) {
+            if (550..=553).contains(&code) {
                 return Ok(Error::FeatureExt(unsafe {
                     core::mem::transmute::<u32, FeatureExtError>(code)
                 }));
@@ -2323,6 +2329,18 @@ pub struct CustomerLoyaltyBalance {
     pub points: u64,
     pub last_updated: u64,
     pub expires_at: u64,
+}
+
+/// Emitted when a customer's loyalty tier changes (Issue #971).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoyaltyTierChanged {
+    pub customer: Address,
+    /// Previous tier index into the configured tiers, or `None` if below the first threshold.
+    pub old_tier: Option<u32>,
+    /// New tier index into the configured tiers, or `None` if below the first threshold.
+    pub new_tier: Option<u32>,
+    pub lifetime_volume: i128,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -5221,6 +5239,11 @@ impl PaymentContract {
             &DataKey::Customer(CustomerDataKey::Analytics(payment.customer.clone())),
             &c_analytics,
         );
+        PaymentContract::sync_loyalty_tier(
+            env,
+            payment.customer.clone(),
+            c_analytics.total_volume,
+        );
 
         PaymentContract::update_merchant_bucket(
             env,
@@ -6638,6 +6661,63 @@ impl PaymentContract {
         Ok(())
     }
 
+    /// Sets the loyalty accrual tiers (Issue #971). A customer's tier is chosen by
+    /// their lifetime payment volume; completed payments accrue points scaled by
+    /// the tier's multiplier. Customers below the first threshold accrue at 1x.
+    ///
+    /// # Arguments
+    /// * `admin` - The admin authorizing this change (must be in the multisig admin list)
+    /// * `tiers` - `(lifetime_volume_threshold, multiplier_bps)` pairs. Thresholds must be
+    ///   non-negative and strictly ascending; multipliers are in basis points (`10_000` = 1x).
+    ///   An empty list removes all tiers.
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or an error if the admin is unauthorized, the tiers are invalid
+    /// (`FeatureExtError::InvalidLoyaltyTiers`), or the contract is paused.
+    pub fn set_loyalty_tiers(
+        env: Env,
+        admin: Address,
+        tiers: Vec<(i128, u32)>,
+    ) -> Result<(), Error> {
+        Self::require_not_paused(&env, "set_loyalty_tiers")?;
+        admin.require_auth();
+
+        let multisig_config: MultiSigConfig = env
+            .store()
+            .get(&DataKey::Config(ConfigKey::MultiSigConfig))
+            .ok_or(Error::Basic(BasicError::MultiSigNotInitialized))?;
+        if !multisig_config.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        let mut previous: Option<i128> = None;
+        for (threshold, multiplier_bps) in tiers.iter() {
+            if threshold < 0 || multiplier_bps == 0 || previous.is_some_and(|p| threshold <= p) {
+                return Err(Error::FeatureExt(FeatureExtError::InvalidLoyaltyTiers));
+            }
+            previous = Some(threshold);
+        }
+
+        env.store()
+            .set(&DataKey::Config(ConfigKey::LoyaltyTiers), &tiers);
+        Ok(())
+    }
+
+    /// Returns the loyalty tier a customer currently qualifies for (Issue #971).
+    ///
+    /// # Arguments
+    /// * `customer` - The customer address to query
+    ///
+    /// # Returns
+    /// `Some((tier_index, multiplier_bps))` where `tier_index` is the position in the list
+    /// set by `set_loyalty_tiers`, or `None` if no tiers are configured or the customer's
+    /// lifetime volume is below the first threshold.
+    pub fn get_customer_loyalty_tier(env: Env, customer: Address) -> Option<(u32, u32)> {
+        let tiers = PaymentContract::get_loyalty_tiers(&env);
+        let volume = PaymentContract::customer_lifetime_volume(&env, &customer);
+        PaymentContract::loyalty_tier_for_volume(&tiers, volume)
+    }
+
     /// Returns the loyalty points balance for a customer.
     ///
     /// # Arguments
@@ -6746,6 +6826,59 @@ impl PaymentContract {
         env.store().get(&DataKey::Config(ConfigKey::LoyaltyConfig))
     }
 
+    fn get_loyalty_tiers(env: &Env) -> Vec<(i128, u32)> {
+        env.store()
+            .get(&DataKey::Config(ConfigKey::LoyaltyTiers))
+            .unwrap_or(Vec::new(env))
+    }
+
+    fn customer_lifetime_volume(env: &Env, customer: &Address) -> i128 {
+        env.store()
+            .get::<CustomerAnalytics>(&DataKey::Customer(CustomerDataKey::Analytics(
+                customer.clone(),
+            )))
+            .map(|analytics| analytics.total_volume)
+            .unwrap_or(0)
+    }
+
+    /// Returns `(tier_index, multiplier_bps)` for the highest tier whose threshold is
+    /// at or below `volume`, or `None` if no tier applies. Thresholds are ascending.
+    fn loyalty_tier_for_volume(tiers: &Vec<(i128, u32)>, volume: i128) -> Option<(u32, u32)> {
+        let mut tier = None;
+        for (index, (threshold, multiplier_bps)) in tiers.iter().enumerate() {
+            if volume < threshold {
+                break;
+            }
+            tier = Some((index as u32, multiplier_bps));
+        }
+        tier
+    }
+
+    /// Re-evaluates a customer's loyalty tier after their lifetime volume changed and
+    /// emits `LoyaltyTierChanged` if they crossed a threshold (Issue #971).
+    fn sync_loyalty_tier(env: &Env, customer: Address, lifetime_volume: i128) {
+        let tiers = PaymentContract::get_loyalty_tiers(env);
+        let key = DataKey::Feature(FeatureKey::CustomerLoyaltyTier(customer.clone()));
+        let old_tier: Option<u32> = env.store().get(&key);
+        let new_tier = PaymentContract::loyalty_tier_for_volume(&tiers, lifetime_volume)
+            .map(|(index, _)| index);
+        if old_tier == new_tier {
+            return;
+        }
+
+        match new_tier {
+            Some(index) => env.store().set(&key, &index),
+            None => env.store().remove(&key),
+        }
+        (LoyaltyTierChanged {
+            customer,
+            old_tier,
+            new_tier,
+            lifetime_volume,
+        })
+        .publish(env);
+    }
+
     fn maybe_accrue_loyalty_points(env: &Env, customer: Address, amount: i128) {
         if amount <= 0 {
             return;
@@ -6755,7 +6888,13 @@ impl PaymentContract {
             _ => return,
         };
 
-        let points = (amount / i128::from(config.points_per_unit)) as u64;
+        let tiers = PaymentContract::get_loyalty_tiers(env);
+        let volume = PaymentContract::customer_lifetime_volume(env, &customer);
+        let multiplier_bps = PaymentContract::loyalty_tier_for_volume(&tiers, volume)
+            .map_or(10_000, |(_, multiplier_bps)| multiplier_bps);
+
+        let base_points = amount / i128::from(config.points_per_unit);
+        let points = (base_points.saturating_mul(i128::from(multiplier_bps)) / 10_000) as u64;
         if points == 0 {
             return;
         }
@@ -18636,6 +18775,9 @@ mod test_seat_bounds;
 
 #[cfg(test)]
 mod test_merchant_registry;
+
+#[cfg(test)]
+mod test_loyalty_tiers;
 
 #[cfg(test)]
 mod test_mandates;
