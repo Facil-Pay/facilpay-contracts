@@ -124,6 +124,9 @@ pub const SKIP_WINDOW_SECONDS: u64 = 365 * 86400;
 /// enters the dunning flow (#967).
 pub const RENEWAL_APPROVAL_GRACE_SECONDS: u64 = 7 * 86400;
 
+// Issue #965: subscriptions are normalised to a 30-day month when computing MRR.
+const SECONDS_PER_MRR_MONTH: u64 = 30 * 86400;
+
 /// Maximum number of (token, amount) pairs a multi-token payment link accepts (#966).
 pub const MAX_PAYMENT_LINK_TOKENS: u32 = 10;
 
@@ -156,6 +159,8 @@ pub enum SubscriptionKey {
     RenewalCeiling(u64),
     // Issue #967: renewal held above the ceiling, awaiting customer approval
     PendingRenewal(u64),
+    // Issue #965: monthly amount this subscription currently contributes to its merchant's MRR
+    MrrContribution(u64),
 }
 
 #[derive(Clone)]
@@ -612,6 +617,8 @@ pub enum MerchantDataKey {
     RollingReserveHead(Address),
     RollingReserveCount(Address),
     RollingReserveHeld(Address, Address),
+    // Issue #965: monthly recurring revenue of active subscriptions, per (merchant, token)
+    MrrTotal(Address, Address),
 }
 
 // State and proposal data keys
@@ -884,6 +891,15 @@ pub struct SubscriptionSeats {
 pub struct SeatBounds {
     pub min_seats: Option<u32>,
     pub max_seats: Option<u32>,
+}
+
+/// Issue #965: the MRR a subscription currently adds to its merchant's total for `token`.
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct MrrContribution {
+    pub merchant: Address,
+    pub token: Address,
+    pub monthly_amount: i128,
 }
 
 /// Reason a subscription was cancelled (#770).
@@ -8321,6 +8337,62 @@ impl PaymentContract {
         );
     }
 
+    // ── Issue #965: merchant MRR counter ────────────────────────────────
+    //
+    // `MrrTotal(merchant, token)` is the sum of every active subscription's
+    // `MrrContribution`. Each subscription write calls `sync_subscription_mrr`,
+    // which removes the contribution recorded last time and adds the one the
+    // stored record implies now, so the counter never needs a full scan.
+
+    /// Monthly recurring amount of `sub`: `amount * 30 days / interval` while it is
+    /// `Active`, otherwise 0.
+    fn monthly_recurring_amount(sub: &Subscription) -> i128 {
+        if sub.status != SubscriptionStatus::Active || sub.interval == 0 || sub.amount <= 0 {
+            return 0;
+        }
+        sub.amount.saturating_mul(SECONDS_PER_MRR_MONTH as i128) / sub.interval as i128
+    }
+
+    fn adjust_merchant_mrr(env: &Env, merchant: &Address, token: &Address, delta: i128) {
+        let key = DataKey::Merchant(MerchantDataKey::MrrTotal(merchant.clone(), token.clone()));
+        let total: i128 = env.store().get(&key).unwrap_or(0);
+        env.store().set(&key, &total.saturating_add(delta));
+    }
+
+    fn sync_subscription_mrr(env: &Env, subscription_id: u64, sub: &Subscription) {
+        let key = DataKey::Subscription(SubscriptionKey::MrrContribution(subscription_id));
+        let previous: Option<MrrContribution> = env.store().get(&key);
+        let monthly_amount = Self::monthly_recurring_amount(sub);
+
+        let unchanged = match &previous {
+            Some(p) => {
+                p.monthly_amount == monthly_amount
+                    && p.merchant == sub.merchant
+                    && p.token == sub.token
+            }
+            None => monthly_amount == 0,
+        };
+        if unchanged {
+            return;
+        }
+
+        if let Some(p) = previous {
+            Self::adjust_merchant_mrr(env, &p.merchant, &p.token, -p.monthly_amount);
+            env.store().remove(&key);
+        }
+        if monthly_amount > 0 {
+            Self::adjust_merchant_mrr(env, &sub.merchant, &sub.token, monthly_amount);
+            env.store().set(
+                &key,
+                &MrrContribution {
+                    merchant: sub.merchant.clone(),
+                    token: sub.token.clone(),
+                    monthly_amount,
+                },
+            );
+        }
+    }
+
     // ── Issue #775: due-date index ──────────────────────────────────────
     //
     // Keeps a sorted `Vec<u64>` of distinct `next_payment_at` values that
@@ -8914,6 +8986,7 @@ impl PaymentContract {
 
         env.store()
             .set(&DataKey::Subscription(SubscriptionKey::Data(sub_id)), &sub);
+        Self::sync_subscription_mrr(&env, sub_id, &sub);
         env.store()
             .set(&DataKey::Subscription(SubscriptionKey::Counter), &sub_id);
 
@@ -9031,6 +9104,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
         Ok(())
     }
@@ -9076,6 +9150,7 @@ impl PaymentContract {
                 &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                 &sub,
             );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
             (SubscriptionResumed {
                 subscription_id,
                 next_payment_at: sub.next_payment_at,
@@ -9197,6 +9272,7 @@ impl PaymentContract {
                     &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                     &sub,
                 );
+                Self::sync_subscription_mrr(&env, subscription_id, &sub);
                 env.store()
                     .remove(&DataKey::State(StateDataKey::DunningState(subscription_id)));
 
@@ -9223,6 +9299,7 @@ impl PaymentContract {
                         &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                         &sub,
                     );
+                    Self::sync_subscription_mrr(&env, subscription_id, &sub);
                     env.store().set(
                         &DataKey::State(StateDataKey::DunningState(subscription_id)),
                         &dunning,
@@ -9268,6 +9345,7 @@ impl PaymentContract {
                 &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                 &sub,
             );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
             return Err(Error::Subscription(SubscriptionError::Ended));
         }
 
@@ -9298,6 +9376,7 @@ impl PaymentContract {
                 &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                 &sub,
             );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
             return Ok(());
         }
 
@@ -9324,6 +9403,7 @@ impl PaymentContract {
                 &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                 &sub,
             );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
             (RenewalAwaitingApproval {
                 subscription_id,
@@ -9398,6 +9478,7 @@ impl PaymentContract {
                     &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                     &sub,
                 );
+                Self::sync_subscription_mrr(&env, subscription_id, &sub);
                 Self::remove_from_merchant_active_subscriptions(
                     &env,
                     &sub.merchant,
@@ -9470,6 +9551,7 @@ impl PaymentContract {
                 &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                 &sub,
             );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
             (RecurringPaymentExecuted {
                 subscription_id,
@@ -9902,6 +9984,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
         // Issue #770: remember the reason on the subscription itself.
         env.store().set(
             &DataKey::Subscription(SubscriptionKey::CancellationReason(subscription_id)),
@@ -10145,6 +10228,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
         // Update customer subscription indices
         // Remove from old customer's subscription list
@@ -10245,6 +10329,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
         (SubscriptionPaused { subscription_id }).publish(&env);
 
@@ -10362,6 +10447,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
         Ok(())
     }
@@ -10461,6 +10547,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
         env.store().set(
             &DataKey::Subscription(SubscriptionKey::SkipUsage(subscription_id)),
             &usage,
@@ -10739,6 +10826,7 @@ impl PaymentContract {
                 &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                 &sub,
             );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
         }
 
         Ok(())
@@ -10814,6 +10902,7 @@ impl PaymentContract {
                 &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                 &sub,
             );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
             env.store()
                 .remove(&DataKey::State(StateDataKey::DunningState(subscription_id)));
             Self::clear_pending_renewal(&env, subscription_id);
@@ -10843,6 +10932,7 @@ impl PaymentContract {
                     &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                     &sub,
                 );
+                Self::sync_subscription_mrr(&env, subscription_id, &sub);
                 env.store().set(
                     &DataKey::State(StateDataKey::DunningState(subscription_id)),
                     &dunning,
@@ -10926,6 +11016,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
         // Remove dunning state
         env.store()
@@ -11074,6 +11165,7 @@ impl PaymentContract {
                 &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                 &sub,
             );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
         }
 
         (SubscriptionEnteredDunning {
@@ -13345,6 +13437,24 @@ impl PaymentContract {
             })
     }
 
+    /// Returns the monthly recurring revenue (MRR) of a merchant's active subscriptions in `token` (#965).
+    ///
+    /// The value is maintained incrementally on every subscription write, so this is a
+    /// single storage read. Only subscriptions with status `Active` count; each contributes
+    /// `amount * 30 days / interval`.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant whose recurring revenue is queried.
+    /// * `token` - The token the subscriptions are billed in.
+    ///
+    /// # Returns
+    /// The MRR as `i128` in the token's smallest unit. Returns 0 if none exists.
+    pub fn get_merchant_mrr(env: Env, merchant: Address, token: Address) -> i128 {
+        env.store()
+            .get(&DataKey::Merchant(MerchantDataKey::MrrTotal(merchant, token)))
+            .unwrap_or(0)
+    }
+
     /// Returns analytics data for a specific merchant.
     ///
     /// # Arguments
@@ -15542,6 +15652,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
         Ok(())
     }
@@ -15701,6 +15812,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
         (SubscriptionQuantityChanged {
             subscription_id,
@@ -19245,4 +19357,7 @@ mod test_dunning;
 
 #[cfg(test)]
 mod test_renewal_ceiling;
+
+#[cfg(test)]
+mod test_merchant_mrr;
 

@@ -638,6 +638,28 @@ merchant and per reason.
 Emits `SubscriptionCancelledWithReason { subscription_id, cancelled_by, reason }` in addition to
 `SubscriptionCancelled`.
 
+#### Monthly Recurring Revenue (Issue #965)
+
+Merchants can read the recurring revenue their active subscriptions commit to, per token.
+
+| Function | Parameters | Returns | Must authorize |
+| --- | --- | --- | --- |
+| `get_merchant_mrr` | `merchant: Address`, `token: Address` | `i128` | — |
+
+- **Definition.** A subscription counts only while its status is `Active`. Paused, in-dunning,
+  suspended, awaiting-approval, cancelled and expired subscriptions contribute nothing. An active
+  subscription contributes `amount * 30 days / interval`, in the token's smallest unit, so weekly,
+  monthly and yearly plans are all normalised to a 30-day month. The value is rounded down once per
+  subscription.
+- **Maintenance.** The counter is updated incrementally on every subscription write: creation,
+  cancellation, pause, resume, price change (accepted proposals applied at renewal), quantity change,
+  token change (applied at renewal), expiry, dunning and approval transitions. Each subscription's
+  last contribution is stored, so the counter always equals the sum of the current contributions.
+- **Read cost.** `get_merchant_mrr` is a single storage read. It returns `0` when the merchant has
+  no active subscriptions in that token, including for tokens never used.
+- **Errors.** None. The function does not fail.
+- **Events.** None.
+
 #### Skipping a Billing Cycle
 
 | Function                                      | Description                                                                                          |
@@ -1703,6 +1725,7 @@ assert_eq!(
 | `get_merchant_daily_settlement(merchant, day_index)`     | **(Issue #765)** Return a merchant's settlement summary for a single UTC day.        |
 | `get_merchant_settlement_range(merchant, from, to, max_days)` | **(Issue #765)** Return at most `max_days` daily settlement summaries for a merchant. |
 | `get_churn_analytics(merchant)`                          | **(Issue #770)** Return a merchant's subscription churn counters, per reason.        |
+| `get_merchant_mrr(merchant, token)`                      | **(Issue #965)** Return a merchant's monthly recurring revenue from active subscriptions in a token. |
 | `get_top_merchants_by_volume(limit)`                     | Return the top-N merchants ranked by total volume.                                   |
 
 ### Loyalty
