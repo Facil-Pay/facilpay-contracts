@@ -744,7 +744,22 @@ Returns the full `ClawbackRequest` record including `escrow_id`, `initiated_by`,
 
 ## Recurring Escrows (Templates)
 
-`create_escrow_from_template(customer, template_id) -> escrow_id` creates one escrow from a reusable `EscrowTemplate` (`template_id, owner, token, amount, release_delay_seconds, description, created_at, active`, set up via `create_template` and turned off via `deactivate_template`). Retainer-style agreements that need a fresh escrow every period build on top of this with a recurring schedule.
+`create_escrow_from_template(customer, template_id) -> escrow_id` creates one escrow from a reusable `EscrowTemplate` (`template_id, owner, token, amount, release_delay_seconds, description, created_at, active, version`, set up via `create_template` and turned off via `deactivate_template`). Retainer-style agreements that need a fresh escrow every period build on top of this with a recurring schedule.
+
+### Updating a template
+
+```
+update_template(owner, template_id, amount, release_delay_seconds, description) -> ()
+```
+
+- `owner` must authorize and must be the template's `owner`.
+- Replaces `amount`, `release_delay_seconds` and `description`, and increments `version` (a new template starts at `version = 1`). `template_id`, `owner`, `token`, `created_at` and `active` are unchanged.
+- Escrows already created from the template keep the values they were created with. Recurring schedules read the template on every trigger, so they use the new values from their next trigger onwards.
+- `EscrowError::TemplateNotFound` — no template with this id.
+- `BasicError::Unauthorized` — `owner` is not the template owner.
+- `EscrowError::TemplateInactive` — the template was deactivated (deactivated templates cannot be updated).
+- `EscrowError::InvalidTemplateParams` (`349`) — `amount` is not positive.
+- Emits `TemplateUpdated { template_id, owner, version }` (topic `template_updated`).
 
 ### Creating a schedule
 

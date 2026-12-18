@@ -276,6 +276,8 @@ pub enum EscrowError {
     ExposureLimitExceeded = 344,
     // Issue #882
     AmountBelowMinimum = 345,
+    // Issue #986: template updates
+    InvalidTemplateParams = 349,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -388,7 +390,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
                     core::mem::transmute::<u32, ActionError>(code)
                 }));
             }
-            if (200..=235).contains(&code) || (339..=345).contains(&code) {
+            if (200..=235).contains(&code) || (339..=345).contains(&code) || code == 349 {
                 return Ok(Error::Escrow(unsafe {
                     core::mem::transmute::<u32, EscrowError>(code)
                 }));
@@ -611,6 +613,8 @@ pub struct EscrowTemplate {
     pub description: String,
     pub created_at: u64,
     pub active: bool,
+    // Issue #986: bumped on every `update_template`.
+    pub version: u32,
 }
 
 // Issue #787: recurring escrows created periodically from a template.
@@ -1009,6 +1013,14 @@ pub struct TemplateCreated {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TemplateDeactivated {
     pub template_id: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TemplateUpdated {
+    pub template_id: u64,
+    pub owner: Address,
+    pub version: u32,
 }
 
 #[contractevent]
@@ -14412,6 +14424,7 @@ impl EscrowContract {
             description,
             created_at: env.ledger().timestamp(),
             active: true,
+            version: 1,
         };
 
         env.storage().instance().set(
@@ -14800,6 +14813,77 @@ impl EscrowContract {
         );
 
         TemplateDeactivated { template_id }.publish(&env);
+
+        Ok(())
+    }
+
+    /// Updates the amount, release delay and description of a template (#986).
+    ///
+    /// Escrows already created from the template keep the values they were
+    /// created with. Recurring schedules read the template on every trigger, so
+    /// they use the new values from their next trigger onwards.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `owner` - The template owner. Must authorize.
+    /// * `template_id` - The template to update.
+    /// * `amount` - New amount per escrow. Must be positive.
+    /// * `release_delay_seconds` - New release delay for escrows created from now on.
+    /// * `description` - New description.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `TemplateNotFound` if the template does not exist, `Unauthorized`
+    /// if `owner` is not the template owner, `TemplateInactive` if the template was
+    /// deactivated, and `InvalidTemplateParams` if `amount` is not positive.
+    ///
+    /// # Events
+    /// Emits `TemplateUpdated`.
+    pub fn update_template(
+        env: Env,
+        owner: Address,
+        template_id: u64,
+        amount: i128,
+        release_delay_seconds: u64,
+        description: String,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        owner.require_auth();
+        Self::require_not_paused(&env, "update_template")?;
+
+        let mut template: EscrowTemplate = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::Template(template_id)))
+            .ok_or(Error::Escrow(EscrowError::TemplateNotFound))?;
+
+        if template.owner != owner {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if !template.active {
+            return Err(Error::Escrow(EscrowError::TemplateInactive));
+        }
+        if amount <= 0 {
+            return Err(Error::Escrow(EscrowError::InvalidTemplateParams));
+        }
+
+        template.amount = amount;
+        template.release_delay_seconds = release_delay_seconds;
+        template.description = description;
+        template.version = template.version.saturating_add(1);
+        env.storage().instance().set(
+            &DataKey::Escrow(EscrowKey::Template(template_id)),
+            &template,
+        );
+
+        TemplateUpdated {
+            template_id,
+            owner,
+            version: template.version,
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -17056,3 +17140,6 @@ mod oracle_conditional_test;
 
 #[cfg(test)]
 mod clawback_test;
+
+#[cfg(test)]
+mod template_update_test;

@@ -174,6 +174,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `SuccessorDesignated` | `successor_designated` | `successor: Address`<br>`activatable_after: u64` | `designate_successor` |
 | `TemplateCreated` | `template_created` | `template_id: u64`<br>`owner: Address` | `create_template` |
 | `TemplateDeactivated` | `template_deactivated` | `template_id: u64` | `deactivate_template` |
+| `TemplateUpdated` | `template_updated` | `template_id: u64`<br>`owner: Address`<br>`version: u32` | `update_template` |
 | `TenureBonusGranted` | `tenure_bonus_granted` | `escrow_id: u64`<br>`participant: Address`<br>`bonus: u32` | `apply_tenure_bonus` |
 | `TenureConfigUpdated` | `tenure_config_updated` | `base_score: u32`<br>`weight_per_day: u32`<br>`max_bonus_days: u32` | `set_tenure_reputation_config` |
 | `TermsAmendmentApproved` | `terms_amendment_approved` | `escrow_id: u64`<br>`amendment_index: u64`<br>`approved_by: Address` | `approve_terms_amendment` |
