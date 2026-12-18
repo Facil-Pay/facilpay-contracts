@@ -313,6 +313,8 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `SubscriptionPriceProposed` | `subscription_price_proposed` | `subscription_id: u64`<br>`new_amount: i128`<br>`effective_from: u64` | `propose_subscription_price` |
 | `SubscriptionProratedRefund` | `subscription_prorated_refund` | `subscription_id: u64`<br>`refund_amount: i128` | `cancel_subscription_with_reason` |
 | `SubscriptionQuantityChanged` | `subscription_quantity_changed` | `subscription_id: u64`<br>`old_quantity: u32`<br>`new_quantity: u32`<br>`unit_amount: i128`<br>`new_amount: i128`<br>`proration_amount: i128` | `update_subscription_quantity` |
+| `SubscriptionCreditGranted` | `subscription_credit_granted` | `subscription_id: u64`<br>`merchant: Address`<br>`amount: i128`<br>`reason_code: Symbol`<br>`balance: i128` | `grant_subscription_credit` |
+| `SubscriptionCreditApplied` | `subscription_credit_applied` | `subscription_id: u64`<br>`amount: i128`<br>`remaining: i128` | `execute_recurring_payment`, `retry_failed_payment` |
 | `SubscriptionRenewalUpcoming` | `subscription_renewal_upcoming` | `subscription_id: u64`<br>`next_payment_at: u64`<br>`cycle: u64` | `announce_upcoming_renewals` |
 | `SubscriptionResumed` | `subscription_resumed` | `subscription_id: u64`<br>`next_payment_at: u64` | `execute_recurring_payment`, `resume_subscription` |
 | `SubscriptionResumedProrated` | `subscription_resumed_prorated` | `subscription_id: u64`<br>`pause_duration: u64`<br>`new_next_billing_date: u64`<br>`prorated_amount: i128` | `resume_subscription` |
