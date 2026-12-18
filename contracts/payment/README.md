@@ -613,6 +613,8 @@ The cross-contract verification flow is exercised by `test_cross_contract_escrow
 | `execute_recurring_payment(subscription_id)`                                                                                        | Execute the next billing cycle for an active subscription.                                                      |
 | `cancel_subscription(caller, subscription_id)`                                                                                      | Cancel a subscription. The cancellation is recorded as `CancellationReason::Unspecified`.                                                                  |
 | `cancel_subscription_with_reason(caller, subscription_id, reason_code)`                                                            | **(Issue #770)** Cancel a subscription and record *why* it was cancelled. The reason is counted per merchant and per reason.                                   |
+| `create_subscription_v2(customer, merchant, amount, token, currency, interval, duration, max_retries, metadata, opts)` | **(Issue #968)** Create a subscription with a minimum term commitment and early cancellation fee. `opts` is a `SubscriptionOptions`. See [Minimum Term Commitment](#minimum-term-commitment-issue-968). |
+| `get_early_cancellation_fee(subscription_id)` | **(Issue #968)** Read-only. The fee the customer would pay if they cancelled now; `0` when cancelling is free. |
 | `pause_subscription(admin, subscription_id)`                                                                                        | Pause a subscription, pausing the billing clock.                                                                |
 | `resume_subscription(admin, subscription_id, proration_enabled)`                                                                    | Resume a paused subscription, optionally prorating the next billing date.                                       |
 | `extend_trial(admin, subscription_id, extension_seconds)`                                                                           | Extend the trial period of a subscription.                                                                      |
@@ -867,6 +869,47 @@ Example: a 30-day subscription at 10 per seat with 5 seats (`amount = 50`). On d
 | `SubscriptionError::NoQuantityChangeScheduled` | `338` | Cancelling when no change is pending |
 
 Emits `QuantityChangeScheduled { subscription_id, current_quantity, new_quantity, effective_at }` when a change is scheduled, where `effective_at` is the subscription's `next_payment_at`. Emits `QuantityChangeApplied { subscription_id, old_quantity, new_quantity, new_amount }` when a successful renewal applies it.
+
+#### Minimum Term Commitment (Issue #968)
+
+A subscription can require a minimum term. A customer who cancels before `min_cycles` successful charges pay an early cancellation fee to the merchant. `create_subscription` itself is unchanged and creates a subscription with no commitment; the Soroban spec allows at most 10 inputs per function, so the commitment is passed in a struct.
+
+```rust
+pub struct SubscriptionOptions {
+    pub trial_period_seconds: u64, // free trial duration in seconds (0 = no trial)
+    pub min_cycles: u64,           // successful charges before cancelling is free (0 = no commitment)
+    pub early_cancel_fee: i128,    // fee paid by the customer to the merchant if cancelled earlier
+}
+```
+
+| Function | Description |
+| --- | --- |
+| `create_subscription_v2(customer, merchant, amount, token, currency, interval, duration, max_retries, metadata, opts)` | Create a subscription with the given trial and commitment. Returns the `subscription_id`. |
+| `get_early_cancellation_fee(subscription_id)` | Read-only. Returns the fee in the subscription's token that cancelling now would charge. |
+
+| Parameter | Type | Rule |
+| --- | --- | --- |
+| `min_cycles` | `u64` | `0` for no commitment, otherwise the number of successful charges before cancelling is free |
+| `early_cancel_fee` | `i128` | `>= 0`, and `0` when `min_cycles` is `0` |
+
+How it works:
+
+- **Customer only.** Only a cancellation by the subscription's customer can pay the fee. Cancellations by the merchant or an admin are never charged. This applies to both `cancel_subscription` and `cancel_subscription_with_reason`.
+- **Fee owed until the term is billed.** The fee applies while `payment_count < min_cycles`. `payment_count` counts successful recurring charges, so a trial does not count toward the term. Once the term is billed, `get_early_cancellation_fee` returns `0` and cancelling is free.
+- **Collected at cancellation.** The contract pulls the fee from the customer to the merchant with `transfer_from`, so the customer must have approved the contract for the amount. The fee is paid before the subscription is cancelled. If the transfer fails, the cancellation is rejected with `EarlyCancellationFeeUnpaid` and the subscription stays active.
+- **Transfers keep the commitment.** The commitment is stored against the subscription ID and `payment_count` is preserved, so a transferred subscription keeps its remaining term. The new customer pays the fee if they cancel inside it.
+- **Cancelled or expired subscriptions** owe no fee.
+
+Example: a 12-month term billed monthly, with `min_cycles = 12` and `early_cancel_fee = 50`. After three charges, `get_early_cancellation_fee` returns `50`. If the customer cancels, `50` moves from the customer to the merchant. After twelve charges the fee is `0`.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::InvalidAmount` | `121` | `early_cancel_fee` is negative |
+| `BasicError::InvalidInput` | `127` | `early_cancel_fee > 0` while `min_cycles` is `0` |
+| `SubscriptionError::NotFound` | `300` | `get_early_cancellation_fee` for an unknown subscription |
+| `SubscriptionError::EarlyCancellationFeeUnpaid` | `339` | The customer cancels inside the term and the fee cannot be transferred (for example, no allowance or balance) |
+
+Emits `EarlyCancellationFeeCharged { subscription_id, customer, merchant, fee_amount }` when the customer's cancellation pays the fee. Cancellation events are emitted as before.
 
 #### Price Lock for Existing Subscribers (Issue #906)
 
@@ -1890,6 +1933,7 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `SubscriptionQuantityChanged` | `subscription_quantity_changed` | `subscription_id`, `old_quantity`, `new_quantity`, `unit_amount`, `new_amount`, `proration_amount` | `update_subscription_quantity()` changes the seat count |
 | `QuantityChangeScheduled` | `quantity_change_scheduled` | `subscription_id`, `current_quantity`, `new_quantity`, `effective_at` | `schedule_quantity_change()` queues a seat change for renewal |
 | `QuantityChangeApplied` | `quantity_change_applied` | `subscription_id`, `old_quantity`, `new_quantity`, `new_amount` | A successful renewal applies a scheduled seat change |
+| `EarlyCancellationFeeCharged` | `early_cancellation_fee_charged` | `subscription_id`, `customer`, `merchant`, `fee_amount` | The customer cancels inside the minimum term and pays the fee (#968) |
 
 ### Subscription Trial & Pause Events
 

@@ -142,6 +142,8 @@ pub enum SubscriptionKey {
     ScheduledQuantity(u64),
     // Issue #770: churn reason recorded on cancellation
     CancellationReason(u64),
+    // Issue #968: minimum term commitment and early cancellation fee
+    Commitment(u64),
 }
 
 #[derive(Clone)]
@@ -330,6 +332,8 @@ pub enum SubscriptionError {
     // Issue #973: seat change scheduled for the next successful renewal
     QuantityChangeAlreadyScheduled = 337,
     NoQuantityChangeScheduled = 338,
+    // Issue #968: customer could not pay the early cancellation fee
+    EarlyCancellationFeeUnpaid = 339,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -482,7 +486,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
                     core::mem::transmute::<u32, ProposalError>(code)
                 }));
             }
-            if (300..=338).contains(&code) {
+            if (300..=339).contains(&code) {
                 return Ok(Error::Subscription(unsafe {
                     core::mem::transmute::<u32, SubscriptionError>(code)
                 }));
@@ -1582,6 +1586,34 @@ pub struct SubscriptionCancelledWithReason {
     pub subscription_id: u64,
     pub cancelled_by: Address,
     pub reason: CancellationReason,
+}
+
+// Issue #968: optional trial and minimum term arguments for `create_subscription_v2`.
+#[derive(Clone)]
+#[contracttype]
+pub struct SubscriptionOptions {
+    pub trial_period_seconds: u64, // free trial duration in seconds (0 = no trial)
+    pub min_cycles: u64,           // successful charges required before cancelling is free (0 = none)
+    pub early_cancel_fee: i128,    // fee paid by the customer to the merchant if cancelled earlier
+}
+
+// Issue #968: minimum term commitment stored per subscription. Kept under its own
+// storage key so existing `Subscription` records keep their layout.
+#[derive(Clone)]
+#[contracttype]
+pub struct SubscriptionCommitment {
+    pub min_cycles: u64,        // successful charges required before cancelling is free
+    pub early_cancel_fee: i128, // paid by the customer to the merchant if cancelled earlier
+}
+
+/// Emitted when a customer cancels inside the minimum term and pays the fee (#968).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EarlyCancellationFeeCharged {
+    pub subscription_id: u64,
+    pub customer: Address,
+    pub merchant: Address,
+    pub fee_amount: i128,
 }
 
 #[contractevent]
@@ -8917,6 +8949,48 @@ impl PaymentContract {
         metadata: String,
         trial_period_seconds: u64,
     ) -> Result<u64, Error> {
+        Self::create_subscription_v2(
+            env,
+            customer,
+            merchant,
+            amount,
+            token,
+            currency,
+            interval,
+            duration,
+            max_retries,
+            metadata,
+            SubscriptionOptions {
+                trial_period_seconds,
+                min_cycles: 0,
+                early_cancel_fee: 0,
+            },
+        )
+    }
+
+    /// Create a new subscription with a minimum term commitment (#968).
+    /// Takes the same arguments as `create_subscription`, with the trial period and
+    /// the commitment in `opts` (the contract spec allows at most 10 inputs).
+    /// `opts.min_cycles`       – successful charges the customer must make before cancelling is free (0 = no commitment)
+    /// `opts.early_cancel_fee` – fee the customer pays the merchant when cancelling inside the minimum term
+    pub fn create_subscription_v2(
+        env: Env,
+        customer: Address,
+        merchant: Address,
+        amount: i128,
+        token: Address,
+        currency: Currency,
+        interval: u64,
+        duration: u64,
+        max_retries: u64,
+        metadata: String,
+        opts: SubscriptionOptions,
+    ) -> Result<u64, Error> {
+        let SubscriptionOptions {
+            trial_period_seconds,
+            min_cycles,
+            early_cancel_fee,
+        } = opts;
         Self::require_not_paused(&env, "create_subscription")?;
         Self::require_merchant_not_paused(&env, &merchant)?;
         Self::require_registered_merchant(&env, &merchant)?;
@@ -8931,6 +9005,13 @@ impl PaymentContract {
         if interval == 0 {
             // return Err(Error::InvalidInterval);
             return Err(Error::Basic(BasicError::InvalidInterval));
+        }
+        if early_cancel_fee < 0 {
+            return Err(Error::Basic(BasicError::InvalidAmount));
+        }
+        if min_cycles == 0 && early_cancel_fee > 0 {
+            // A fee without a commitment term could never be charged.
+            return Err(Error::Basic(BasicError::InvalidInput));
         }
 
         let counter: u64 = env
@@ -8991,6 +9072,17 @@ impl PaymentContract {
             .set(&DataKey::Subscription(SubscriptionKey::Data(sub_id)), &sub);
         env.store()
             .set(&DataKey::Subscription(SubscriptionKey::Counter), &sub_id);
+
+        // Issue #968: the commitment is keyed by subscription ID, so a transfer keeps it.
+        if min_cycles > 0 {
+            env.store().set(
+                &DataKey::Subscription(SubscriptionKey::Commitment(sub_id)),
+                &SubscriptionCommitment {
+                    min_cycles,
+                    early_cancel_fee,
+                },
+            );
+        }
 
         // Index by customer
         let c_count: u64 = env
@@ -9915,6 +10007,32 @@ impl PaymentContract {
             return Err(Error::Payment(PaymentError::InvalidStatus));
         }
 
+        // Issue #968: only the customer pays the early cancellation fee. Merchant and
+        // admin cancellations are never penalised. The fee is pulled before any state
+        // changes, so a failed payment leaves the subscription active.
+        if caller == sub.customer {
+            let fee = Self::early_cancellation_fee_due(&env, &sub);
+            if fee > 0 {
+                let contract_address = env.current_contract_address();
+                let transferred = token::Client::new(&env, &sub.token).try_transfer_from(
+                    &contract_address,
+                    &sub.customer,
+                    &sub.merchant,
+                    &fee,
+                );
+                if !matches!(transferred, Ok(Ok(()))) {
+                    return Err(Error::Subscription(SubscriptionError::EarlyCancellationFeeUnpaid));
+                }
+                (EarlyCancellationFeeCharged {
+                    subscription_id,
+                    customer: sub.customer.clone(),
+                    merchant: sub.merchant.clone(),
+                    fee_amount: fee,
+                })
+                .publish(&env);
+            }
+        }
+
         sub.status = SubscriptionStatus::Cancelled;
         env.store().set(
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
@@ -10004,6 +10122,24 @@ impl PaymentContract {
         Ok(())
     }
 
+    /// Early cancellation fee owed if the customer cancels now (#968).
+    ///
+    /// Zero when there is no commitment, when `min_cycles` successful charges have
+    /// already been made, or when the subscription is already cancelled or expired.
+    fn early_cancellation_fee_due(env: &Env, sub: &Subscription) -> i128 {
+        if sub.status == SubscriptionStatus::Cancelled || sub.status == SubscriptionStatus::Expired
+        {
+            return 0;
+        }
+        let commitment: Option<SubscriptionCommitment> = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Commitment(sub.id)));
+        match commitment {
+            Some(c) if sub.payment_count < c.min_cycles => c.early_cancel_fee,
+            _ => 0,
+        }
+    }
+
     /// Records a subscription cancellation in the merchant's churn counters (#770).
     fn record_churn(env: &Env, merchant: &Address, reason: &CancellationReason) {
         let total: u64 = env
@@ -10085,6 +10221,25 @@ impl PaymentContract {
             .get(&DataKey::Subscription(SubscriptionKey::CancellationReason(
                 subscription_id,
             )))
+    }
+
+    /// Returns the early cancellation fee the customer would pay if they cancelled
+    /// now (#968). Read-only.
+    ///
+    /// # Arguments
+    /// * `subscription_id` - The subscription to inspect.
+    ///
+    /// # Returns
+    /// The fee in the subscription's token, or `0` when cancelling now is free.
+    /// Returns `SubscriptionError::NotFound` if the subscription does not exist.
+    pub fn get_early_cancellation_fee(env: Env, subscription_id: u64) -> Result<i128, Error> {
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+        Ok(Self::early_cancellation_fee_due(&env, &sub))
     }
 
     /// Transfer a subscription to another customer.
@@ -19190,4 +19345,7 @@ mod test_refund_sync;
 
 #[cfg(test)]
 mod test_dunning;
+
+#[cfg(test)]
+mod test_min_term_commitment;
 
