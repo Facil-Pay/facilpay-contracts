@@ -324,6 +324,67 @@ fn test_approve_claim_validation() {
     assert_eq!(pool.total_claims_paid, 0);
 }
 
+// ── Risk-based premium tiers (#984) ──────────────────────────────────────────
+
+#[test]
+fn test_premium_tier_applies_for_qualifying_merchant_and_is_emitted() {
+    let s = setup();
+    s.client
+        .set_insurance_config(&s.admin, &insurance_config(500, 5_000, true));
+    // A new merchant starts at the default score of 5000, so the highest
+    // qualifying tier is (5000, 50).
+    let tiers = vec![&s.env, (1_000_u32, 100_i128), (5_000_u32, 50_i128)];
+    s.client.set_insurance_premium_tiers(&s.admin, &tiers);
+
+    let escrow_id = create_escrow(&s, AMOUNT);
+    s.client.opt_into_insurance(&escrow_id);
+
+    let premium = AMOUNT * 50 / 10_000;
+    assert_eq!(s.client.get_escrow(&escrow_id).amount, AMOUNT - premium);
+    assert_eq!(s.client.get_insurance_pool(&s.token).balance, premium);
+    assert!(has_event(&s.env, "insurance_premium_charged"));
+}
+
+#[test]
+fn test_premium_falls_back_to_base_bps_when_no_tier_qualifies() {
+    let s = setup();
+    s.client
+        .set_insurance_config(&s.admin, &insurance_config(500, 5_000, true));
+    let tiers = vec![&s.env, (6_000_u32, 50_i128)];
+    s.client.set_insurance_premium_tiers(&s.admin, &tiers);
+
+    let escrow_id = create_escrow(&s, AMOUNT);
+    s.client.opt_into_insurance(&escrow_id);
+
+    let premium = AMOUNT * 500 / 10_000;
+    assert_eq!(s.client.get_escrow(&escrow_id).amount, AMOUNT - premium);
+    assert_eq!(s.client.get_insurance_pool(&s.token).balance, premium);
+}
+
+#[test]
+fn test_premium_tiers_are_admin_only_and_validated() {
+    let s = setup();
+    let stranger = Address::generate(&s.env);
+    let tiers = vec![&s.env, (1_000_u32, 100_i128)];
+    assert_eq!(
+        s.client.try_set_insurance_premium_tiers(&stranger, &tiers),
+        Err(Ok(Error::Basic(BasicError::NotAnAdmin)))
+    );
+
+    let out_of_range = vec![&s.env, (1_000_u32, 10_001_i128)];
+    assert_eq!(
+        s.client
+            .try_set_insurance_premium_tiers(&s.admin, &out_of_range),
+        Err(Ok(Error::Basic(BasicError::InvalidBps)))
+    );
+
+    let duplicate = vec![&s.env, (1_000_u32, 100_i128), (1_000_u32, 200_i128)];
+    assert_eq!(
+        s.client.try_set_insurance_premium_tiers(&s.admin, &duplicate),
+        Err(Ok(Error::Basic(BasicError::InvalidInsuranceTiers)))
+    );
+}
+
 // ── Watchdog auto-release ────────────────────────────────────────────────────
 
 #[test]

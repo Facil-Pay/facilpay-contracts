@@ -38,6 +38,8 @@ pub enum ConfigKey {
     DisputeConfig,
     InsurancePool(Address),
     InsuranceConfig,
+    // Issue #984: risk-based insurance premium tiers as (min_reputation, premium_bps)
+    InsurancePremiumTiers,
     TimeLockConfig,
     AdminClawbackEscrow(u64),
     SchemaVersion,
@@ -217,6 +219,8 @@ pub enum BasicError {
     InvalidAddress = 113,
     SchemaAlreadyAtTarget = 114,
     MigrationInProgress = 115,
+    // Issue #984: risk-based insurance premium tiers
+    InvalidInsuranceTiers = 116,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -393,7 +397,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
                     core::mem::transmute::<u32, EscrowError>(code)
                 }));
             }
-            if (100..=114).contains(&code) {
+            if (100..=116).contains(&code) {
                 return Ok(Error::Basic(unsafe {
                     core::mem::transmute::<u32, BasicError>(code)
                 }));
@@ -538,6 +542,15 @@ pub struct MinEscrowAmountUpdated {
     pub token: Address,
     pub min_amount: i128,
     pub admin: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InsurancePremiumCharged {
+    pub escrow_id: u64,
+    pub token: Address,
+    pub premium_bps: i128,
+    pub premium: i128,
 }
 
 #[contracttype]
@@ -12418,7 +12431,9 @@ impl EscrowContract {
             return Err(Error::Escrow(EscrowError::InvalidStatus));
         }
 
-        let premium = (escrow.amount * config.premium_bps) / 10000;
+        let reputation = Self::get_effective_reputation(env.clone(), escrow.merchant.clone());
+        let premium_bps = Self::insurance_premium_bps(&env, &config, reputation);
+        let premium = (escrow.amount * premium_bps) / 10000;
         if premium == 0 {
             return Ok(());
         }
@@ -12436,7 +12451,82 @@ impl EscrowContract {
             &pool,
         );
 
+        InsurancePremiumCharged {
+            escrow_id,
+            token: escrow.token.clone(),
+            premium_bps,
+            premium,
+        }
+        .publish(&env);
+
         Ok(())
+    }
+
+    /// Sets risk-based insurance premium tiers (Issue #984).
+    ///
+    /// Each tier is `(min_reputation, premium_bps)`. When an escrow opts into
+    /// insurance, the highest tier whose `min_reputation` is at or below the
+    /// merchant's effective reputation applies. An empty list clears the tiers,
+    /// and `InsuranceConfig::premium_bps` applies to every escrow again.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `admin` - Address of the signer or participant.
+    /// * `tiers` - `(min_reputation, premium_bps)` pairs.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `Err(Error)` when the operation cannot be completed.
+    pub fn set_insurance_premium_tiers(
+        env: Env,
+        admin: Address,
+        tiers: Vec<(u32, i128)>,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "set_insurance_premium_tiers")?;
+        let multisig = Self::get_multisig_config(env.clone());
+        if !multisig.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::NotAnAdmin));
+        }
+        for i in 0..tiers.len() {
+            let (min_reputation, premium_bps) = tiers.get(i).unwrap();
+            if !(0..=10000).contains(&premium_bps) {
+                return Err(Error::Basic(BasicError::InvalidBps));
+            }
+            for j in 0..i {
+                if tiers.get(j).unwrap().0 == min_reputation {
+                    return Err(Error::Basic(BasicError::InvalidInsuranceTiers));
+                }
+            }
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::InsurancePremiumTiers), &tiers);
+        Ok(())
+    }
+
+    /// Resolves the premium rate for a merchant with the given effective reputation.
+    /// Uses the highest tier the reputation qualifies for, otherwise `premium_bps`.
+    fn insurance_premium_bps(env: &Env, config: &InsuranceConfig, reputation: i128) -> i128 {
+        let tiers: Vec<(u32, i128)> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::InsurancePremiumTiers))
+            .unwrap_or(Vec::new(env));
+        let mut selected: Option<(u32, i128)> = None;
+        for (min_reputation, premium_bps) in tiers.iter() {
+            if (min_reputation as i128) > reputation {
+                continue;
+            }
+            match selected {
+                Some((best, _)) if best >= min_reputation => {}
+                _ => selected = Some((min_reputation, premium_bps)),
+            }
+        }
+        selected.map_or(config.premium_bps, |(_, premium_bps)| premium_bps)
     }
 
     /// Files a record or claim for an escrow.
