@@ -115,6 +115,10 @@ pub const MAX_STATUS_HISTORY: u32 = 10;
 /// Rolling window, in seconds, over which a merchant's skip cap is counted (#666).
 pub const SKIP_WINDOW_SECONDS: u64 = 365 * 86400;
 
+/// Length, in seconds, of the 30-day month used to normalise subscription
+/// intervals in `get_customer_subscription_spend` (#964).
+pub const SPEND_MONTH_SECONDS: u64 = 30 * 86400;
+
 #[derive(Clone)]
 #[contracttype]
 pub enum SubscriptionKey {
@@ -10161,6 +10165,87 @@ impl PaymentContract {
         result
     }
 
+    /// Spend summary over a customer's subscriptions billed in `token` (#964).
+    ///
+    /// Only `Active` subscriptions are counted; paused, cancelled, expired,
+    /// in-dunning and suspended subscriptions are excluded. Returns
+    /// `(active_count, monthly_equivalent, next_30_days_due)`:
+    /// - `active_count` – number of matching active subscriptions.
+    /// - `monthly_equivalent` – sum of `amount` normalised to a 30-day month,
+    ///   i.e. `amount * SPEND_MONTH_SECONDS / interval` per subscription.
+    /// - `next_30_days_due` – sum of charges billed within the next 30 days,
+    ///   including overdue cycles. Cycles that are not charged (inside a free
+    ///   trial, or at/after `ends_at`) are not counted.
+    ///
+    /// Read-only: no authorisation required, no errors, no events.
+    pub fn get_customer_subscription_spend(
+        env: Env,
+        customer: Address,
+        token: Address,
+    ) -> (u32, i128, i128) {
+        let total: u64 = env
+            .store()
+            .get(&DataKey::Customer(CustomerDataKey::SubscriptionCount(
+                customer.clone(),
+            )))
+            .unwrap_or(0);
+        let window_end = env.ledger().timestamp().saturating_add(SPEND_MONTH_SECONDS);
+
+        let mut active_count: u32 = 0;
+        let mut monthly_equivalent: i128 = 0;
+        let mut next_30_days_due: i128 = 0;
+
+        for i in 0..total {
+            if let Some(sub_id) =
+                env.store()
+                    .get::<u64>(&DataKey::Customer(CustomerDataKey::Subscriptions(
+                        customer.clone(),
+                        i,
+                    )))
+            {
+                if let Some(sub) = env
+                    .store()
+                    .get::<Subscription>(&DataKey::Subscription(SubscriptionKey::Data(sub_id)))
+                {
+                    if sub.status != SubscriptionStatus::Active
+                        || sub.token != token
+                        || sub.interval == 0
+                    {
+                        continue;
+                    }
+
+                    active_count = active_count.saturating_add(1);
+                    monthly_equivalent = monthly_equivalent.saturating_add(
+                        sub.amount.saturating_mul(SPEND_MONTH_SECONDS as i128)
+                            / sub.interval as i128,
+                    );
+
+                    // First cycle that is actually billed: cycles that fall inside
+                    // a free trial are skipped without a charge.
+                    let mut first = sub.next_payment_at;
+                    if sub.trial_data.ends_at > first {
+                        let skipped = (sub.trial_data.ends_at - first - 1) / sub.interval + 1;
+                        first = first.saturating_add(skipped.saturating_mul(sub.interval));
+                    }
+
+                    // No charge at or after `ends_at` (0 = no hard end).
+                    let mut limit = window_end;
+                    if sub.ends_at > 0 {
+                        limit = limit.min(sub.ends_at - 1);
+                    }
+
+                    if first <= limit {
+                        let cycles = ((limit - first) / sub.interval + 1) as i128;
+                        next_30_days_due = next_30_days_due
+                            .saturating_add(sub.amount.saturating_mul(cycles));
+                    }
+                }
+            }
+        }
+
+        (active_count, monthly_equivalent, next_30_days_due)
+    }
+
     /// Paginated list of subscriptions for a merchant.
     pub fn get_subscriptions_by_merchant(
         env: Env,
@@ -18597,6 +18682,9 @@ mod test_subscription_groups;
 
 #[cfg(test)]
 mod test_subscriptions_due;
+
+#[cfg(test)]
+mod test_subscription_spend;
 
 #[cfg(test)]
 mod test_finality_delay;

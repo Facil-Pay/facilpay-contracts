@@ -589,6 +589,20 @@ Lets a keeper find subscriptions due for billing without scanning every subscrip
 - **Errors:** none — returns an empty `Vec` if nothing matches.
 - **Events:** none.
 
+**`get_customer_subscription_spend(customer, token) -> (u32, i128, i128)`** — **(Issue #964)**
+
+Returns a customer's subscription spend summary for one token, so a customer can see what they pay per period without iterating every subscription. Returns `(active_count, monthly_equivalent, next_30_days_due)`.
+
+- **`customer`** — the customer whose subscriptions are summarised.
+- **`token`** — only subscriptions billed in this token are counted. Amounts in different tokens are never summed.
+- **`active_count`** — number of `Active` subscriptions.
+- **`monthly_equivalent`** — sum of each subscription's `amount` normalised to a 30-day month: `amount * 2_592_000 / interval` (`interval` in seconds). For example, 1200 per 365 days gives 98 per month (rounded down).
+- **`next_30_days_due`** — sum of the charges billed within the next 30 days, including overdue cycles. A weekly subscription can contribute several charges. Cycles that are not charged are excluded: those inside a free trial and those at or after `ends_at`.
+- **Status filter:** only `SubscriptionStatus::Active` is counted. `Paused`, `Cancelled`, `Expired`, `InDunning` and `Suspended` subscriptions are excluded from all three values.
+- No authorization required; read-only.
+- **Errors:** none — an unknown customer or token returns `(0, 0, 0)`.
+- **Events:** none.
+
 #### Cancellation Reasons & Churn Analytics (Issue #770)
 
 Merchants can finally see *why* customers leave. `cancel_subscription_with_reason` records a
