@@ -337,6 +337,8 @@ pub enum ActionError {
     MaxNotesPerEscrowReached = 347,
     // Issue #885: absolute fee cap
     InvalidMaxFee = 348,
+    // Issue #996: optional tip on escrow release
+    InvalidTipAmount = 349,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -383,7 +385,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (300..=338).contains(&code) {
+            if (300..=338).contains(&code) || (346..=349).contains(&code) {
                 return Ok(Error::Action(unsafe {
                     core::mem::transmute::<u32, ActionError>(code)
                 }));
@@ -821,6 +823,7 @@ pub struct EscrowReleased {
     pub recipient: Address,
     pub amount: i128,
     pub token: Address,
+    pub tip_amount: i128,
 }
 
 #[contractevent]
@@ -5460,7 +5463,55 @@ impl EscrowContract {
             }
         }
 
-        Self::internal_release_escrow(env, admin, escrow_id, early_release, None)
+        Self::internal_release_escrow(env, admin, escrow_id, early_release, None, 0)
+    }
+
+    /// Issue #996: the customer releases an escrow and tips the merchant in the same call.
+    ///
+    /// The tip is transferred from the customer to the escrow's merchant in the escrow token.
+    /// It is not subject to the escrow fee and does not count toward the escrow amount.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `customer` - The escrow's customer; must authorize the call.
+    /// * `escrow_id` - Identifier of the escrow to release.
+    /// * `tip_amount` - Positive tip in the escrow token.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `Err(Error)` when the operation cannot be completed.
+    pub fn release_escrow_with_tip(
+        env: Env,
+        customer: Address,
+        escrow_id: u64,
+        tip_amount: i128,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        customer.require_auth();
+        Self::require_not_paused(&env, "release_escrow_with_tip")?;
+
+        if tip_amount <= 0 {
+            return Err(Error::Action(ActionError::InvalidTipAmount));
+        }
+
+        let escrow: Escrow = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+            .ok_or(Error::Escrow(EscrowError::NotFound))?;
+        if escrow.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        if EscrowContract::verify_observer_access(env.clone(), escrow_id, customer.clone()) {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        // The customer's own release is the consent that the timelock and hold period would
+        // otherwise gate, so it is processed as an early release.
+        Self::internal_release_escrow(env, customer, escrow_id, true, None, tip_amount)
     }
 
     fn can_release_escrow(env: Env, escrow_id: u64, early_release: bool) -> Result<(), Error> {
@@ -5527,6 +5578,7 @@ impl EscrowContract {
         escrow_id: u64,
         early_release: bool,
         recipient_override: Option<Address>,
+        tip_amount: i128,
     ) -> Result<(), Error> {
         let current_time: u64 = env.ledger().timestamp();
 
@@ -5556,6 +5608,15 @@ impl EscrowContract {
             env.storage()
                 .instance()
                 .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
+        }
+
+        // Issue #996: the tip is paid by the customer directly and is fee-exempt.
+        if tip_amount > 0 {
+            token::Client::new(&env, &escrow.token).transfer(
+                &escrow.customer,
+                &escrow.merchant,
+                &tip_amount,
+            );
         }
 
         let fee_amount = Self::escrow_fee_amount(&env, &escrow, escrow.amount);
@@ -5686,6 +5747,7 @@ impl EscrowContract {
             recipient,
             amount: escrow.amount,
             token: escrow.token,
+            tip_amount,
         }
         .publish(&env);
 
@@ -6050,7 +6112,7 @@ impl EscrowContract {
         .publish(&env);
 
         // Proceed with the release (acting as admin)
-        Self::internal_release_escrow(env, delegate, escrow_id, false, None)
+        Self::internal_release_escrow(env, delegate, escrow_id, false, None, 0)
     }
 
     /// Files or manages a dispute for an escrow.
@@ -10356,6 +10418,7 @@ impl EscrowContract {
                     recipient: escrow.merchant.clone(),
                     amount: escrow.amount,
                     token: escrow.token,
+                    tip_amount: 0,
                 }
                 .publish(env);
             }
@@ -10651,6 +10714,7 @@ impl EscrowContract {
                     action.escrow_id,
                     true,
                     None,
+                    0,
                 )?;
             }
             _ => {}
@@ -14754,6 +14818,7 @@ impl EscrowContract {
                 id,
                 false,
                 request.override_recipient.clone(),
+                0,
             ) {
                 Ok(_) => succeeded.push_back(id),
                 Err(e) => {
@@ -17056,3 +17121,6 @@ mod oracle_conditional_test;
 
 #[cfg(test)]
 mod clawback_test;
+
+#[cfg(test)]
+mod tip_release_test;

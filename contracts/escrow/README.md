@@ -101,6 +101,7 @@ The private `weighted_auto_resolve` function sums evidence weights separately fo
 - get_escrow_by_reference: Looks up an escrow by merchant and order reference.
 - get_escrow_reference: Returns the order reference an escrow was created with, if any.
 - release_escrow: Releases the held funds to the recipient once the agreed-upon conditions are successfully met.
+- release_escrow_with_tip: Customer-authorized release that also tips the merchant in the escrow token; see [Release with Tip](#release-with-tip-issue-996).
 - dispute_escrow: Flags the escrow transaction for administrative arbitration if participants cannot reach a consensus.
 - withdraw_dispute: Lets the party that opened a dispute withdraw it before resolution, returning the escrow to `Locked` and refunding any dispute collateral.
 - set_token_escrow_fee_config: Admin-only. Sets a fee config for one token that overrides the global escrow fee config.
@@ -1776,3 +1777,30 @@ Any creation with `amount < min_amount` fails with `EscrowError::AmountBelowMini
 The check is applied to every creation path: single escrows and their reference/beneficiary/multisig
 variants, templates and recurring schedules, batch entries (per-entry error code `345`),
 multi-party escrows, every token of a multi-token escrow, and child escrows.
+
+## Release with Tip (Issue #996)
+
+A customer who is happy with a delivery can release the escrow and tip the merchant in one call.
+`release_escrow` is unchanged and still pays exactly the escrowed amount.
+
+| Function | Parameters | Returns | Authorization / errors | Event |
+|---|---|---|---|---|
+| `release_escrow_with_tip` | `env: Env`, `customer: Address`, `escrow_id: u64`, `tip_amount: i128` | `Result<(), Error>` | `customer.require_auth()`; `BasicError::ContractPaused` when paused; `ActionError::InvalidTipAmount` (code `349`) when `tip_amount <= 0`; `EscrowError::NotFound` when the escrow does not exist; `BasicError::Unauthorized` when `customer` is not the escrow's customer or is an observer | `EscrowReleased` (with `tip_amount`) and the usual release events |
+
+- The tip is transferred from `customer` to the escrow's `merchant` in the escrow's token, before the
+  escrow payout. If the customer's balance is insufficient, the transfer fails and the release is
+  rolled back.
+- Tips are **fee-exempt**: the platform fee is computed on `escrow.amount` only, and no fee is taken
+  from `tip_amount`. The merchant receives `escrow.amount - fee + tip_amount`.
+- The release is processed as an early release, so the release timestamp and minimum hold period do
+  not block it. Multi-signature release approvals, if configured, are still required.
+- A tip is paid to the merchant even when the escrow has beneficiary shares. The tip does not count
+  toward `escrow.amount` in `EscrowAnalytics` or `get_escrow_analytics`.
+
+`EscrowReleased` now carries a `tip_amount: i128` field. It is `0` for every release that does not
+use `release_escrow_with_tip`, including `release_escrow`, batch releases, and timelocked or
+delegated releases.
+
+```rust
+client.release_escrow_with_tip(&customer, &escrow_id, &50_0000000);
+```
