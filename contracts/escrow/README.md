@@ -1301,6 +1301,20 @@ A merchant that receives into a cold wallet can have releases paid there directl
 
 **Errors:** `ActionError::InvalidPayoutAddress` (353) when `payout_address` is this contract's own address, since funds sent there could never be released. `ContractPaused` when paused.
 
+## Merchant-scoped escrow hooks (issue #987)
+
+`register_escrow_hook` (see the hook errors in `ActionError codes 317–338`) fires for every escrow on the platform. A merchant-scoped hook fires only for escrows whose merchant is the scoped merchant. Unscoped hooks are unchanged.
+
+| Function | Parameters | Description |
+|---|---|---|
+| `register_merchant_escrow_hook(caller, subscriber, merchant, events)` | `caller: Address`, `subscriber: Address`, `merchant: Address`, `events: Vec<EscrowEventType>` | `caller` must authorize and must be `merchant` or a multisig admin. `subscriber` must answer the `ping` check. Returns the new `hook_id`. Each event in `events` is delivered to `subscriber` via `on_escrow_event` only for escrows whose merchant is `merchant`. |
+
+**Behaviour:** the scope is checked when an event fires, against the escrow's current merchant. Only the subscriber can deregister the hook (`deregister_escrow_hook`), as for unscoped hooks. The per-event limit (`MaxHooksPerEventReached`) counts scoped and unscoped hooks together.
+
+**Errors:** `BasicError::Unauthorized` (100) when `caller` is neither `merchant` nor a multisig admin. `ContractPaused` when paused. The `register_escrow_hook` errors `InvalidStatus`, `InvalidHookAddress` (322) and `MaxHooksPerEventReached` (321) also apply.
+
+**Events:** `MerchantEscrowHookRegistered { hook_id, subscriber, merchant, event_count }` (topic `merchant_escrow_hook_registered`) on success. It is emitted instead of `EscrowHookRegistered`. Deregistration emits `EscrowHookDeregistered` as before.
+
 ## Partial release (issue #687)
 
 `release_partial(admin, escrow_id, amount)` releases part of a standard escrow's locked funds to the merchant.

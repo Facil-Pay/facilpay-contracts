@@ -173,6 +173,8 @@ pub enum HookKey {
     ByEventCount(EscrowEventType),
     BySubscriber(Address, u64),
     BySubscriberCount(Address),
+    // Issue #987: merchant whose escrows a scoped hook is restricted to.
+    HookMerchant(u64),
 }
 
 // Overflow escrow keys: `EscrowKey` is at the Soroban 50-case union limit.
@@ -2254,6 +2256,16 @@ pub struct EscrowNotificationHook {
 pub struct EscrowHookRegistered {
     pub hook_id: u64,
     pub subscriber: Address,
+    pub event_count: u32,
+}
+
+// Issue #987: emitted instead of `EscrowHookRegistered` for merchant-scoped hooks.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantEscrowHookRegistered {
+    pub hook_id: u64,
+    pub subscriber: Address,
+    pub merchant: Address,
     pub event_count: u32,
 }
 
@@ -16620,6 +16632,60 @@ impl EscrowContract {
         subscriber.require_auth();
         Self::require_not_paused(&env, "register_escrow_hook")?;
 
+        let hook_id = Self::add_escrow_hook(env.clone(), subscriber.clone(), events.clone())?;
+
+        (EscrowHookRegistered {
+            hook_id,
+            subscriber,
+            event_count: events.len(),
+        })
+        .publish(&env);
+
+        Ok(hook_id)
+    }
+
+    /// Issue #987: registers a notification hook that only fires for escrows
+    /// whose merchant is `merchant`. `caller` must be that merchant or a
+    /// multisig admin, and must authorize the call. `subscriber` must answer
+    /// the `ping` check, as for `register_escrow_hook`.
+    pub fn register_merchant_escrow_hook(
+        env: Env,
+        caller: Address,
+        subscriber: Address,
+        merchant: Address,
+        events: Vec<EscrowEventType>,
+    ) -> Result<u64, Error> {
+        Self::bump_instance_ttl(&env);
+        caller.require_auth();
+        Self::require_not_paused(&env, "register_merchant_escrow_hook")?;
+
+        let multisig = Self::get_multisig_config(env.clone());
+        if caller != merchant && !multisig.admins.contains(&caller) {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        let hook_id = Self::add_escrow_hook(env.clone(), subscriber.clone(), events.clone())?;
+        env.storage()
+            .instance()
+            .set(&DataKey::Hook(HookKey::HookMerchant(hook_id)), &merchant);
+
+        (MerchantEscrowHookRegistered {
+            hook_id,
+            subscriber,
+            merchant,
+            event_count: events.len(),
+        })
+        .publish(&env);
+
+        Ok(hook_id)
+    }
+
+    /// Validates and stores a hook subscription, returning its new ID.
+    fn add_escrow_hook(
+        env: Env,
+        subscriber: Address,
+        events: Vec<EscrowEventType>,
+    ) -> Result<u64, Error> {
         if events.is_empty() {
             return Err(Error::Escrow(EscrowError::InvalidStatus));
         }
@@ -16690,13 +16756,6 @@ impl EscrowContract {
             &DataKey::Hook(HookKey::BySubscriberCount(subscriber.clone())),
             &(sub_count + 1),
         );
-
-        (EscrowHookRegistered {
-            hook_id,
-            subscriber,
-            event_count: events.len(),
-        })
-        .publish(&env);
 
         Ok(hook_id)
     }
@@ -17035,6 +17094,23 @@ impl EscrowContract {
         Ok(())
     }
 
+    /// Issue #987: unscoped hooks match every escrow; merchant-scoped hooks
+    /// match only escrows whose merchant is the scoped merchant.
+    fn hook_in_scope(env: &Env, hook_id: u64, escrow_id: u64) -> bool {
+        let scope: Option<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Hook(HookKey::HookMerchant(hook_id)));
+        match scope {
+            None => true,
+            Some(merchant) => env
+                .storage()
+                .instance()
+                .get::<DataKey, Escrow>(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+                .is_some_and(|escrow| escrow.merchant == merchant),
+        }
+    }
+
     fn invoke_escrow_hooks(env: &Env, event_type: EscrowEventType, escrow_id: u64) {
         let count: u32 = env
             .storage()
@@ -17056,7 +17132,10 @@ impl EscrowContract {
                     .instance()
                     .get::<DataKey, EscrowNotificationHook>(&DataKey::Hook(HookKey::Hook(hook_id)))
                 {
-                    if hook.active && hook.events.contains(&event_type) {
+                    if hook.active
+                        && hook.events.contains(&event_type)
+                        && Self::hook_in_scope(env, hook.hook_id, escrow_id)
+                    {
                         let result = env.try_invoke_contract::<(), soroban_sdk::InvokeError>(
                             &hook.subscriber,
                             &Symbol::new(env, "on_escrow_event"),
@@ -17425,3 +17504,7 @@ mod fee_rebate_test;
 
 // Issue #988: merchant escrow payout address
 mod payout_address_test;
+
+// Issue #987: merchant-scoped escrow hooks
+#[cfg(test)]
+mod merchant_hook_scope_test;
