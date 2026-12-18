@@ -1021,6 +1021,48 @@ When the refund contract pays out a refund, it calls `record_refund` here so the
 | `update_dunning_config(admin, config)`             | Update the dunning configuration (alias for `set_dunning_config`).                       |
 | `manually_resolve_dunning(admin, subscription_id)` | Alias for `resolve_dunning`.                                                             |
 
+### Renewal Ceiling & Approval (Issue #967)
+
+Usage-based or price-changing subscriptions can renew at a higher amount than the customer expects. A customer can set a ceiling on a subscription. A renewal that would charge more than the ceiling is held until the customer approves it.
+
+| Function | Description |
+| --- | --- |
+| `set_renewal_ceiling(customer, subscription_id, max_amount)` | Customer (must authorize) sets the largest renewal charge allowed without approval. Replaces any earlier ceiling. |
+| `get_renewal_ceiling(subscription_id)` | Returns the ceiling as an `i128`, or `None` if none is set. |
+| `approve_pending_renewal(customer, subscription_id)` | Customer (must authorize) approves the held renewal. The approved amount is charged by the next billing attempt. |
+
+#### Parameters
+
+| Parameter | Rule |
+| --- | --- |
+| `max_amount` | `> 0`. A renewal whose charge is `<= max_amount` is processed as usual. |
+| `RENEWAL_APPROVAL_GRACE_SECONDS` | Fixed at 7 days (`7 * 86400`). Time a held renewal waits for approval before it enters dunning. |
+
+#### How Renewal Approval Works
+
+- **Hold.** When a renewal is due and its charge (after discounts and seat credit) is above the ceiling, nothing is transferred. The subscription becomes `SubscriptionStatus::AwaitingApproval` and `RenewalAwaitingApproval` is emitted. The spend limit is not charged for a held renewal.
+- **Approval.** `approve_pending_renewal` marks the held renewal as approved and returns an `AwaitingApproval` subscription to `Active`. Billing then charges the approved amount on the next `execute_recurring_payment` (or `execute_recurring_payments_batch`) call. An approval given while the subscription is `InDunning` lets the next dunning retry charge the amount.
+- **Grace period.** While the grace period runs, `execute_recurring_payment` returns `RenewalAwaitingApproval` and nothing is charged. If it passes with no approval, the subscription enters the dunning flow (`InDunning`), using the configured dunning backoff.
+- **Dunning.** A dunning retry (`execute_recurring_payment` or `retry_failed_payment`) never charges a renewal above the ceiling that has not been approved. Such retries count as failed attempts, so the subscription is suspended once `max_retries` is reached.
+- **Clearing.** After a renewal above the ceiling is charged, its approval record is removed. The next renewal above the ceiling needs a new approval.
+- **Ceiling changes.** Raising or lowering the ceiling does not approve a renewal that is already held. The customer must call `approve_pending_renewal`.
+
+#### Errors
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | Caller is not the subscription's customer |
+| `BasicError::InvalidAmount` | `121` | `max_amount` is zero or negative |
+| `SubscriptionError::NotFound` | `300` | No subscription with this ID |
+| `SubscriptionError::NotAwaitingApproval` | `337` | `approve_pending_renewal` is called with no unapproved renewal held (the subscription is not `AwaitingApproval` or `InDunning`, or the renewal is already approved). Also returned by `execute_recurring_payment` when a held renewal has no approval record. |
+| `SubscriptionError::RenewalAwaitingApproval` | `338` | `execute_recurring_payment` is called while a held renewal is still inside the grace period |
+
+#### Events
+
+| Event | Fields | Emitted by |
+| --- | --- | --- |
+| `RenewalAwaitingApproval` | `subscription_id`, `amount`, `max_amount`, `approval_deadline` | A renewal above the ceiling is held instead of charged |
+
 ### Subscription Groups
 
 | Function                                              | Description                                                                            |

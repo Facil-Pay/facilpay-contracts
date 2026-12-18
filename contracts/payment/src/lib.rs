@@ -115,6 +115,10 @@ pub const MAX_STATUS_HISTORY: u32 = 10;
 /// Rolling window, in seconds, over which a merchant's skip cap is counted (#666).
 pub const SKIP_WINDOW_SECONDS: u64 = 365 * 86400;
 
+/// Seconds a renewal above the customer's ceiling waits for approval before it
+/// enters the dunning flow (#967).
+pub const RENEWAL_APPROVAL_GRACE_SECONDS: u64 = 7 * 86400;
+
 #[derive(Clone)]
 #[contracttype]
 pub enum SubscriptionKey {
@@ -140,6 +144,10 @@ pub enum SubscriptionKey {
     SeatBounds(u64),
     // Issue #770: churn reason recorded on cancellation
     CancellationReason(u64),
+    // Issue #967: customer ceiling on a single renewal charge
+    RenewalCeiling(u64),
+    // Issue #967: renewal held above the ceiling, awaiting customer approval
+    PendingRenewal(u64),
 }
 
 #[derive(Clone)]
@@ -322,6 +330,9 @@ pub enum SubscriptionError {
     // Issue #902: seat bounds on seat-based subscriptions
     SeatsOutOfBounds = 335,
     InvalidSeatBounds = 336,
+    // Issue #967: renewal approval
+    NotAwaitingApproval = 337,
+    RenewalAwaitingApproval = 338,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -470,7 +481,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
                     core::mem::transmute::<u32, ProposalError>(code)
                 }));
             }
-            if (300..=336).contains(&code) {
+            if (300..=338).contains(&code) {
                 return Ok(Error::Subscription(unsafe {
                     core::mem::transmute::<u32, SubscriptionError>(code)
                 }));
@@ -750,6 +761,8 @@ pub enum SubscriptionStatus {
     Expired,
     InDunning,
     Suspended,
+    // Issue #967: renewal exceeded the customer's ceiling and awaits approval
+    AwaitingApproval,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1883,6 +1896,16 @@ pub struct DunningResolved {
     pub resolved_at: u64,
 }
 
+// Issue #967: a renewal above the customer's ceiling was held for approval.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RenewalAwaitingApproval {
+    pub subscription_id: u64,
+    pub amount: i128,
+    pub max_amount: i128,
+    pub approval_deadline: u64,
+}
+
 // Issue #673: installment schedule events
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2040,6 +2063,15 @@ pub struct DunningState {
     pub backoff_seconds: u64,
     pub max_retries: u32,
     pub last_failed_at: u64,
+}
+
+// Issue #967: a renewal held because it exceeds the customer's ceiling.
+#[derive(Clone)]
+#[contracttype]
+pub struct PendingRenewal {
+    /// Unapproved renewals enter dunning once this timestamp has passed.
+    pub grace_ends_at: u64,
+    pub approved: bool,
 }
 
 #[derive(Clone)]
@@ -8773,6 +8805,35 @@ impl PaymentContract {
                 .unwrap();
         }
 
+        // Issue #967: a renewal held for approval is not charged. Once the grace
+        // period passes without approval it enters the dunning flow.
+        if sub.status == SubscriptionStatus::AwaitingApproval {
+            let pending: PendingRenewal = env
+                .store()
+                .get(&DataKey::Subscription(SubscriptionKey::PendingRenewal(
+                    subscription_id,
+                )))
+                .ok_or(Error::Subscription(SubscriptionError::NotAwaitingApproval))?;
+
+            if now < pending.grace_ends_at {
+                return Err(Error::Subscription(SubscriptionError::RenewalAwaitingApproval));
+            }
+
+            PaymentContract::enter_dunning(
+                &env,
+                subscription_id,
+                String::from_str(&env, "Renewal not approved"),
+            );
+
+            (RecurringPaymentFailed {
+                subscription_id,
+                retry_count: sub.retry_count + 1,
+            })
+            .publish(&env);
+
+            return Ok(());
+        }
+
         // InDunning path: enforce on-chain backoff before retrying
         if sub.status == SubscriptionStatus::InDunning {
             let mut dunning: DunningState = env
@@ -8814,15 +8875,18 @@ impl PaymentContract {
 
             let token_client = token::Client::new(&env, &sub.token);
             let contract_address = env.current_contract_address();
-            let transfer_ok = (credit_used > 0 && charge_amount == 0)
-                || token_client
-                    .try_transfer_from(
-                        &contract_address,
-                        &sub.customer,
-                        &sub.merchant,
-                        &charge_amount,
-                    )
-                    .is_ok();
+            // Issue #967: a dunning retry may not charge a renewal held above the ceiling
+            let held = Self::renewal_held(&env, subscription_id, charge_amount);
+            let transfer_ok = !held
+                && ((credit_used > 0 && charge_amount == 0)
+                    || token_client
+                        .try_transfer_from(
+                            &contract_address,
+                            &sub.customer,
+                            &sub.merchant,
+                            &charge_amount,
+                        )
+                        .is_ok());
 
             if transfer_ok {
                 Self::set_subscription_seat_credit(
@@ -8830,6 +8894,7 @@ impl PaymentContract {
                     subscription_id,
                     seat_credit - credit_used,
                 );
+                Self::clear_pending_renewal(&env, subscription_id);
                 sub.payment_count += 1;
                 sub.retry_count = 0;
                 let old_next_payment_at = sub.next_payment_at;
@@ -8958,6 +9023,34 @@ impl PaymentContract {
         let seat_credit = Self::get_subscription_seat_credit(env.clone(), subscription_id);
         let credit_used = seat_credit.min(gross_amount).max(0);
         let charge_amount = gross_amount - credit_used;
+
+        // Issue #967: hold a renewal above the customer's ceiling until it is approved
+        if Self::renewal_held(&env, subscription_id, charge_amount) {
+            let grace_ends_at = now + RENEWAL_APPROVAL_GRACE_SECONDS;
+            env.store().set(
+                &DataKey::Subscription(SubscriptionKey::PendingRenewal(subscription_id)),
+                &PendingRenewal {
+                    grace_ends_at,
+                    approved: false,
+                },
+            );
+            sub.status = SubscriptionStatus::AwaitingApproval;
+            env.store().set(
+                &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
+                &sub,
+            );
+
+            (RenewalAwaitingApproval {
+                subscription_id,
+                amount: charge_amount,
+                max_amount: Self::get_renewal_ceiling(env.clone(), subscription_id).unwrap_or(0),
+                approval_deadline: grace_ends_at,
+            })
+            .publish(&env);
+
+            return Ok(());
+        }
+
         if PaymentContract::check_and_update_spend_limit(&env, &sub.customer, charge_amount)
             .is_err()
         {
@@ -8994,6 +9087,7 @@ impl PaymentContract {
 
         if transfer_ok {
             Self::set_subscription_seat_credit(&env, subscription_id, seat_credit - credit_used);
+            Self::clear_pending_renewal(&env, subscription_id);
 
             // Mark converted on first post-trial charge
             if sub.trial_data.ends_at > 0 && !sub.trial_data.converted {
@@ -10256,6 +10350,115 @@ impl PaymentContract {
             .get(&DataKey::State(StateDataKey::DunningState(subscription_id)))
     }
 
+    /// Sets the most a single renewal of a subscription may charge without the
+    /// customer's approval (#967). A renewal above this amount is held as
+    /// `AwaitingApproval` and emits `RenewalAwaitingApproval`.
+    ///
+    /// # Arguments
+    /// * `customer` - The subscription's customer (must authorize)
+    /// * `subscription_id` - The subscription to set the ceiling on
+    /// * `max_amount` - The largest renewal charge allowed without approval (must be positive)
+    ///
+    /// # Errors
+    /// - `Unauthorized` if the caller is not the subscription's customer
+    /// - `InvalidAmount` if `max_amount` is not positive
+    /// - `SubscriptionError::NotFound` if the subscription does not exist
+    pub fn set_renewal_ceiling(
+        env: Env,
+        customer: Address,
+        subscription_id: u64,
+        max_amount: i128,
+    ) -> Result<(), Error> {
+        customer.require_auth();
+
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+        if sub.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if max_amount <= 0 {
+            return Err(Error::Basic(BasicError::InvalidAmount));
+        }
+
+        env.store().set(
+            &DataKey::Subscription(SubscriptionKey::RenewalCeiling(subscription_id)),
+            &max_amount,
+        );
+
+        Ok(())
+    }
+
+    /// Returns the renewal ceiling set for a subscription, if any (#967).
+    pub fn get_renewal_ceiling(env: Env, subscription_id: u64) -> Option<i128> {
+        env.store()
+            .get(&DataKey::Subscription(SubscriptionKey::RenewalCeiling(
+                subscription_id,
+            )))
+    }
+
+    /// Approves a renewal that was held because it exceeded the customer's
+    /// renewal ceiling (#967). The approved amount is charged by the next
+    /// billing attempt: `execute_recurring_payment`, or a dunning retry if the
+    /// renewal has already entered dunning.
+    ///
+    /// # Arguments
+    /// * `customer` - The subscription's customer (must authorize)
+    /// * `subscription_id` - The subscription whose held renewal is approved
+    ///
+    /// # Errors
+    /// - `Unauthorized` if the caller is not the subscription's customer
+    /// - `SubscriptionError::NotFound` if the subscription does not exist
+    /// - `SubscriptionError::NotAwaitingApproval` if no unapproved renewal is held
+    pub fn approve_pending_renewal(
+        env: Env,
+        customer: Address,
+        subscription_id: u64,
+    ) -> Result<(), Error> {
+        customer.require_auth();
+
+        let mut sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+        if sub.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if sub.status != SubscriptionStatus::AwaitingApproval
+            && sub.status != SubscriptionStatus::InDunning
+        {
+            return Err(Error::Subscription(SubscriptionError::NotAwaitingApproval));
+        }
+
+        let pending_key = DataKey::Subscription(SubscriptionKey::PendingRenewal(subscription_id));
+        let mut pending: PendingRenewal = env
+            .store()
+            .get(&pending_key)
+            .ok_or(Error::Subscription(SubscriptionError::NotAwaitingApproval))?;
+        if pending.approved {
+            return Err(Error::Subscription(SubscriptionError::NotAwaitingApproval));
+        }
+
+        pending.approved = true;
+        env.store().set(&pending_key, &pending);
+
+        // Resume billing; the next execution charges the approved renewal.
+        if sub.status == SubscriptionStatus::AwaitingApproval {
+            sub.status = SubscriptionStatus::Active;
+            env.store().set(
+                &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
+                &sub,
+            );
+        }
+
+        Ok(())
+    }
+
     /// Retry a failed payment for a subscription in dunning.
     /// Validates that the retry is due before attempting.
     pub fn retry_failed_payment(env: Env, subscription_id: u64) -> Result<(), Error> {
@@ -10297,14 +10500,16 @@ impl PaymentContract {
         let token_client = token::Client::new(&env, &sub.token);
         let contract_address = env.current_contract_address();
 
-        let transfer_ok = token_client
-            .try_transfer_from(
-                &contract_address,
-                &sub.customer,
-                &sub.merchant,
-                &charge_amount,
-            )
-            .is_ok();
+        // Issue #967: a dunning retry may not charge a renewal held above the ceiling
+        let transfer_ok = !Self::renewal_held(&env, subscription_id, charge_amount)
+            && token_client
+                .try_transfer_from(
+                    &contract_address,
+                    &sub.customer,
+                    &sub.merchant,
+                    &charge_amount,
+                )
+                .is_ok();
 
         if transfer_ok {
             sub.payment_count += 1;
@@ -10326,6 +10531,7 @@ impl PaymentContract {
             );
             env.store()
                 .remove(&DataKey::State(StateDataKey::DunningState(subscription_id)));
+            Self::clear_pending_renewal(&env, subscription_id);
 
             (DunningResolved {
                 subscription_id,
@@ -10528,6 +10734,29 @@ impl PaymentContract {
     }
 
     /// Internal function to enter dunning for a subscription.
+    /// Issue #967: true when `charge_amount` exceeds the customer's renewal ceiling
+    /// and the renewal has not been approved.
+    fn renewal_held(env: &Env, subscription_id: u64, charge_amount: i128) -> bool {
+        let Some(ceiling) = Self::get_renewal_ceiling(env.clone(), subscription_id) else {
+            return false;
+        };
+        if charge_amount <= ceiling {
+            return false;
+        }
+        let pending_key = DataKey::Subscription(SubscriptionKey::PendingRenewal(subscription_id));
+        !env.store()
+            .get::<PendingRenewal>(&pending_key)
+            .is_some_and(|pending| pending.approved)
+    }
+
+    /// Issue #967: drops the held-renewal record once a renewal has been charged.
+    fn clear_pending_renewal(env: &Env, subscription_id: u64) {
+        let key = DataKey::Subscription(SubscriptionKey::PendingRenewal(subscription_id));
+        if env.store().has(&key) {
+            env.store().remove(&key);
+        }
+    }
+
     fn enter_dunning(env: &Env, subscription_id: u64, _reason: String) {
         let config = PaymentContract::get_dunning_config(env.clone());
         let now = env.ledger().timestamp();
@@ -18725,4 +18954,7 @@ mod test_refund_sync;
 
 #[cfg(test)]
 mod test_dunning;
+
+#[cfg(test)]
+mod test_renewal_ceiling;
 
