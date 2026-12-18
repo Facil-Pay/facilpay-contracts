@@ -138,6 +138,8 @@ pub enum SubscriptionKey {
     SeatCredit(u64),
     // Issue #902: merchant-set min/max seat bounds
     SeatBounds(u64),
+    // Issue #973: seat count to apply at the next successful renewal
+    ScheduledQuantity(u64),
     // Issue #770: churn reason recorded on cancellation
     CancellationReason(u64),
 }
@@ -325,6 +327,9 @@ pub enum SubscriptionError {
     // Issue #902: seat bounds on seat-based subscriptions
     SeatsOutOfBounds = 335,
     InvalidSeatBounds = 336,
+    // Issue #973: seat change scheduled for the next successful renewal
+    QuantityChangeAlreadyScheduled = 337,
+    NoQuantityChangeScheduled = 338,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -473,7 +478,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
                     core::mem::transmute::<u32, ProposalError>(code)
                 }));
             }
-            if (300..=336).contains(&code) {
+            if (300..=338).contains(&code) {
                 return Ok(Error::Subscription(unsafe {
                     core::mem::transmute::<u32, SubscriptionError>(code)
                 }));
@@ -1819,6 +1824,26 @@ pub struct SubscriptionQuantityChanged {
     pub unit_amount: i128,
     pub new_amount: i128,
     pub proration_amount: i128, // positive = charged now, negative = credited to the next charges
+}
+
+// Issue #973: seat change scheduled for the next successful renewal
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuantityChangeScheduled {
+    pub subscription_id: u64,
+    pub current_quantity: u32,
+    pub new_quantity: u32,
+    pub effective_at: u64,
+}
+
+// Issue #973: scheduled seat change applied by a successful renewal
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuantityChangeApplied {
+    pub subscription_id: u64,
+    pub old_quantity: u32,
+    pub new_quantity: u32,
+    pub new_amount: i128,
 }
 
 // issue #665: merchant-proposed price change requiring customer consent
@@ -8906,7 +8931,7 @@ impl PaymentContract {
             let gross_amount = PaymentContract::get_discounted_subscription_amount(
                 &env,
                 subscription_id,
-                sub.amount,
+                Self::renewal_amount(&env, &sub)?,
             );
             // issue #753: deduct any seat-proration credit
             let seat_credit = Self::get_subscription_seat_credit(env.clone(), subscription_id);
@@ -8936,6 +8961,7 @@ impl PaymentContract {
                     subscription_id,
                     seat_credit - credit_used,
                 );
+                Self::apply_scheduled_quantity(&env, &mut sub);
                 sub.payment_count += 1;
                 sub.retry_count = 0;
                 let old_next_payment_at = sub.next_payment_at;
@@ -9058,8 +9084,11 @@ impl PaymentContract {
         }
 
         // Check customer spend limit (#282)
-        let gross_amount =
-            PaymentContract::get_discounted_subscription_amount(&env, subscription_id, sub.amount);
+        let gross_amount = PaymentContract::get_discounted_subscription_amount(
+            &env,
+            subscription_id,
+            Self::renewal_amount(&env, &sub)?,
+        );
         // issue #753: deduct any seat-proration credit
         let seat_credit = Self::get_subscription_seat_credit(env.clone(), subscription_id);
         let credit_used = seat_credit.min(gross_amount).max(0);
@@ -9100,6 +9129,7 @@ impl PaymentContract {
 
         if transfer_ok {
             Self::set_subscription_seat_credit(&env, subscription_id, seat_credit - credit_used);
+            Self::apply_scheduled_quantity(&env, &mut sub);
 
             // Mark converted on first post-trial charge
             if sub.trial_data.ends_at > 0 && !sub.trial_data.converted {
@@ -15118,14 +15148,7 @@ impl PaymentContract {
         if sub.status != SubscriptionStatus::Active {
             return Err(Error::Subscription(SubscriptionError::NotActive));
         }
-        // Issue #902: enforce merchant-set seat bounds.
-        if let Some(bounds) = Self::get_subscription_seat_bounds(env.clone(), subscription_id) {
-            let below = bounds.min_seats.is_some_and(|min| new_quantity < min);
-            let above = bounds.max_seats.is_some_and(|max| new_quantity > max);
-            if below || above {
-                return Err(Error::Subscription(SubscriptionError::SeatsOutOfBounds));
-            }
-        }
+        Self::check_seat_bounds(&env, subscription_id, new_quantity)?;
 
         let mut seats = Self::load_subscription_seats(&env, &sub);
         let old_quantity = seats.quantity;
@@ -15197,6 +15220,9 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        // An immediate change supersedes any seat change still waiting for renewal.
+        let key = DataKey::Subscription(SubscriptionKey::ScheduledQuantity(subscription_id));
+        env.store().remove(&key);
 
         (SubscriptionQuantityChanged {
             subscription_id,
@@ -15208,6 +15234,168 @@ impl PaymentContract {
         })
         .publish(&env);
 
+        Ok(())
+    }
+
+    /// Schedule a seat-count change for the next successful renewal (#973).
+    ///
+    /// Nothing is charged or credited now. When the next recurring charge
+    /// succeeds, that charge and every later one use `unit_amount * new_quantity`.
+    /// Only one change can be pending per subscription: cancel it with
+    /// `cancel_scheduled_quantity_change` before scheduling another. An immediate
+    /// `update_subscription_quantity` discards a pending change. Emits
+    /// `QuantityChangeScheduled`.
+    ///
+    /// # Arguments
+    /// * `customer` - The subscription's customer (must be authorized).
+    /// * `subscription_id` - The subscription to change.
+    /// * `new_quantity` - The seat count to apply at renewal; must be at least 1.
+    ///
+    /// # Errors
+    /// Returns `NotFound` if the subscription does not exist.
+    /// Returns `Unauthorized` if the caller is not the subscription's customer.
+    /// Returns `InvalidQuantity` if `new_quantity` is 0.
+    /// Returns `NotActive` if the subscription is not `Active`.
+    /// Returns `SeatsOutOfBounds` if `new_quantity` is outside the seat bounds.
+    /// Returns `QuantityChangeAlreadyScheduled` if a change is already pending.
+    /// Returns `BillingOverflow` if `unit_amount * new_quantity` overflows.
+    pub fn schedule_quantity_change(
+        env: Env,
+        customer: Address,
+        subscription_id: u64,
+        new_quantity: u32,
+    ) -> Result<(), Error> {
+        customer.require_auth();
+
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+
+        if sub.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if new_quantity == 0 {
+            return Err(Error::Subscription(SubscriptionError::InvalidQuantity));
+        }
+        if sub.status != SubscriptionStatus::Active {
+            return Err(Error::Subscription(SubscriptionError::NotActive));
+        }
+        Self::check_seat_bounds(&env, subscription_id, new_quantity)?;
+
+        let key = DataKey::Subscription(SubscriptionKey::ScheduledQuantity(subscription_id));
+        if env.store().has(&key) {
+            return Err(Error::Subscription(
+                SubscriptionError::QuantityChangeAlreadyScheduled,
+            ));
+        }
+
+        let seats = Self::load_subscription_seats(&env, &sub);
+        seats
+            .unit_amount
+            .checked_mul(new_quantity as i128)
+            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+
+        env.store().set(&key, &new_quantity);
+
+        (QuantityChangeScheduled {
+            subscription_id,
+            current_quantity: seats.quantity,
+            new_quantity,
+            effective_at: sub.next_payment_at,
+        })
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Cancel the seat change scheduled for the next renewal (#973).
+    ///
+    /// # Errors
+    /// Returns `NotFound` if the subscription does not exist.
+    /// Returns `Unauthorized` if the caller is not the subscription's customer.
+    /// Returns `NoQuantityChangeScheduled` if no change is pending.
+    pub fn cancel_scheduled_quantity_change(
+        env: Env,
+        customer: Address,
+        subscription_id: u64,
+    ) -> Result<(), Error> {
+        customer.require_auth();
+
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+
+        if sub.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        let key = DataKey::Subscription(SubscriptionKey::ScheduledQuantity(subscription_id));
+        if !env.store().has(&key) {
+            return Err(Error::Subscription(
+                SubscriptionError::NoQuantityChangeScheduled,
+            ));
+        }
+        env.store().remove(&key);
+        Ok(())
+    }
+
+    /// Amount a successful renewal of `sub` would bill (#973): the scheduled
+    /// seat count times the unit price if a change is pending, otherwise the
+    /// current `amount`.
+    fn renewal_amount(env: &Env, sub: &Subscription) -> Result<i128, Error> {
+        let key = DataKey::Subscription(SubscriptionKey::ScheduledQuantity(sub.id));
+        match env.store().get::<u32>(&key) {
+            Some(new_quantity) => Self::load_subscription_seats(env, sub)
+                .unit_amount
+                .checked_mul(new_quantity as i128)
+                .ok_or(Error::Payment(PaymentError::BillingOverflow)),
+            None => Ok(sub.amount),
+        }
+    }
+
+    /// Applies a pending seat change after a renewal has been charged (#973).
+    /// Called only once the transfer succeeded, so a failed renewal leaves the
+    /// change pending. Emits `QuantityChangeApplied`.
+    fn apply_scheduled_quantity(env: &Env, sub: &mut Subscription) {
+        let key = DataKey::Subscription(SubscriptionKey::ScheduledQuantity(sub.id));
+        let Some(new_quantity) = env.store().get::<u32>(&key) else {
+            return;
+        };
+        env.store().remove(&key);
+
+        let mut seats = Self::load_subscription_seats(env, sub);
+        let old_quantity = seats.quantity;
+        seats.quantity = new_quantity;
+        sub.amount = seats.unit_amount.saturating_mul(new_quantity as i128);
+        env.store().set(
+            &DataKey::Subscription(SubscriptionKey::Seats(sub.id)),
+            &seats,
+        );
+
+        (QuantityChangeApplied {
+            subscription_id: sub.id,
+            old_quantity,
+            new_quantity,
+            new_amount: sub.amount,
+        })
+        .publish(env);
+    }
+
+    /// Enforces the merchant's seat bounds for a subscription, if any (#902).
+    fn check_seat_bounds(env: &Env, subscription_id: u64, new_quantity: u32) -> Result<(), Error> {
+        if let Some(bounds) = Self::get_subscription_seat_bounds(env.clone(), subscription_id) {
+            let below = bounds.min_seats.is_some_and(|min| new_quantity < min);
+            let above = bounds.max_seats.is_some_and(|max| new_quantity > max);
+            if below || above {
+                return Err(Error::Subscription(SubscriptionError::SeatsOutOfBounds));
+            }
+        }
         Ok(())
     }
 
@@ -18723,6 +18911,9 @@ mod test_partial_payment_request;
 
 #[cfg(test)]
 mod test_seat_bounds;
+
+#[cfg(test)]
+mod test_scheduled_quantity;
 
 #[cfg(test)]
 mod test_merchant_registry;

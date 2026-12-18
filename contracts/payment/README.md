@@ -587,6 +587,8 @@ The cross-contract verification flow is exercised by `test_cross_contract_escrow
 | `set_merchant_allowed_tokens(merchant, tokens)`                                                                                     | **(Issue #680)** Set the list of tokens a merchant accepts for subscriptions. Only the merchant may call this. |
 | `set_refund_unused_on_cancel(merchant, enabled)`                                                                                    | **(Issue #681)** Toggle prorated refunds on mid-cycle cancellation for a merchant. When `true`, cancelling a subscription returns the unused fraction of the current cycle to the customer. |
 | `update_subscription_quantity(customer, subscription_id, new_quantity)`                                                             | **(Issue #753)** Change the seat count; the billed amount becomes `unit_amount * new_quantity`. See [Seat-Based Subscriptions](#seat-based-subscriptions-issue-753). |
+| `schedule_quantity_change(customer, subscription_id, new_quantity)`                                                                | **(Issue #973)** Apply a seat count at the next successful renewal instead of now. See [Scheduled Seat Changes](#scheduled-seat-changes-issue-973). |
+| `cancel_scheduled_quantity_change(customer, subscription_id)`                                                                      | **(Issue #973)** Cancel the seat change waiting for the next renewal. |
 | `get_subscription_seats(subscription_id)` / `get_subscription_seat_credit(subscription_id)`                                         | **(Issue #753)** Seat count and per-seat price; unused proration credit from seat decreases. |
 | `get_subscriptions_due_before(timestamp, offset, limit)`                                                                            | **(Issue #775)** Paginated list of **active** subscriptions whose `next_payment_at <= timestamp`, read from a due-date index instead of scanning every subscription. See below. |
 
@@ -789,6 +791,44 @@ Example: a 30-day subscription at 10 per seat, 5 seats (`amount = 50`), with pro
 | `FeatureError::SpendLimitExceeded` | `527` | The prorated charge would exceed the customer's spend limit |
 
 Emits `SubscriptionQuantityChanged { subscription_id, old_quantity, new_quantity, unit_amount, new_amount, proration_amount }`. `proration_amount` is positive when charged, negative when credited, and `0` when nothing was prorated.
+
+#### Scheduled Seat Changes (Issue #973)
+
+A seat change can wait until the next renewal instead of applying now. Nothing is charged or credited when it is scheduled.
+
+| Function | Description |
+| --- | --- |
+| `schedule_quantity_change(customer, subscription_id, new_quantity)` | Customer (must authorize) schedules a seat count for the next successful renewal. |
+| `cancel_scheduled_quantity_change(customer, subscription_id)` | Customer (must authorize) cancels the pending change. |
+
+| Parameter | Type | Rule |
+| --- | --- | --- |
+| `customer` | `Address` | Must be the subscription's customer |
+| `subscription_id` | `u64` | An existing, `Active` subscription |
+| `new_quantity` | `u32` | `>= 1` and within the seat bounds (#902), if any |
+
+How it works:
+
+- **One pending change.** A subscription holds at most one scheduled change. Scheduling another fails with `QuantityChangeAlreadyScheduled`; cancel the pending one first to replace it.
+- **Applied at renewal.** The next recurring charge that succeeds bills `unit_amount * new_quantity`. That charge and every later one use the new count, and `amount` and the stored seat count are updated. If the renewal fails and enters dunning, the change stays pending until a retry succeeds.
+- **Trials.** A trial charges nothing, so a change scheduled during a trial applies at the first successful charge after the trial.
+- **Immediate changes win.** `update_subscription_quantity` applies at once and discards any pending change, so a stale scheduled value cannot override it later.
+- **No proration.** A scheduled change never charges or credits a prorated amount.
+
+Example: a 30-day subscription at 10 per seat with 5 seats (`amount = 50`). On day 5 the customer calls `schedule_quantity_change(customer, id, 3)`. Nothing is charged. At the next renewal, `execute_recurring_payment` charges `10 * 3 = 30`, and the subscription continues at 3 seats.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | Caller is not the subscription's customer |
+| `PaymentError::BillingOverflow` | `221` | `unit_amount * new_quantity` overflows |
+| `SubscriptionError::NotFound` | `300` | No subscription with this ID |
+| `SubscriptionError::NotActive` | `301` | Scheduling requires an `Active` subscription |
+| `SubscriptionError::InvalidQuantity` | `328` | `new_quantity` is `0` |
+| `SubscriptionError::SeatsOutOfBounds` | `335` | `new_quantity` is outside the seat bounds |
+| `SubscriptionError::QuantityChangeAlreadyScheduled` | `337` | A change is already pending for this subscription |
+| `SubscriptionError::NoQuantityChangeScheduled` | `338` | Cancelling when no change is pending |
+
+Emits `QuantityChangeScheduled { subscription_id, current_quantity, new_quantity, effective_at }` when a change is scheduled, where `effective_at` is the subscription's `next_payment_at`. Emits `QuantityChangeApplied { subscription_id, old_quantity, new_quantity, new_amount }` when a successful renewal applies it.
 
 #### Price Lock for Existing Subscribers (Issue #906)
 
@@ -1810,6 +1850,8 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `RecurringPaymentFailed`   | `RecurringPaymentFailed`   | `subscription_id`, `retry_count`                                | `execute_recurring_payment()` fails and enters dunning  |
 | `SubscriptionCancelled`    | `SubscriptionCancelled`    | `subscription_id`, `cancelled_by`                               | `cancel_subscription()` terminates subscription         |
 | `SubscriptionQuantityChanged` | `subscription_quantity_changed` | `subscription_id`, `old_quantity`, `new_quantity`, `unit_amount`, `new_amount`, `proration_amount` | `update_subscription_quantity()` changes the seat count |
+| `QuantityChangeScheduled` | `quantity_change_scheduled` | `subscription_id`, `current_quantity`, `new_quantity`, `effective_at` | `schedule_quantity_change()` queues a seat change for renewal |
+| `QuantityChangeApplied` | `quantity_change_applied` | `subscription_id`, `old_quantity`, `new_quantity`, `new_amount` | A successful renewal applies a scheduled seat change |
 
 ### Subscription Trial & Pause Events
 
