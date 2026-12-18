@@ -277,11 +277,14 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `PaymentRefundSynced` | `payment_refund_synced` | `payment_id: u64`<br>`refund_id: u64`<br>`amount: i128`<br>`refunded_amount: i128`<br>`status: PaymentStatus` | `record_refund` |
 | `PaymentRefunded` | `payment_refunded` | `payment_id: u64`<br>`customer: Address`<br>`payer: Address`<br>`amount: i128` | `partial_refund`, `refund_completed_payment`, `do_refund_payment` (internal, used by `execute_action`, `refund_payment`) |
 | `PaymentRequestCancelled` | `payment_request_cancelled` | `request_id: u64`<br>`merchant: Address` | `cancel_payment_request` |
+| `PaymentRequestExpiringSoon` | `payment_request_expiring_soon` | `request_id: u64`<br>`merchant: Address`<br>`customer: Option<Address>`<br>`expires_at: u64` | `announce_expiring_requests` |
 | `PaymentRequestCreated` | `payment_request_created` | `request_id: u64`<br>`merchant: Address`<br>`customer: Option<Address>`<br>`amount: i128`<br>`token: Address`<br>`expires_at: u64` | `create_payment_request` |
 | `PaymentRequestPaid` | `payment_request_paid` | `request_id: u64`<br>`payment_id: u64`<br>`customer: Address` | `pay_payment_request`, `do_pay_payment_request_partial` (internal, used by `pay_payment_request`, `pay_payment_request_partial`) |
 | `PaymentRequestPartialRefunded` | `payment_request_partial_refunded` | `request_id: u64`<br>`payer: Address`<br>`amount: i128` | `cancel_payment_request` |
 | `PaymentRequestPartialSet` | `payment_request_partial_set` | `request_id: u64`<br>`merchant: Address`<br>`allow_partial: bool` | `set_payment_request_partial` |
 | `PaymentRequestPartiallyPaid` | `payment_request_partially_paid` | `request_id: u64`<br>`customer: Address`<br>`amount: i128`<br>`paid_amount: i128` | `do_pay_payment_request_partial` (internal, used by `pay_payment_request`, `pay_payment_request_partial`) |
+| `PaymentSeriesCancelled` | `payment_series_cancelled` | `series_id: u64`<br>`cancelled_count: u32`<br>`refunded_amount: i128` | `cancel_payment_series` |
+| `PaymentSeriesScheduled` | `payment_series_scheduled` | `series_id: u64`<br>`customer: Address`<br>`merchant: Address`<br>`amount: i128`<br>`count: u32`<br>`first_payment_id: u64` | `schedule_payment_series` |
 | `PaymentTipAdded` | `payment_tip_added` | `payment_id: u64`<br>`tip_amount: i128` | `add_tip` |
 | `PaymentTipReturned` | `payment_tip_returned` | `payment_id: u64`<br>`customer: Address`<br>`tip_amount: i128` | `refund_completed_payment`, `return_tip` (internal, used by `cancel_batch_payment`, `cancel_payment`, `execute_action`, `expire_payment`, `partial_refund`, `refund_payment`) |
 | `PaymentTipSettled` | `payment_tip_settled` | `payment_id: u64`<br>`merchant: Address`<br>`tip_amount: i128` | `do_complete_payment` (internal, used by `complete_batch_payment`, `complete_conditional_payment`, `complete_payment`, `create_payment_batch_optimized`, `execute_action`, `execute_if_condition_met`, `execute_large_payment`), `do_finalize_installment_payment` (internal, used by `finalize_installment_payment`, `pay_installment`) |
@@ -311,6 +314,8 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `SubscriptionPriceProposed` | `subscription_price_proposed` | `subscription_id: u64`<br>`new_amount: i128`<br>`effective_from: u64` | `propose_subscription_price` |
 | `SubscriptionProratedRefund` | `subscription_prorated_refund` | `subscription_id: u64`<br>`refund_amount: i128` | `cancel_subscription_with_reason` |
 | `SubscriptionQuantityChanged` | `subscription_quantity_changed` | `subscription_id: u64`<br>`old_quantity: u32`<br>`new_quantity: u32`<br>`unit_amount: i128`<br>`new_amount: i128`<br>`proration_amount: i128` | `update_subscription_quantity` |
+| `QuantityChangeScheduled` | `quantity_change_scheduled` | `subscription_id: u64`<br>`current_quantity: u32`<br>`new_quantity: u32`<br>`effective_at: u64` | `schedule_quantity_change` |
+| `QuantityChangeApplied` | `quantity_change_applied` | `subscription_id: u64`<br>`old_quantity: u32`<br>`new_quantity: u32`<br>`new_amount: i128` | `execute_recurring_payment` (scheduled seat change applied on a successful renewal) |
 | `SubscriptionRenewalUpcoming` | `subscription_renewal_upcoming` | `subscription_id: u64`<br>`next_payment_at: u64`<br>`cycle: u64` | `announce_upcoming_renewals` |
 | `SubscriptionResumed` | `subscription_resumed` | `subscription_id: u64`<br>`next_payment_at: u64` | `execute_recurring_payment`, `resume_subscription` |
 | `SubscriptionResumedProrated` | `subscription_resumed_prorated` | `subscription_id: u64`<br>`pause_duration: u64`<br>`new_next_billing_date: u64`<br>`prorated_amount: i128` | `resume_subscription` |
