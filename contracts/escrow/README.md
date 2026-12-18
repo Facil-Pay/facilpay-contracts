@@ -98,6 +98,7 @@ The private `weighted_auto_resolve` function sums evidence weights separately fo
 - refund_hashlock_escrow: Customer reclaims funds from an unclaimed hashlock escrow after its timeout.
 - set_merchant_cooling_off: Admin-only. Sets a per-merchant customer cooling-off window; see [Merchant Cooling-Off](#merchant-cooling-off-issue-878).
 - cancel_within_cooling_off: Customer cancels an unaccepted escrow during the cooling-off window for a full refund.
+- set_post_acceptance_cancel_fee_bps: Merchant sets the share of an escrow paid to the merchant when a mutual cancellation completes after acceptance; see [Post-Acceptance Cancellation Fee](#post-acceptance-cancellation-fee-issue-977).
 - get_escrow_by_reference: Looks up an escrow by merchant and order reference.
 - get_escrow_reference: Returns the order reference an escrow was created with, if any.
 - release_escrow: Releases the held funds to the recipient once the agreed-upon conditions are successfully met.
@@ -1246,6 +1247,18 @@ An admin can give customers a window to undo a mistaken payment before the merch
 | `cancel_within_cooling_off(customer, escrow_id)` | — | Customer must authorize. Refunds the full amount and marks the escrow `Cancelled` only while `now < created_at + cooling_off_seconds` and the merchant has not accepted the escrow. Emits `CancelledWithinCoolingOff { escrow_id, customer, amount }`. |
 
 **Errors:** `CoolingOffNotConfigured` (237) when the merchant has no configured window, `CoolingOffWindowEnded` (238) at/after the deadline, `CoolingOffMerchantAccepted` (239) once the merchant has accepted, plus `NotFound`/`InvalidStatus` for unknown or non-Locked escrows and `NotAnAdmin` for a non-admin setter. **Events:** `CoolingOffConfigUpdated`, `CancelledWithinCoolingOff`.
+
+## Post-Acceptance Cancellation Fee (issue #977)
+
+Once a merchant has accepted an escrow they may already have started work. A merchant can therefore charge a cancellation fee that applies when a mutual cancellation (`request_mutual_cancel`) completes after acceptance. Cooling-off cancellations (`cancel_within_cooling_off`) are never charged, because they are only possible before acceptance. The default fee is `0`, so existing behaviour is unchanged.
+
+| Function | Parameters | Description |
+|---|---|---|
+| `set_post_acceptance_cancel_fee_bps(merchant, bps)` | `bps: u32` | Merchant must authorize. Stores the fee share for `merchant` (out of 10000). Applies to all of that merchant's escrows. Fails with `InvalidBps` if `bps > 10000`. Blocked while the contract is paused. |
+
+On completion of a mutual cancel where the merchant has accepted, `fee_amount = amount * bps / 10000` is transferred to the merchant and the remaining `amount - fee_amount` is refunded to the customer. If the merchant has not accepted, or the fee is `0`, the customer receives the full amount.
+
+**Errors:** `InvalidBps` (111) when `bps > 10000`. No new error codes are introduced. **Events:** `MutualCancelCompleted { escrow_id, amount, fee_amount }`; `fee_amount` is `0` when no fee applies.
 
 ## Partial release (issue #687)
 

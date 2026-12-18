@@ -15,6 +15,8 @@ use soroban_sdk::{
 pub enum ConfigKey {
     // Issue #878: per-merchant customer cooling-off window in seconds.
     MerchantCoolingOff(Address),
+    // Issue #977: per-merchant fee (bps) charged on customer cancellations after acceptance.
+    PostAcceptanceCancelFeeBps(Address),
     AdminMultiSig,
     AdminProposal(String),
     AdminProposalCounter,
@@ -2253,6 +2255,8 @@ pub struct MutualCancelWithdrawn {
 pub struct MutualCancelCompleted {
     pub escrow_id: u64,
     pub amount: i128,
+    /// Issue #977: portion of `amount` paid to the merchant as the post-acceptance fee (0 if none).
+    pub fee_amount: i128,
 }
 
 // ── Issue #683: Split dispute resolution events ──────────────────────────────
@@ -16212,11 +16216,57 @@ impl EscrowContract {
         Ok(())
     }
 
+    // ── Issue #977: post-acceptance cancellation fee ─────────────────────────
+
+    /// Issue #977: merchant sets the share (in basis points, `0..=10000`) of an
+    /// escrow's amount that is paid to the merchant when the customer cancels
+    /// after the merchant has accepted it. `0` (the default) keeps such
+    /// cancellations free. Cooling-off cancellations are never charged.
+    ///
+    /// Returns `InvalidBps` if `bps` exceeds `10000`.
+    pub fn set_post_acceptance_cancel_fee_bps(
+        env: Env,
+        merchant: Address,
+        bps: u32,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        merchant.require_auth();
+        Self::require_not_paused(&env, "set_post_acceptance_cancel_fee_bps")?;
+        if bps > 10_000 {
+            return Err(Error::Basic(BasicError::InvalidBps));
+        }
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::PostAcceptanceCancelFeeBps(merchant)),
+            &bps,
+        );
+        Ok(())
+    }
+
+    /// Issue #977: fee owed to the merchant for cancelling `escrow` after acceptance.
+    /// Returns `0` if the merchant has not accepted or has no fee configured.
+    fn post_acceptance_cancel_fee(env: &Env, escrow: &Escrow) -> i128 {
+        let accepted = Self::get_merchant_acceptance(env.clone(), escrow.id)
+            .map(|a| a.accepted)
+            .unwrap_or(false);
+        if !accepted {
+            return 0;
+        }
+        let bps: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::PostAcceptanceCancelFeeBps(
+                escrow.merchant.clone(),
+            )))
+            .unwrap_or(0);
+        (escrow.amount * bps as i128) / 10_000
+    }
+
     // ── Issue #684: mutual cancellation ──────────────────────────────────────
 
     /// Called by the customer or merchant to request a mutual cancel. Once
     /// both parties have requested, the escrow is cancelled and the customer
-    /// is refunded immediately.
+    /// is refunded immediately, less the merchant's post-acceptance cancellation
+    /// fee (Issue #977) if the merchant had already accepted the escrow.
     pub fn request_mutual_cancel(env: Env, caller: Address, escrow_id: u64) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         caller.require_auth();
@@ -16303,11 +16353,27 @@ impl EscrowContract {
             // Issue #879: close out the merchant's open exposure
             Self::reduce_exposure(&env, &escrow.merchant, &escrow.token, escrow.amount);
 
-            Self::transfer_if_token_contract(&env, &escrow.token, &escrow.customer, escrow.amount)?;
+            // Issue #977: once the merchant has accepted, the cancellation fee goes to the merchant.
+            let fee_amount = Self::post_acceptance_cancel_fee(&env, &escrow);
+            if fee_amount > 0 {
+                Self::transfer_if_token_contract(
+                    &env,
+                    &escrow.token,
+                    &escrow.merchant,
+                    fee_amount,
+                )?;
+            }
+            Self::transfer_if_token_contract(
+                &env,
+                &escrow.token,
+                &escrow.customer,
+                escrow.amount - fee_amount,
+            )?;
 
             MutualCancelCompleted {
                 escrow_id,
                 amount: escrow.amount,
+                fee_amount,
             }
             .publish(&env);
 
