@@ -123,6 +123,8 @@ pub enum ParticipantKey {
     TenureBonusApplied(u64, Address),
     CustomerAnalytics(Address),
     MerchantAnalytics(Address),
+    // Issue #981: per-merchant delivery outcome counters
+    MerchantPerformance(Address),
     AccumulatedFees(Address),
     BeneficiaryTransferHistory(u64, u64),
     BeneficiaryTransferCount(u64),
@@ -1970,6 +1972,17 @@ pub struct EscrowAnalytics {
     pub dispute_rate_bps: i128,
     pub avg_escrow_duration_seconds: u64,
     pub total_escrows_released: u64,
+}
+
+/// Issue #981: per-merchant delivery outcomes, read via `get_merchant_performance`.
+#[derive(Clone)]
+#[contracttype]
+pub struct MerchantPerformance {
+    pub released_without_dispute: u64,
+    pub disputes_won: u64,
+    pub disputes_lost: u64,
+    pub total_releases: u64,
+    pub avg_time_to_release_seconds: u64,
 }
 
 #[derive(Clone)]
@@ -5707,6 +5720,7 @@ impl EscrowContract {
             a.total_escrows_released += 1;
             a.total_value_released += rel_amount;
         });
+        EscrowContract::record_merchant_release(&env, &escrow, current_time);
 
         // Issue #879: close out the merchant's open exposure
         Self::reduce_exposure(&env, &escrow.merchant, &escrow.token, escrow.amount);
@@ -7140,6 +7154,7 @@ impl EscrowContract {
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
         EscrowContract::update_reputation_on_dispute_outcome(&env, &winner, &loser);
+        EscrowContract::record_merchant_dispute_outcome(&env, &escrow.merchant, &winner);
         EscrowResolved {
             escrow_id,
             released_to_merchant: release_to_merchant,
@@ -7563,6 +7578,7 @@ impl EscrowContract {
             (escrow.customer.clone(), escrow.merchant.clone())
         };
         EscrowContract::update_reputation_on_dispute_outcome(&env, &winner, &loser);
+        EscrowContract::record_merchant_dispute_outcome(&env, &escrow.merchant, &winner);
 
         // Update global analytics
         let mut analytics: EscrowAnalytics = env
@@ -7888,6 +7904,7 @@ impl EscrowContract {
 
         // Update reputation scores based on appeal outcome
         EscrowContract::update_reputation_on_dispute_outcome(&env, &in_favour_of, &loser);
+        EscrowContract::record_merchant_dispute_outcome(&env, &escrow.merchant, &in_favour_of);
 
         // Update escrow status
         let mut escrow_mut = escrow;
@@ -10386,6 +10403,7 @@ impl EscrowContract {
                     a.total_escrows_released += 1;
                     a.total_value_released += escrow.amount;
                 });
+                EscrowContract::record_merchant_release(env, &escrow, current_time);
                 EscrowContract::update_customer_analytics(env, &escrow.customer, |a| {
                     a.total_escrows_released += 1;
                     a.total_value_released += escrow.amount;
@@ -10434,6 +10452,7 @@ impl EscrowContract {
                     (escrow.customer.clone(), escrow.merchant.clone())
                 };
                 EscrowContract::update_reputation_on_dispute_outcome(env, &winner, &loser);
+                EscrowContract::record_merchant_dispute_outcome(env, &escrow.merchant, &winner);
 
                 if release_to_merchant {
                     EscrowContract::transfer_if_token_contract(
@@ -10858,6 +10877,26 @@ impl EscrowContract {
                 merchant,
             )))
             .unwrap_or(EscrowAnalytics::default_value())
+    }
+
+    /// Returns a merchant's delivery performance counters (Issue #981).
+    ///
+    /// Reads a single stored record, so the cost does not grow with the number
+    /// of escrows. Unknown merchants return all-zero counters.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `merchant` - Address of the merchant.
+    ///
+    /// # Returns
+    /// The merchant's `MerchantPerformance` counters.
+    pub fn get_merchant_performance(env: Env, merchant: Address) -> MerchantPerformance {
+        env.storage()
+            .instance()
+            .get(&DataKey::Participant(ParticipantKey::MerchantPerformance(
+                merchant,
+            )))
+            .unwrap_or(MerchantPerformance::default_value())
     }
 
     /// Returns customer analytics.
@@ -15025,6 +15064,52 @@ impl EscrowContract {
         );
     }
 
+    fn update_merchant_performance<F>(env: &Env, merchant: &Address, update_fn: F)
+    where
+        F: Fn(&mut MerchantPerformance),
+    {
+        let key = DataKey::Participant(ParticipantKey::MerchantPerformance(merchant.clone()));
+        let mut performance: MerchantPerformance = env
+            .storage()
+            .instance()
+            .get(&key)
+            .unwrap_or(MerchantPerformance::default_value());
+        update_fn(&mut performance);
+        env.storage().instance().set(&key, &performance);
+    }
+
+    /// Issue #981: records a merchant payout. `released_without_dispute` is
+    /// counted only when the escrow was never disputed.
+    fn record_merchant_release(env: &Env, escrow: &Escrow, released_at: u64) {
+        let duration = released_at.saturating_sub(escrow.created_at);
+        let undisputed = escrow.dispute_started_at == 0;
+        EscrowContract::update_merchant_performance(env, &escrow.merchant, |p| {
+            let old_releases = p.total_releases;
+            p.total_releases += 1;
+            if undisputed {
+                p.released_without_dispute += 1;
+            }
+            p.avg_time_to_release_seconds = if old_releases == 0 {
+                duration
+            } else {
+                let prev_total = p.avg_time_to_release_seconds.saturating_mul(old_releases);
+                prev_total.saturating_add(duration) / p.total_releases
+            };
+        });
+    }
+
+    /// Issue #981: records a dispute outcome for the merchant of an escrow.
+    fn record_merchant_dispute_outcome(env: &Env, merchant: &Address, winner: &Address) {
+        let merchant_won = winner == merchant;
+        EscrowContract::update_merchant_performance(env, merchant, |p| {
+            if merchant_won {
+                p.disputes_won += 1;
+            } else {
+                p.disputes_lost += 1;
+            }
+        });
+    }
+
     /// Configure the thresholds used to classify escrow health (admin only).
     ///
     /// `inactivity_seconds` controls when a non-terminal escrow is considered
@@ -17127,6 +17212,18 @@ impl EscrowAnalytics {
             dispute_rate_bps: 0,
             avg_escrow_duration_seconds: 0,
             total_escrows_released: 0,
+        }
+    }
+}
+
+impl MerchantPerformance {
+    fn default_value() -> Self {
+        MerchantPerformance {
+            released_without_dispute: 0,
+            disputes_won: 0,
+            disputes_lost: 0,
+            total_releases: 0,
+            avg_time_to_release_seconds: 0,
         }
     }
 }

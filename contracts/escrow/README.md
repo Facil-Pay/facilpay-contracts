@@ -147,6 +147,38 @@ The hard upper bound is `2`. Appeal resolution pays out the escrow and moves the
 
 ---
 
+## Merchant Delivery Performance (Issue #981)
+
+Each merchant has a set of outcome counters so customers can judge a track record beyond the single reputation score. The counters are updated as escrows settle; reading them is a single storage lookup.
+
+### `MerchantPerformance`
+
+| Field | Meaning |
+| :---- | :------ |
+| `released_without_dispute` | Escrows released to the merchant that were never disputed. |
+| `disputes_won` | Disputes resolved in the merchant's favour. |
+| `disputes_lost` | Disputes resolved against the merchant. |
+| `total_releases` | Escrows released to the merchant through the release paths. |
+| `avg_time_to_release_seconds` | Average seconds from escrow creation to release, over `total_releases`. |
+
+| Function | Signature | Auth | Requirements | Errors |
+| :-------- | :-------- | :--- | :----------- | :----- |
+| `get_merchant_performance` | `get_merchant_performance(env: Env, merchant: Address) -> MerchantPerformance` | None | Unknown merchants return all-zero counters | None |
+
+### What updates the counters
+
+- **Release**: every path that releases an escrow to the merchant through the shared release logic increments `released_without_dispute` (only if the escrow was never disputed), `total_releases` and `avg_time_to_release_seconds`. This includes `release_escrow`, delegate approval, batch release, and queued or multi-sig `ReleaseEscrow` actions. It is the same set of paths that updates `total_escrows_released` in the per-merchant analytics.
+- **Dispute resolution**: `resolve_dispute`, `auto_resolve_dispute`, `auto_resolve_with_oracle`, a queued or multi-sig `ResolveDispute` action, and `resolve_appeal` increment `disputes_won` or `disputes_lost` for the merchant, based on the winner.
+- **Refund**: a plain refund of an undisputed escrow does not change these counters. A refund that results from a dispute is counted as a dispute outcome above.
+
+Counters are never reset by `reset_analytics`, which only clears the global analytics.
+
+### Events
+
+None. This function and the counters emit no events.
+
+---
+
 ## Escrow Fees
 
 The contract can charge a fee on released escrow funds, configured either platform-wide (the "global" config) or per token (an "override" that replaces the global config entirely for that token).
