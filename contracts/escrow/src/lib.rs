@@ -15,6 +15,8 @@ use soroban_sdk::{
 pub enum ConfigKey {
     // Issue #878: per-merchant customer cooling-off window in seconds.
     MerchantCoolingOff(Address),
+    // Issue #977: per-merchant fee (bps) charged on customer cancellations after acceptance.
+    PostAcceptanceCancelFeeBps(Address),
     AdminMultiSig,
     AdminProposal(String),
     AdminProposalCounter,
@@ -51,6 +53,8 @@ pub enum ConfigKey {
     MerchantExposure(Address, Address),
     // Issue #882: minimum escrow amount per token
     MinEscrowAmount(Address),
+    // Issue #976: (min_score, discount_bps) tiers sorted by min_score
+    ReputationFeeDiscounts,
 }
 
 #[derive(Clone)]
@@ -182,6 +186,8 @@ pub enum EscrowExtKey {
     // Issue #884: shared escrow note log (escrow_id, index) and per-escrow count.
     Note(u64, u64),
     NoteCount(u64),
+    // Milestone deliverables: escrow opted in to requiring a submitted deliverable hash.
+    DeliverableRequired(u64),
 }
 
 #[derive(Clone)]
@@ -217,6 +223,8 @@ pub enum BasicError {
     InvalidAddress = 113,
     SchemaAlreadyAtTarget = 114,
     MigrationInProgress = 115,
+    // Issue #976: reputation fee discount tiers
+    DuplicateReputationTier = 116,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -337,6 +345,8 @@ pub enum ActionError {
     MaxNotesPerEscrowReached = 347,
     // Issue #885: absolute fee cap
     InvalidMaxFee = 348,
+    // Issue #978: milestone deliverable required before approval
+    MilestoneDeliverableMissing = 349,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -393,7 +403,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
                     core::mem::transmute::<u32, EscrowError>(code)
                 }));
             }
-            if (100..=114).contains(&code) {
+            if (100..=116).contains(&code) {
                 return Ok(Error::Basic(unsafe {
                     core::mem::transmute::<u32, BasicError>(code)
                 }));
@@ -1168,6 +1178,12 @@ pub struct ReputationConfigUpdated {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReputationFeeDiscountsUpdated {
+    pub tiers: Vec<(u32, u32)>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TenureConfigUpdated {
     pub base_score: u32,
     pub weight_per_day: u32,
@@ -1211,6 +1227,16 @@ pub struct MilestoneApproved {
     pub escrow_id: u64,
     pub milestone_id: u64,
     pub approved_by: Address,
+}
+
+/// Issue #978: merchant recorded the hash of a milestone's deliverable.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MilestoneDeliverableSubmitted {
+    pub escrow_id: u64,
+    pub milestone_id: u64,
+    pub merchant: Address,
+    pub deliverable_hash: BytesN<32>,
 }
 
 // Milestone amendment events
@@ -1470,6 +1496,7 @@ pub struct VestingMilestone {
     pub approved_at: Option<u64>,
     pub deadline: Option<u64>, // Issue #688: optional deadline for auto-refund on miss
     pub claimed_missed: bool,  // Issue #688: true when customer claimed a missed milestone
+    pub deliverable_hash: Option<BytesN<32>>, // Issue #978: hash of the delivered work
 }
 
 #[derive(Clone)]
@@ -2238,6 +2265,8 @@ pub struct MutualCancelWithdrawn {
 pub struct MutualCancelCompleted {
     pub escrow_id: u64,
     pub amount: i128,
+    /// Issue #977: portion of `amount` paid to the merchant as the post-acceptance fee (0 if none).
+    pub fee_amount: i128,
 }
 
 // ── Issue #683: Split dispute resolution events ──────────────────────────────
@@ -2675,15 +2704,124 @@ impl EscrowContract {
     /// * `env` - Soroban environment.
     /// * `token` - Address of the token contract.
     ///
+    /// If `merchant` is given, `fee_bps` is reduced by the merchant's reputation
+    /// discount tier (see `set_reputation_fee_discounts`), matching what
+    /// `release` would charge that merchant now.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `token` - Address of the token contract.
+    /// * `merchant` - Optional merchant whose reputation discount to apply.
+    ///
     /// # Returns
     /// The effective EscrowFeeConfig for `token`.
-    pub fn get_effective_escrow_fee_config(env: Env, token: Address) -> EscrowFeeConfig {
-        Self::effective_fee_config(&env, &token)
+    pub fn get_effective_escrow_fee_config(
+        env: Env,
+        token: Address,
+        merchant: Option<Address>,
+    ) -> EscrowFeeConfig {
+        let mut config = Self::effective_fee_config(&env, &token);
+        if let Some(merchant) = merchant {
+            config.fee_bps = Self::discounted_fee_bps(&env, &merchant, config.fee_bps);
+        }
+        config
     }
 
-    /// Fee charged for `amount` using the rate snapshotted on the escrow.
+    /// Admin sets the reputation-based fee discount tiers.
+    ///
+    /// Each tier is `(min_score, discount_bps)`: a merchant whose effective
+    /// reputation is at least `min_score` gets `discount_bps` off the escrow fee
+    /// at release. The highest qualifying tier applies. Tiers are stored sorted
+    /// by `min_score`. An empty list removes all discounts.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `admin` - Address of a multisig admin.
+    /// * `tiers` - `(min_score, discount_bps)` pairs.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `NotAnAdmin` if `admin` is not a multisig admin.
+    /// Returns `InvalidBps` if any `discount_bps` exceeds `10000`.
+    /// Returns `DuplicateReputationTier` if two tiers share a `min_score`.
+    pub fn set_reputation_fee_discounts(
+        env: Env,
+        admin: Address,
+        tiers: Vec<(u32, u32)>,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "set_reputation_fee_discounts")?;
+        let multisig = Self::get_multisig_config(env.clone());
+        if !multisig.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::NotAnAdmin));
+        }
+        let mut sorted: Vec<(u32, u32)> = Vec::new(&env);
+        for tier in tiers.iter() {
+            if tier.1 > 10000 {
+                return Err(Error::Basic(BasicError::InvalidBps));
+            }
+            let mut index = sorted.len();
+            for (i, existing) in sorted.iter().enumerate() {
+                if existing.0 == tier.0 {
+                    return Err(Error::Basic(BasicError::DuplicateReputationTier));
+                }
+                if existing.0 > tier.0 && index == sorted.len() {
+                    index = i as u32;
+                }
+            }
+            sorted.insert(index, tier);
+        }
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::ReputationFeeDiscounts),
+            &sorted,
+        );
+        ReputationFeeDiscountsUpdated {
+            tiers: sorted.clone(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Returns the reputation fee discount tiers, sorted by `min_score`.
+    /// Empty if none are set.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    ///
+    /// # Returns
+    /// The `(min_score, discount_bps)` tiers.
+    pub fn get_reputation_fee_discounts(env: Env) -> Vec<(u32, u32)> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::ReputationFeeDiscounts))
+            .unwrap_or(Vec::new(&env))
+    }
+
+    /// Fee rate for `merchant`: `fee_bps` reduced by the highest reputation
+    /// discount tier the merchant's effective reputation qualifies for.
+    fn discounted_fee_bps(env: &Env, merchant: &Address, fee_bps: i128) -> i128 {
+        let tiers = Self::get_reputation_fee_discounts(env.clone());
+        if tiers.is_empty() {
+            return fee_bps;
+        }
+        let score = Self::get_effective_reputation(env.clone(), merchant.clone());
+        let mut discount: i128 = 0;
+        for (min_score, discount_bps) in tiers.iter() {
+            if score >= min_score as i128 {
+                discount = discount_bps as i128;
+            }
+        }
+        fee_bps * (10000 - discount) / 10000
+    }
+
+    /// Fee charged for `amount` using the rate snapshotted on the escrow,
+    /// reduced by the merchant's reputation discount at the time of release.
     fn escrow_fee_amount(env: &Env, escrow: &Escrow, amount: i128) -> i128 {
-        let raw = (amount * escrow.fee_bps) / 10000;
+        let fee_bps = Self::discounted_fee_bps(env, &escrow.merchant, escrow.fee_bps);
+        let raw = (amount * fee_bps) / 10000;
         match Self::effective_fee_config(env, &escrow.token).max_fee {
             Some(cap) => core::cmp::min(raw, cap),
             None => raw,
@@ -8873,6 +9011,8 @@ impl EscrowContract {
             if m.milestone_id == 0 {
                 m.milestone_id = (i as u64) + 1;
             }
+            // Deliverables must be submitted by the merchant, never supplied at creation.
+            m.deliverable_hash = None;
             indexed_milestones.push_back(m);
         }
 
@@ -9396,6 +9536,7 @@ impl EscrowContract {
             )))
             .ok_or(Error::Escrow(EscrowError::NotFound))?;
 
+        let deliverable_required = Self::is_deliverable_required(&env, escrow_id);
         let mut found = false;
         let mut milestones = vesting_schedule.milestones.clone();
         for i in 0..milestones.len() {
@@ -9404,6 +9545,9 @@ impl EscrowContract {
                 found = true;
                 if m.released {
                     return Err(Error::Escrow(EscrowError::MilestoneAlreadyReleased));
+                }
+                if deliverable_required && m.deliverable_hash.is_none() {
+                    return Err(Error::Action(ActionError::MilestoneDeliverableMissing));
                 }
                 let now = env.ledger().timestamp();
                 m.approved_by = Some(admin.clone());
@@ -9431,6 +9575,126 @@ impl EscrowContract {
         .publish(&env);
 
         Ok(())
+    }
+
+    /// Issue #978: customer opts the escrow in to requiring a deliverable hash
+    /// on each milestone before `approve_milestone` succeeds. One-way: it cannot be unset.
+    ///
+    /// # Errors
+    /// * `Unauthorized` - Caller is not the escrow's customer
+    /// * `NotFound` - No escrow or no vesting schedule for this escrow
+    pub fn require_milestone_deliverable(
+        env: Env,
+        customer: Address,
+        escrow_id: u64,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        customer.require_auth();
+        Self::require_not_paused(&env, "require_milestone_deliverable")?;
+        let escrow: Escrow = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+            .ok_or(Error::Escrow(EscrowError::NotFound))?;
+        if escrow.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::Escrow(EscrowKey::VestingSchedule(escrow_id)))
+        {
+            return Err(Error::Escrow(EscrowError::NotFound));
+        }
+        env.storage().instance().set(
+            &DataKey::EscrowExt(EscrowExtKey::DeliverableRequired(escrow_id)),
+            &true,
+        );
+        Ok(())
+    }
+
+    /// Issue #978: merchant records the hash of the deliverable for a milestone.
+    /// Can be replaced until the milestone is approved.
+    ///
+    /// # Errors
+    /// * `Unauthorized` - Caller is not the escrow's merchant
+    /// * `NotFound` - No escrow or no vesting schedule for this escrow
+    /// * `MilestoneNotFound` - No milestone with the given ID
+    /// * `MilestoneAlreadyReleased` - Milestone was already released
+    /// * `InvalidStatus` - Milestone was already approved
+    pub fn submit_milestone_deliverable(
+        env: Env,
+        merchant: Address,
+        escrow_id: u64,
+        milestone_id: u64,
+        deliverable_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        merchant.require_auth();
+        Self::require_not_paused(&env, "submit_milestone_deliverable")?;
+        let escrow: Escrow = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+            .ok_or(Error::Escrow(EscrowError::NotFound))?;
+        if escrow.merchant != merchant {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        let mut vesting_schedule = env
+            .storage()
+            .instance()
+            .get::<DataKey, VestingSchedule>(&DataKey::Escrow(EscrowKey::VestingSchedule(
+                escrow_id,
+            )))
+            .ok_or(Error::Escrow(EscrowError::NotFound))?;
+
+        let mut found = false;
+        let mut milestones = vesting_schedule.milestones.clone();
+        for i in 0..milestones.len() {
+            let mut m = milestones.get(i).unwrap();
+            if m.milestone_id == milestone_id {
+                found = true;
+                if m.released {
+                    return Err(Error::Escrow(EscrowError::MilestoneAlreadyReleased));
+                }
+                if m.approved_by.is_some() {
+                    return Err(Error::Escrow(EscrowError::InvalidStatus));
+                }
+                m.deliverable_hash = Some(deliverable_hash.clone());
+                milestones.set(i, m);
+                break;
+            }
+        }
+
+        if !found {
+            return Err(Error::Action(ActionError::MilestoneNotFound));
+        }
+
+        vesting_schedule.milestones = milestones;
+        env.storage().instance().set(
+            &DataKey::Escrow(EscrowKey::VestingSchedule(escrow_id)),
+            &vesting_schedule,
+        );
+
+        MilestoneDeliverableSubmitted {
+            escrow_id,
+            milestone_id,
+            merchant,
+            deliverable_hash,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    fn is_deliverable_required(env: &Env, escrow_id: u64) -> bool {
+        env.storage()
+            .instance()
+            .get::<DataKey, bool>(&DataKey::EscrowExt(EscrowExtKey::DeliverableRequired(
+                escrow_id,
+            )))
+            .unwrap_or(false)
     }
 
     /// Releases a specific approved milestone's amount to the merchant.
@@ -9676,6 +9940,7 @@ impl EscrowContract {
 
         // Auto-assign milestone_id if not provided
         let mut new_milestone = milestone;
+        new_milestone.deliverable_hash = None;
         if new_milestone.milestone_id == 0 {
             new_milestone.milestone_id = (vesting_schedule.milestones.len() as u64) + 1;
         }
@@ -16070,11 +16335,57 @@ impl EscrowContract {
         Ok(())
     }
 
+    // ── Issue #977: post-acceptance cancellation fee ─────────────────────────
+
+    /// Issue #977: merchant sets the share (in basis points, `0..=10000`) of an
+    /// escrow's amount that is paid to the merchant when the customer cancels
+    /// after the merchant has accepted it. `0` (the default) keeps such
+    /// cancellations free. Cooling-off cancellations are never charged.
+    ///
+    /// Returns `InvalidBps` if `bps` exceeds `10000`.
+    pub fn set_post_acceptance_cancel_fee_bps(
+        env: Env,
+        merchant: Address,
+        bps: u32,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        merchant.require_auth();
+        Self::require_not_paused(&env, "set_post_acceptance_cancel_fee_bps")?;
+        if bps > 10_000 {
+            return Err(Error::Basic(BasicError::InvalidBps));
+        }
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::PostAcceptanceCancelFeeBps(merchant)),
+            &bps,
+        );
+        Ok(())
+    }
+
+    /// Issue #977: fee owed to the merchant for cancelling `escrow` after acceptance.
+    /// Returns `0` if the merchant has not accepted or has no fee configured.
+    fn post_acceptance_cancel_fee(env: &Env, escrow: &Escrow) -> i128 {
+        let accepted = Self::get_merchant_acceptance(env.clone(), escrow.id)
+            .map(|a| a.accepted)
+            .unwrap_or(false);
+        if !accepted {
+            return 0;
+        }
+        let bps: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::PostAcceptanceCancelFeeBps(
+                escrow.merchant.clone(),
+            )))
+            .unwrap_or(0);
+        (escrow.amount * bps as i128) / 10_000
+    }
+
     // ── Issue #684: mutual cancellation ──────────────────────────────────────
 
     /// Called by the customer or merchant to request a mutual cancel. Once
     /// both parties have requested, the escrow is cancelled and the customer
-    /// is refunded immediately.
+    /// is refunded immediately, less the merchant's post-acceptance cancellation
+    /// fee (Issue #977) if the merchant had already accepted the escrow.
     pub fn request_mutual_cancel(env: Env, caller: Address, escrow_id: u64) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         caller.require_auth();
@@ -16161,11 +16472,27 @@ impl EscrowContract {
             // Issue #879: close out the merchant's open exposure
             Self::reduce_exposure(&env, &escrow.merchant, &escrow.token, escrow.amount);
 
-            Self::transfer_if_token_contract(&env, &escrow.token, &escrow.customer, escrow.amount)?;
+            // Issue #977: once the merchant has accepted, the cancellation fee goes to the merchant.
+            let fee_amount = Self::post_acceptance_cancel_fee(&env, &escrow);
+            if fee_amount > 0 {
+                Self::transfer_if_token_contract(
+                    &env,
+                    &escrow.token,
+                    &escrow.merchant,
+                    fee_amount,
+                )?;
+            }
+            Self::transfer_if_token_contract(
+                &env,
+                &escrow.token,
+                &escrow.customer,
+                escrow.amount - fee_amount,
+            )?;
 
             MutualCancelCompleted {
                 escrow_id,
                 amount: escrow.amount,
+                fee_amount,
             }
             .publish(&env);
 
@@ -17044,6 +17371,7 @@ mod withdraw_dispute_test;
 
 #[cfg(test)]
 mod token_fee_config_test;
+mod reputation_fee_discount_test;
 
 #[cfg(test)]
 mod feat_687_688_689_690_test;
@@ -17056,3 +17384,6 @@ mod oracle_conditional_test;
 
 #[cfg(test)]
 mod clawback_test;
+
+#[cfg(test)]
+mod milestone_deliverable_test;

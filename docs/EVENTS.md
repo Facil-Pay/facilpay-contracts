@@ -141,6 +141,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `MilestoneAmendmentProposed` | `milestone_amendment_proposed` | `escrow_id: u64`<br>`milestone_id: u64`<br>`proposed_by: Address`<br>`new_amount: i128`<br>`new_deadline: Option<u64>`<br>`proposed_at: u64` | `propose_milestone_amendment` |
 | `MilestoneAmendmentRejected` | `milestone_amendment_rejected` | `escrow_id: u64`<br>`milestone_id: u64`<br>`rejected_by: Address`<br>`rejected_at: u64` | `reject_milestone_amendment` |
 | `MilestoneApproved` | `milestone_approved` | `escrow_id: u64`<br>`milestone_id: u64`<br>`approved_by: Address` | `approve_milestone` |
+| `MilestoneDeliverableSubmitted` | `milestone_deliverable_submitted` | `escrow_id: u64`<br>`milestone_id: u64`<br>`merchant: Address`<br>`deliverable_hash: BytesN<32>` | `submit_milestone_deliverable` |
 | `MilestoneReleased` | `milestone_released` | `escrow_id: u64`<br>`milestone_id: u64`<br>`amount: i128` | `release_milestone`, `release_vested_amount` |
 | `MinEscrowAmountUpdated` | `min_escrow_amount_updated` | `token: Address`<br>`min_amount: i128`<br>`admin: Address` | `set_min_escrow_amount` |
 | `MissedMilestoneClaimed` | `missed_milestone_claimed` | `escrow_id: u64`<br>`milestone_id: u64`<br>`customer: Address`<br>`amount: i128` | `claim_missed_milestone` |
@@ -164,6 +165,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `ReleaseDelegateRemoved` | `release_delegate_removed` | `escrow_id: u64`<br>`removed_by: Address` | `remove_release_delegate` |
 | `ReleaseDelegateSet` | `release_delegate_set` | `escrow_id: u64`<br>`delegate: Address`<br>`set_by: Address` | `set_release_delegate` |
 | `ReputationConfigUpdated` | `reputation_config_updated` | `win_reward: i64`<br>`loss_penalty: i64`<br>`completion_reward: i64`<br>`dispute_initiation_penalty: i64` | `set_reputation_config` |
+| `ReputationFeeDiscountsUpdated` | `reputation_fee_discounts_updated` | `tiers: Vec<(u32, u32)>` | `set_reputation_fee_discounts` |
 | `ReputationDecayed` | `reputation_decayed` | `address: Address`<br>`old_score: i128`<br>`new_score: i128`<br>`days_inactive: u64` | `apply_reputation_decay` |
 | `ReputationUpdated` | `reputation_updated` | `address: Address`<br>`old_score: i64`<br>`new_score: i64` | `apply_tenure_bonus`, `update_reputation_on_completion` (internal, used by `approve_release_as_delegate`, `batch_release_escrows`, `execute_action`, `execute_queued_action`, `release_escrow`), `update_reputation_on_dispute_outcome` (internal, used by `auto_resolve_dispute`, `auto_resolve_with_oracle`, `execute_action`, `execute_queued_action`, `resolve_appeal`, `resolve_dispute`) |
 | `SettlementOfferAccepted` | `settlement_offer_accepted` | `escrow_id: u64`<br>`accepted_by: Address`<br>`customer_amount: i128`<br>`merchant_amount: i128`<br>`accepted_at: u64` | `accept_settlement_offer` |
@@ -311,6 +313,8 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `SubscriptionPriceProposed` | `subscription_price_proposed` | `subscription_id: u64`<br>`new_amount: i128`<br>`effective_from: u64` | `propose_subscription_price` |
 | `SubscriptionProratedRefund` | `subscription_prorated_refund` | `subscription_id: u64`<br>`refund_amount: i128` | `cancel_subscription_with_reason` |
 | `SubscriptionQuantityChanged` | `subscription_quantity_changed` | `subscription_id: u64`<br>`old_quantity: u32`<br>`new_quantity: u32`<br>`unit_amount: i128`<br>`new_amount: i128`<br>`proration_amount: i128` | `update_subscription_quantity` |
+| `SubscriptionCreditGranted` | `subscription_credit_granted` | `subscription_id: u64`<br>`merchant: Address`<br>`amount: i128`<br>`reason_code: Symbol`<br>`balance: i128` | `grant_subscription_credit` |
+| `SubscriptionCreditApplied` | `subscription_credit_applied` | `subscription_id: u64`<br>`amount: i128`<br>`remaining: i128` | `execute_recurring_payment`, `retry_failed_payment` |
 | `SubscriptionRenewalUpcoming` | `subscription_renewal_upcoming` | `subscription_id: u64`<br>`next_payment_at: u64`<br>`cycle: u64` | `announce_upcoming_renewals` |
 | `SubscriptionResumed` | `subscription_resumed` | `subscription_id: u64`<br>`next_payment_at: u64` | `execute_recurring_payment`, `resume_subscription` |
 | `SubscriptionResumedProrated` | `subscription_resumed_prorated` | `subscription_id: u64`<br>`pause_duration: u64`<br>`new_next_billing_date: u64`<br>`prorated_amount: i128` | `resume_subscription` |

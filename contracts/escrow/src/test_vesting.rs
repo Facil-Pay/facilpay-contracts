@@ -82,6 +82,7 @@ fn milestone(
         approved_at: None,
         deadline: None,
         claimed_missed: false,
+        deliverable_hash: None,
     }
 }
 

@@ -98,6 +98,7 @@ The private `weighted_auto_resolve` function sums evidence weights separately fo
 - refund_hashlock_escrow: Customer reclaims funds from an unclaimed hashlock escrow after its timeout.
 - set_merchant_cooling_off: Admin-only. Sets a per-merchant customer cooling-off window; see [Merchant Cooling-Off](#merchant-cooling-off-issue-878).
 - cancel_within_cooling_off: Customer cancels an unaccepted escrow during the cooling-off window for a full refund.
+- set_post_acceptance_cancel_fee_bps: Merchant sets the share of an escrow paid to the merchant when a mutual cancellation completes after acceptance; see [Post-Acceptance Cancellation Fee](#post-acceptance-cancellation-fee-issue-977).
 - get_escrow_by_reference: Looks up an escrow by merchant and order reference.
 - get_escrow_reference: Returns the order reference an escrow was created with, if any.
 - release_escrow: Releases the held funds to the recipient once the agreed-upon conditions are successfully met.
@@ -148,7 +149,9 @@ pub struct EscrowFeeConfig {
 | `set_token_escrow_fee_config` | `env: Env`, `admin: Address`, `token: Address`, `config: EscrowFeeConfig` | `Result<(), Error>` | `admin` must authorize and be a multisig admin | `Error::Basic(BasicError::NotAnAdmin)`; `Error::Basic(BasicError::InvalidBps)` if `config.fee_bps` is outside `0..=10000`. |
 | `get_token_escrow_fee_config` | `env: Env`, `token: Address` | `Option<EscrowFeeConfig>` | None | None. `None` if no override is set for `token`. |
 | `remove_token_escrow_fee_config` | `env: Env`, `admin: Address`, `token: Address` | `Result<(), Error>` | `admin` must authorize and be a multisig admin | `Error::Basic(BasicError::NotAnAdmin)`. |
-| `get_effective_escrow_fee_config` | `env: Env`, `token: Address` | `EscrowFeeConfig` | None | None. |
+| `get_effective_escrow_fee_config` | `env: Env`, `token: Address`, `merchant: Option<Address>` | `EscrowFeeConfig` | None | None. If `merchant` is `Some`, `fee_bps` is reduced by that merchant's reputation discount tier; pass `None` for the undiscounted config. |
+| `set_reputation_fee_discounts` | `env: Env`, `admin: Address`, `tiers: Vec<(u32, u32)>` | `Result<(), Error>` | `admin` must authorize and be a multisig admin | `Error::Basic(BasicError::NotAnAdmin)`; `Error::Basic(BasicError::InvalidBps)` if any `discount_bps` is above `10000`; `Error::Basic(BasicError::DuplicateReputationTier)` if two tiers share a `min_score`. Tiers are `(min_score, discount_bps)`, stored sorted by `min_score`. An empty list removes all discounts. Emits `ReputationFeeDiscountsUpdated` (`tiers`). |
+| `get_reputation_fee_discounts` | `env: Env` | `Vec<(u32, u32)>` | None | None. Empty if never set. |
 | `get_accumulated_escrow_fees` | `env: Env`, `token: Address` | `i128` | None | None. Defaults to `0`. |
 | `withdraw_escrow_fees` | `env: Env`, `admin: Address`, `token: Address`, `to: Address` | `Result<i128, Error>` | `admin` must authorize and be a multisig admin | `Error::Basic(BasicError::NotAnAdmin)`. Returns `Ok(0)` with no transfer and no event if the accumulated balance for `token` is already `0`. |
 
@@ -162,6 +165,10 @@ All of the above also require the contract not be paused for that specific funct
 2. Otherwise, the global config from `get_escrow_fee_config()` is returned.
 
 `remove_token_escrow_fee_config(token)` deletes the override, so a subsequent `get_effective_escrow_fee_config(token)` call falls back to the global config again.
+
+### Reputation fee discounts
+
+`set_reputation_fee_discounts` configures tiers of `(min_score, discount_bps)`. When an escrow's fee is computed at release, the merchant's effective reputation (`get_effective_reputation`) is matched against the tiers. The highest tier whose `min_score` the merchant meets applies, and `discount_bps` is subtracted from the escrow's snapshotted `fee_bps`. Passing the merchant to `get_effective_escrow_fee_config(token, Some(merchant))` shows the discounted rate. Discounts are capped at `10000` bps.
 
 ### When fees are charged
 
@@ -1247,6 +1254,18 @@ An admin can give customers a window to undo a mistaken payment before the merch
 
 **Errors:** `CoolingOffNotConfigured` (237) when the merchant has no configured window, `CoolingOffWindowEnded` (238) at/after the deadline, `CoolingOffMerchantAccepted` (239) once the merchant has accepted, plus `NotFound`/`InvalidStatus` for unknown or non-Locked escrows and `NotAnAdmin` for a non-admin setter. **Events:** `CoolingOffConfigUpdated`, `CancelledWithinCoolingOff`.
 
+## Post-Acceptance Cancellation Fee (issue #977)
+
+Once a merchant has accepted an escrow they may already have started work. A merchant can therefore charge a cancellation fee that applies when a mutual cancellation (`request_mutual_cancel`) completes after acceptance. Cooling-off cancellations (`cancel_within_cooling_off`) are never charged, because they are only possible before acceptance. The default fee is `0`, so existing behaviour is unchanged.
+
+| Function | Parameters | Description |
+|---|---|---|
+| `set_post_acceptance_cancel_fee_bps(merchant, bps)` | `bps: u32` | Merchant must authorize. Stores the fee share for `merchant` (out of 10000). Applies to all of that merchant's escrows. Fails with `InvalidBps` if `bps > 10000`. Blocked while the contract is paused. |
+
+On completion of a mutual cancel where the merchant has accepted, `fee_amount = amount * bps / 10000` is transferred to the merchant and the remaining `amount - fee_amount` is refunded to the customer. If the merchant has not accepted, or the fee is `0`, the customer receives the full amount.
+
+**Errors:** `InvalidBps` (111) when `bps > 10000`. No new error codes are introduced. **Events:** `MutualCancelCompleted { escrow_id, amount, fee_amount }`; `fee_amount` is `0` when no fee applies.
+
 ## Partial release (issue #687)
 
 `release_partial(admin, escrow_id, amount)` releases part of a standard escrow's locked funds to the merchant.
@@ -1513,6 +1532,33 @@ Either party can propose new terms for one milestone of the escrow's vesting sch
 | `MilestoneAmendmentProposed` | `milestone_amendment_proposed` | `escrow_id`, `milestone_id`, `proposed_by`, `new_amount`, `new_deadline`, `proposed_at` | `propose_milestone_amendment` succeeds |
 | `MilestoneAmendmentAccepted` | `milestone_amendment_accepted` | `escrow_id`, `milestone_id`, `accepted_by`, `new_amount`, `new_deadline`, `accepted_at` | `accept_milestone_amendment` applies the amendment |
 | `MilestoneAmendmentRejected` | `milestone_amendment_rejected` | `escrow_id`, `milestone_id`, `rejected_by`, `rejected_at` | `reject_milestone_amendment` discards the amendment |
+
+### Milestone Deliverables (issue #978)
+
+The merchant can record a 32-byte hash of what was delivered for each milestone, so a later dispute can be checked against an on-chain record. The customer can opt an escrow in so that `approve_milestone` refuses milestones with no submitted deliverable.
+
+| Function | Parameters | Returns | Who may call | Required state |
+| --- | --- | --- | --- | --- |
+| `submit_milestone_deliverable` | `merchant: Address`, `escrow_id: u64`, `milestone_id: u64`, `deliverable_hash: BytesN<32>` | `Result<(), Error>` | The escrow's merchant | The milestone exists, is not released, and is not yet approved |
+| `require_milestone_deliverable` | `customer: Address`, `escrow_id: u64` | `Result<(), Error>` | The escrow's customer | The escrow has a vesting schedule |
+
+- Submitting stores the hash on the milestone as `VestingMilestone.deliverable_hash: Option<BytesN<32>>`. A later submission for the same milestone replaces the hash until the milestone is approved.
+- `get_pending_milestones` returns the stored hash in each milestone's `deliverable_hash`.
+- The opt-in is one-way and per escrow. Once set, `approve_milestone` fails with `MilestoneDeliverableMissing` for any milestone whose `deliverable_hash` is `None`. Escrows that have not opted in approve as before.
+- `deliverable_hash` is ignored when a vesting schedule is created or a milestone is added, so it can only be set by `submit_milestone_deliverable`.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | `submit_milestone_deliverable`: caller is not the merchant. `require_milestone_deliverable`: caller is not the customer |
+| `EscrowError::NotFound` | `200` | No escrow, or the escrow has no vesting schedule |
+| `EscrowError::MilestoneAlreadyReleased` | `208` | `submit_milestone_deliverable`: the milestone was already released |
+| `EscrowError::InvalidStatus` | `201` | `submit_milestone_deliverable`: the milestone was already approved |
+| `ActionError::MilestoneNotFound` | `335` | `submit_milestone_deliverable`: no milestone with this ID in the schedule |
+| `ActionError::MilestoneDeliverableMissing` | `349` | `approve_milestone`: the escrow opted in and the milestone has no deliverable hash |
+
+| Event | Topic | Payload fields | Fires when |
+| --- | --- | --- | --- |
+| `MilestoneDeliverableSubmitted` | `milestone_deliverable_submitted` | `escrow_id`, `milestone_id`, `merchant`, `deliverable_hash` | `submit_milestone_deliverable` succeeds |
 
 ### Settlement Offers
 

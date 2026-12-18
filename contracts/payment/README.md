@@ -576,6 +576,7 @@ The cross-contract verification flow is exercised by `test_cross_contract_escrow
 | `set_refund_unused_on_cancel(merchant, enabled)`                                                                                    | **(Issue #681)** Toggle prorated refunds on mid-cycle cancellation for a merchant. When `true`, cancelling a subscription returns the unused fraction of the current cycle to the customer. |
 | `update_subscription_quantity(customer, subscription_id, new_quantity)`                                                             | **(Issue #753)** Change the seat count; the billed amount becomes `unit_amount * new_quantity`. See [Seat-Based Subscriptions](#seat-based-subscriptions-issue-753). |
 | `get_subscription_seats(subscription_id)` / `get_subscription_seat_credit(subscription_id)`                                         | **(Issue #753)** Seat count and per-seat price; unused proration credit from seat decreases. |
+| `grant_subscription_credit(merchant, subscription_id, amount, reason_code)` / `get_subscription_credit(subscription_id)` | **(Issue #975)** Merchant grants a service credit that reduces the next renewal charges until used up; read the remaining balance. See [Subscription Service Credits](#subscription-service-credits-issue-975). |
 | `get_subscriptions_due_before(timestamp, offset, limit)`                                                                            | **(Issue #775)** Paginated list of **active** subscriptions whose `next_payment_at <= timestamp`, read from a due-date index instead of scanning every subscription. See below. |
 
 **`get_subscriptions_due_before(env: Env, timestamp: u64, offset: u64, limit: u64) -> Vec<Subscription>`**
@@ -777,6 +778,40 @@ Example: a 30-day subscription at 10 per seat, 5 seats (`amount = 50`), with pro
 | `FeatureError::SpendLimitExceeded` | `527` | The prorated charge would exceed the customer's spend limit |
 
 Emits `SubscriptionQuantityChanged { subscription_id, old_quantity, new_quantity, unit_amount, new_amount, proration_amount }`. `proration_amount` is positive when charged, negative when credited, and `0` when nothing was prorated.
+
+### Subscription Service Credits (Issue #975)
+
+After an incident, a merchant can credit a subscriber without refunding a payment. Credits are a balance on the subscription that reduces its renewal charges until used up.
+
+| Function | Description |
+| --- | --- |
+| `grant_subscription_credit(merchant, subscription_id, amount, reason_code)` | Merchant (must authorize) adds `amount` to the subscription's credit balance. No funds move at grant time. |
+| `get_subscription_credit(subscription_id)` | Returns the unused credit balance (`0` if none). |
+
+| Parameter | Type | Rule |
+| --- | --- | --- |
+| `merchant` | `Address` | Must be the subscription's merchant |
+| `subscription_id` | `u64` | An existing subscription that is not `Cancelled` or `Expired` |
+| `amount` | `i128` | `> 0`. Added to the existing balance |
+| `reason_code` | `Symbol` | Recorded in `SubscriptionCreditGranted` for reporting |
+
+How it works:
+
+- **Order of deduction.** On each renewal, seat-proration credit is deducted first (see [Seat-Based Subscriptions](#seat-based-subscriptions-issue-753)), then merchant credit, both after any group discount. The customer is charged only the remainder.
+- **Full coverage.** A renewal fully covered by credit moves no funds, and the subscription still advances to its next billing date.
+- **Partial coverage.** Credit is spread over as many cycles as needed. The balance is reduced only when the renewal succeeds; a failed charge leaves it untouched.
+- **Dunning retries.** `retry_failed_payment` also consumes merchant credit before charging.
+- **Pauses and trials.** Credit is not consumed while a subscription is skipped for a trial, and it stays available after a resume.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | Caller is not the subscription's merchant |
+| `BasicError::InvalidAmount` | `121` | `amount <= 0` |
+| `PaymentError::BillingOverflow` | `221` | The credit balance would overflow |
+| `SubscriptionError::NotFound` | `300` | No subscription with this ID |
+| `SubscriptionError::NotActive` | `301` | The subscription is `Cancelled` or `Expired` |
+
+Emits `SubscriptionCreditGranted { subscription_id, merchant, amount, reason_code, balance }` on grant, and `SubscriptionCreditApplied { subscription_id, amount, remaining }` each time a renewal consumes credit.
 
 #### Price Lock for Existing Subscribers (Issue #906)
 
@@ -1798,6 +1833,8 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `RecurringPaymentFailed`   | `RecurringPaymentFailed`   | `subscription_id`, `retry_count`                                | `execute_recurring_payment()` fails and enters dunning  |
 | `SubscriptionCancelled`    | `SubscriptionCancelled`    | `subscription_id`, `cancelled_by`                               | `cancel_subscription()` terminates subscription         |
 | `SubscriptionQuantityChanged` | `subscription_quantity_changed` | `subscription_id`, `old_quantity`, `new_quantity`, `unit_amount`, `new_amount`, `proration_amount` | `update_subscription_quantity()` changes the seat count |
+| `SubscriptionCreditGranted` | `subscription_credit_granted` | `subscription_id`, `merchant`, `amount`, `reason_code`, `balance` | `grant_subscription_credit()` adds a service credit |
+| `SubscriptionCreditApplied` | `subscription_credit_applied` | `subscription_id`, `amount`, `remaining` | A renewal charge (`execute_recurring_payment()` or `retry_failed_payment()`) consumes service credit |
 
 ### Subscription Trial & Pause Events
 
