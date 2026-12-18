@@ -142,6 +142,8 @@ pub enum SubscriptionKey {
     SeatBounds(u64),
     // Issue #770: churn reason recorded on cancellation
     CancellationReason(u64),
+    // Issue #953: graduated price tiers for a metered subscription
+    MeteredTiers(u64),
 }
 
 #[derive(Clone)]
@@ -419,6 +421,8 @@ pub enum FeatureExtError {
     InvalidFeeOverrideExpiry = 555,
     // Issue #959: no per-token fee rate is set for the token
     TokenFeeBpsNotSet = 556,
+    // Issue #953: metered price tiers must be non-empty, ascending, and end with an unbounded tier
+    InvalidPriceTiers = 557,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -466,7 +470,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (550..=556).contains(&code) {
+            if (550..=557).contains(&code) {
                 return Ok(Error::FeatureExt(unsafe {
                     core::mem::transmute::<u32, FeatureExtError>(code)
                 }));
@@ -1603,6 +1607,18 @@ pub struct MeteredSubscription {
     pub max_units_per_period: Option<u64>,
 }
 
+/// One graduated pricing tier for a metered subscription.
+///
+/// Units are priced cumulatively: the first tier covers units `1..=up_to_units`,
+/// the next tier covers the units after that, and so on. `up_to_units` is `None`
+/// only on the final tier, which is unbounded.
+#[derive(Clone)]
+#[contracttype]
+pub struct MeteredPriceTier {
+    pub up_to_units: Option<u64>,
+    pub price_per_unit: i128,
+}
+
 #[derive(Clone)]
 #[contracttype]
 pub struct SplitRecipient {
@@ -1715,6 +1731,13 @@ pub struct MeteredBillingExecuted {
 pub struct BillingCapReached {
     pub subscription_id: u64,
     pub cap: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MeteredPriceTiersSet {
+    pub subscription_id: u64,
+    pub tier_count: u32,
 }
 
 #[contractevent]
@@ -9650,9 +9673,152 @@ impl PaymentContract {
         Ok(())
     }
 
+    /// Sets the graduated price tiers for a metered subscription (Issue #953).
+    ///
+    /// Once set, usage is priced by these tiers instead of `price_per_unit`. Tiers are
+    /// applied cumulatively to the units pending at billing time, and `billing_cap` is
+    /// still applied after tier pricing.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant authorizing the update (must own the subscription).
+    /// * `subscription_id` - The metered subscription to update.
+    /// * `tiers` - Non-empty, ascending tiers. Every tier except the last must have
+    ///   `up_to_units: Some(n)` with `n` greater than the previous tier's bound; the last
+    ///   tier must have `up_to_units: None`. Prices must be non-negative.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - `MeteredNotFound` if the subscription does not exist.
+    /// - `Unauthorized` if the caller is not the subscription's merchant.
+    /// - `InvalidPriceTiers` if the tiers are empty, unordered, unbounded before the last tier, or have a negative price.
+    pub fn set_metered_price_tiers(
+        env: Env,
+        merchant: Address,
+        subscription_id: u64,
+        tiers: Vec<MeteredPriceTier>,
+    ) -> Result<(), Error> {
+        merchant.require_auth();
+
+        let sub: MeteredSubscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Metered(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::MeteredNotFound))?;
+
+        if sub.merchant != merchant {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        let tier_count = tiers.len();
+        if tier_count == 0 {
+            return Err(Error::FeatureExt(FeatureExtError::InvalidPriceTiers));
+        }
+        let mut floor: u64 = 0;
+        for (i, tier) in tiers.iter().enumerate() {
+            if tier.price_per_unit < 0 {
+                return Err(Error::FeatureExt(FeatureExtError::InvalidPriceTiers));
+            }
+            let is_last = i as u32 + 1 == tier_count;
+            match tier.up_to_units {
+                Some(upper) if !is_last && upper > floor => floor = upper,
+                None if is_last => {}
+                _ => return Err(Error::FeatureExt(FeatureExtError::InvalidPriceTiers)),
+            }
+        }
+
+        env.store().set(
+            &DataKey::Subscription(SubscriptionKey::MeteredTiers(subscription_id)),
+            &tiers,
+        );
+
+        (MeteredPriceTiersSet {
+            subscription_id,
+            tier_count,
+        })
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Previews the charge for `units` on a metered subscription without moving funds.
+    ///
+    /// Uses the same pricing as `execute_metered_billing` (tiers if set, otherwise
+    /// `price_per_unit`) and applies `billing_cap` if set, so the result equals what
+    /// billing would charge for that many pending units. Does not check pause state or
+    /// the customer's allowance, and emits no events.
+    ///
+    /// # Arguments
+    /// * `subscription_id` - The metered subscription to quote.
+    /// * `units` - The number of pending units to price.
+    ///
+    /// # Returns
+    /// The amount that would be charged, in token base units.
+    ///
+    /// # Errors
+    /// - `MeteredNotFound` if the subscription does not exist.
+    /// - `BillingOverflow` if pricing the units overflows `i128`.
+    pub fn quote_metered_charge(env: Env, subscription_id: u64, units: u64) -> Result<i128, Error> {
+        let sub: MeteredSubscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Metered(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::MeteredNotFound))?;
+
+        let mut amount = Self::metered_charge(&env, subscription_id, sub.price_per_unit, units)?;
+        if let Some(cap) = sub.billing_cap {
+            if amount > cap {
+                amount = cap;
+            }
+        }
+        Ok(amount)
+    }
+
+    /// Internal: the uncapped charge for `units` on a metered subscription.
+    ///
+    /// Without tiers this is `units × price_per_unit`. With tiers, each tier prices the
+    /// slice of units that falls inside its range. All multiplication and addition is checked.
+    fn metered_charge(
+        env: &Env,
+        subscription_id: u64,
+        price_per_unit: i128,
+        units: u64,
+    ) -> Result<i128, Error> {
+        let overflow = || Error::Payment(PaymentError::BillingOverflow);
+
+        let tiers: Option<Vec<MeteredPriceTier>> = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::MeteredTiers(
+                subscription_id,
+            )));
+        let Some(tiers) = tiers else {
+            return (units as i128).checked_mul(price_per_unit).ok_or_else(overflow);
+        };
+
+        let mut amount: i128 = 0;
+        let mut floor: u64 = 0;
+        for tier in tiers.iter() {
+            if units <= floor {
+                break;
+            }
+            let ceiling = tier.up_to_units.unwrap_or(u64::MAX);
+            let tier_units = units.min(ceiling) - floor;
+            let tier_amount = (tier_units as i128)
+                .checked_mul(tier.price_per_unit)
+                .ok_or_else(overflow)?;
+            amount = amount.checked_add(tier_amount).ok_or_else(overflow)?;
+            floor = ceiling;
+        }
+        Ok(amount)
+    }
+
     /// Executes a billing cycle for a metered subscription.
     ///
-    /// Calculates the total charge from accumulated units × price per unit (capped by `billing_cap` if set),
+    /// Calculates the total charge from accumulated units × price per unit, or from the
+    /// graduated tiers if set via `set_metered_price_tiers` (capped by `billing_cap` if set),
     /// transfers the amount from the customer to the merchant, and resets the usage accumulator.
     ///
     /// # Arguments
@@ -9679,10 +9845,8 @@ impl PaymentContract {
             return Ok(0);
         }
 
-        let mut amount = (units_billed as i128)
-            .checked_mul(sub.price_per_unit)
-            // .ok_or(Error::BillingOverflow)?;
-            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+        let mut amount =
+            Self::metered_charge(&env, subscription_id, sub.price_per_unit, units_billed)?;
 
         let mut cap_hit = false;
 

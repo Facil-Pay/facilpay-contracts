@@ -604,3 +604,179 @@ fn test_partial_period_usage_before_rollover_is_not_lost() {
     // Nothing carries to next period
     assert_eq!(client.get_current_usage(&sub_id).accumulated_units, 0);
 }
+
+/// Tiers price units cumulatively: 10 units at 100 then 5 units at 50 = 1250.
+/// quote_metered_charge previews the same amount without changing state.
+#[test]
+fn test_tiered_pricing_quote_and_billing_agree() {
+    let env = Env::default();
+    let (client, _admin, merchant, customer, token) = setup(&env);
+
+    let sub_id = client.create_metered_subscription(
+        &merchant,
+        &customer,
+        &999i128,
+        &String::from_str(&env, "api_call"),
+        &token,
+        &None,
+        &None,
+    );
+
+    let tiers = soroban_sdk::vec![
+        &env,
+        MeteredPriceTier {
+            up_to_units: Some(10),
+            price_per_unit: 100,
+        },
+        MeteredPriceTier {
+            up_to_units: None,
+            price_per_unit: 50,
+        },
+    ];
+    client.set_metered_price_tiers(&merchant, &sub_id, &tiers);
+
+    assert_eq!(client.quote_metered_charge(&sub_id, &15u64), 1250i128);
+    assert_eq!(client.quote_metered_charge(&sub_id, &0u64), 0i128);
+    assert_eq!(client.get_current_usage(&sub_id).accumulated_units, 0);
+
+    client.report_usage(&merchant, &sub_id, &15u64);
+    assert_eq!(client.execute_metered_billing(&sub_id), 1250i128);
+}
+
+/// billing_cap is applied after tier pricing, and the quote reflects the cap.
+#[test]
+fn test_tiered_pricing_billing_cap_applies_after_tiers() {
+    let env = Env::default();
+    let (client, _admin, merchant, customer, token) = setup(&env);
+
+    let sub_id = client.create_metered_subscription(
+        &merchant,
+        &customer,
+        &999i128,
+        &String::from_str(&env, "api_call"),
+        &token,
+        &Some(1000i128),
+        &None,
+    );
+
+    let tiers = soroban_sdk::vec![
+        &env,
+        MeteredPriceTier {
+            up_to_units: Some(10),
+            price_per_unit: 100,
+        },
+        MeteredPriceTier {
+            up_to_units: None,
+            price_per_unit: 50,
+        },
+    ];
+    client.set_metered_price_tiers(&merchant, &sub_id, &tiers);
+
+    assert_eq!(client.quote_metered_charge(&sub_id, &15u64), 1000i128);
+
+    client.report_usage(&merchant, &sub_id, &15u64);
+    assert_eq!(client.execute_metered_billing(&sub_id), 1000i128);
+}
+
+/// Without tiers, quote_metered_charge uses the flat price_per_unit.
+#[test]
+fn test_quote_without_tiers_uses_flat_price() {
+    let env = Env::default();
+    let (client, _admin, merchant, customer, token) = setup(&env);
+
+    let sub_id = client.create_metered_subscription(
+        &merchant,
+        &customer,
+        &10i128,
+        &String::from_str(&env, "req"),
+        &token,
+        &None,
+        &None,
+    );
+
+    assert_eq!(client.quote_metered_charge(&sub_id, &5u64), 50i128);
+}
+
+/// Only the subscription's merchant may set tiers.
+#[test]
+fn test_set_metered_price_tiers_unauthorized() {
+    let env = Env::default();
+    let (client, _admin, merchant, customer, token) = setup(&env);
+
+    let sub_id = client.create_metered_subscription(
+        &merchant,
+        &customer,
+        &10i128,
+        &String::from_str(&env, "req"),
+        &token,
+        &None,
+        &None,
+    );
+
+    let tiers = soroban_sdk::vec![
+        &env,
+        MeteredPriceTier {
+            up_to_units: None,
+            price_per_unit: 5,
+        },
+    ];
+    let result = client.try_set_metered_price_tiers(&customer, &sub_id, &tiers);
+    assert_eq!(result, Err(Ok(Error::Basic(BasicError::Unauthorized))));
+}
+
+/// Malformed tier lists are rejected with InvalidPriceTiers.
+#[test]
+fn test_set_metered_price_tiers_invalid() {
+    let env = Env::default();
+    let (client, _admin, merchant, customer, token) = setup(&env);
+
+    let sub_id = client.create_metered_subscription(
+        &merchant,
+        &customer,
+        &10i128,
+        &String::from_str(&env, "req"),
+        &token,
+        &None,
+        &None,
+    );
+
+    let empty: Vec<MeteredPriceTier> = Vec::new(&env);
+    assert_eq!(
+        client.try_set_metered_price_tiers(&merchant, &sub_id, &empty),
+        Err(Ok(Error::FeatureExt(FeatureExtError::InvalidPriceTiers)))
+    );
+
+    // Last tier bounded: units above 10 would have no price.
+    let bounded_last = soroban_sdk::vec![
+        &env,
+        MeteredPriceTier {
+            up_to_units: Some(10),
+            price_per_unit: 100,
+        },
+    ];
+    assert_eq!(
+        client.try_set_metered_price_tiers(&merchant, &sub_id, &bounded_last),
+        Err(Ok(Error::FeatureExt(FeatureExtError::InvalidPriceTiers)))
+    );
+
+    // Bounds must strictly ascend.
+    let not_ascending = soroban_sdk::vec![
+        &env,
+        MeteredPriceTier {
+            up_to_units: Some(10),
+            price_per_unit: 100,
+        },
+        MeteredPriceTier {
+            up_to_units: Some(10),
+            price_per_unit: 50,
+        },
+        MeteredPriceTier {
+            up_to_units: None,
+            price_per_unit: 25,
+        },
+    ];
+    assert_eq!(
+        client.try_set_metered_price_tiers(&merchant, &sub_id, &not_ascending),
+        Err(Ok(Error::FeatureExt(FeatureExtError::InvalidPriceTiers)))
+    );
+}

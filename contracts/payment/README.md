@@ -824,6 +824,8 @@ Events: `SubscriptionPriceLockSet { merchant, created_before, lock_until }` (als
 | `report_usage(merchant, subscription_id, units)`                                                                       | Merchant reports consumed units to be billed in the next cycle.                            |
 | `execute_metered_billing(subscription_id)`                                                                             | Bill the customer for all accumulated usage since the last billing cycle.                  |
 | `set_billing_cap(merchant, subscription_id, cap)`                                                                      | Set an upper billing limit per cycle to protect the customer.                              |
+| `set_metered_price_tiers(merchant, subscription_id, tiers)`                                                            | Set graduated per-unit pricing tiers. Replaces `price_per_unit` for billing once set.      |
+| `quote_metered_charge(subscription_id, units)`                                                                         | Preview the charge for `units` pending units (tiers and cap applied). Read-only.           |
 | `get_current_usage(subscription_id)`                                                                                   | Return the current accumulated usage for a metered subscription.                           |
 
 #### How Metered Billing Works
@@ -864,10 +866,11 @@ When `execute_metered_billing(subscription_id)` runs:
 
 1. `units_billed = accumulated_units` at call time. If it is `0`, the call returns `0`
    immediately — no tokens move and no event is emitted.
-2. `amount = units_billed * price_per_unit`, using checked multiplication. If the product
-   would overflow `i128`, the call returns `PaymentError::BillingOverflow` and **leaves all
-   subscription state unchanged** (the accumulated units are preserved so the merchant can
-   lower `price_per_unit` and retry).
+2. `amount = units_billed * price_per_unit`, using checked multiplication, or the graduated
+   tier total if tiers are set (see [Tiered Metered Pricing](#tiered-metered-pricing-issue-953)).
+   If any multiplication or addition would overflow `i128`, the call returns
+   `PaymentError::BillingOverflow` and **leaves all subscription state unchanged** (the
+   accumulated units are preserved so the merchant can lower the price and retry).
 3. If a `billing_cap` is set and `amount > cap`, the charge is clamped to `cap` and a
    `BillingCapReached { subscription_id, cap }` event is emitted. `amount == cap` is **not**
    treated as hitting the cap (the full amount transfers, no cap event). The cap is applied
@@ -903,6 +906,41 @@ other caller ⇒ `Unauthorized`) and sets `billing_cap = Some(cap)` for all futu
   choice of the operator, not enforced by the contract.
 - Usage accumulated but not yet billed when a cycle "should" have ended is never lost — the
   next `execute_metered_billing` still charges for all of it.
+
+#### Tiered Metered Pricing (Issue #953)
+
+Usage-based plans often price overage units lower than the first units. `set_metered_price_tiers`
+replaces the flat `price_per_unit` with graduated tiers for one metered subscription. Tiers apply
+to the units pending at billing time, so each billing cycle is priced independently.
+
+- `set_metered_price_tiers(merchant, subscription_id, tiers)` is authorized by the **subscription's
+  merchant** (any other caller ⇒ `BasicError::Unauthorized`). An unknown `subscription_id` returns
+  `SubscriptionError::MeteredNotFound`. It can be called again to replace the tiers.
+- `tiers` is a `Vec<MeteredPriceTier>` where `MeteredPriceTier { up_to_units: Option<u64>, price_per_unit: i128 }`.
+  Units are priced cumulatively: the first tier covers units `1..=up_to_units`, the next covers the
+  units after that, and so on.
+- Validation (`FeatureExtError::InvalidPriceTiers`): `tiers` must be non-empty; every tier except the
+  last must have `up_to_units: Some(n)` with `n` strictly greater than the previous bound (the first
+  bound must be at least `1`); the last tier must have `up_to_units: None` so every unit is priced;
+  and no `price_per_unit` may be negative.
+- Example: tiers `[{up_to_units: Some(10), price_per_unit: 100}, {up_to_units: None, price_per_unit: 50}]`
+  bill 15 units as `10 × 100 + 5 × 50 = 1250`.
+- `billing_cap` is applied **after** tier pricing, so the charge is `min(tiered_amount, cap)`.
+- Multiplication and addition are checked. An overflow returns `PaymentError::BillingOverflow` and
+  leaves state unchanged, as with flat pricing.
+- Without tiers, `price_per_unit` applies to every unit as before.
+
+`quote_metered_charge(subscription_id, units)` returns the amount that `execute_metered_billing`
+would charge for `units` pending units, using the same tiers and cap. It is read-only: it moves no
+funds, emits no events and does not change the accumulator. It does not check merchant pause state
+or the customer's allowance, so it is a preview rather than a guarantee that billing will succeed.
+Returns `MeteredNotFound` for an unknown subscription and `BillingOverflow` if pricing overflows.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `FeatureExtError::InvalidPriceTiers` | `557` | `set_metered_price_tiers`: tiers are empty, unordered, unbounded before the last tier, or have a negative price |
+
+Emits `MeteredPriceTiersSet` (`subscription_id`, `tier_count`) from `set_metered_price_tiers()`.
 
 ### Pull-Payment Mandates (Issue #756)
 
@@ -1893,6 +1931,7 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `UsageReported`          | `UsageReported`          | `subscription_id`, `units`, `accumulated`   | `report_usage()` records consumption                        |
 | `MeteredBillingExecuted` | `MeteredBillingExecuted` | `subscription_id`, `amount`, `units_billed` | `execute_metered_billing()` charges for accumulated usage   |
 | `BillingCapReached`      | `BillingCapReached`      | `subscription_id`, `cap`                    | `execute_metered_billing()` hits the configured billing cap |
+| `MeteredPriceTiersSet`   | `MeteredPriceTiersSet`   | `subscription_id`, `tier_count`             | `set_metered_price_tiers()` stores graduated pricing        |
 
 ### Dunning Events
 
