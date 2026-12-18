@@ -182,6 +182,8 @@ pub enum EscrowExtKey {
     // Issue #884: shared escrow note log (escrow_id, index) and per-escrow count.
     Note(u64, u64),
     NoteCount(u64),
+    // Issue #992: per-token escrow analytics counters.
+    TokenAnalytics(Address),
 }
 
 #[derive(Clone)]
@@ -1961,6 +1963,18 @@ pub struct EscrowAnalytics {
     pub dispute_rate_bps: i128,
     pub avg_escrow_duration_seconds: u64,
     pub total_escrows_released: u64,
+}
+
+/// Issue #992: escrow counters for a single token. Amounts are in that token's units.
+#[derive(Clone, Default)]
+#[contracttype]
+pub struct TokenEscrowAnalytics {
+    /// Sum of amounts locked into escrows in this token.
+    pub volume: i128,
+    /// Sum of amounts paid out to merchants in this token (full and partial releases).
+    pub released: i128,
+    /// Sum of amounts returned to customers in this token.
+    pub refunded: i128,
 }
 
 #[derive(Clone)]
@@ -4539,6 +4553,7 @@ impl EscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Dispute(DisputeKey::EscrowAnalytics), &analytics);
+        EscrowContract::update_token_analytics(&env, &token, |a| a.volume += amount);
 
         // Update per-address analytics
         EscrowContract::update_customer_analytics(&env, &customer, |a| {
@@ -5116,6 +5131,9 @@ impl EscrowContract {
         for entry in tokens.iter() {
             let token_client = token::Client::new(&env, &entry.token);
             token_client.transfer(&customer, &contract_address, &entry.amount);
+            EscrowContract::update_token_analytics(&env, &entry.token, |a| {
+                a.volume += entry.amount
+            });
         }
 
         let counter: u64 = env
@@ -5207,6 +5225,9 @@ impl EscrowContract {
             {
                 return Err(Error::Escrow(EscrowError::InvalidStatus));
             }
+            EscrowContract::update_token_analytics(&env, &entry.token, |a| {
+                a.released += entry.amount
+            });
         }
 
         let token_count = escrow.tokens.len();
@@ -5349,6 +5370,9 @@ impl EscrowContract {
         for entry in escrow.tokens.iter() {
             let token_client = token::Client::new(&env, &entry.token);
             token_client.transfer(&env.current_contract_address(), &customer, &entry.amount);
+            EscrowContract::update_token_analytics(&env, &entry.token, |a| {
+                a.refunded += entry.amount
+            });
         }
 
         Ok(())
@@ -5738,6 +5762,9 @@ impl EscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Dispute(DisputeKey::EscrowAnalytics), &analytics);
+        EscrowContract::update_token_analytics(&env, &escrow.token, |a| {
+            a.released += escrow.amount
+        });
 
         // Update per-address analytics
         let merchant_addr = escrow.merchant.clone();
@@ -5869,6 +5896,7 @@ impl EscrowContract {
 
         escrow.released_amount = escrow.released_amount.saturating_add(amount);
         let released_total = escrow.released_amount;
+        EscrowContract::update_token_analytics(&env, &escrow.token, |a| a.released += amount);
 
         if escrow.released_amount >= escrow.amount {
             escrow.status = EscrowStatus::Released;
@@ -5954,6 +5982,9 @@ impl EscrowContract {
             &escrow.customer,
             refund_amount,
         )?;
+        EscrowContract::update_token_analytics(&env, &escrow.token, |a| {
+            a.refunded += refund_amount
+        });
 
         EscrowResolved {
             escrow_id,
@@ -10512,6 +10543,9 @@ impl EscrowContract {
                 env.storage()
                     .instance()
                     .set(&DataKey::Dispute(DisputeKey::EscrowAnalytics), &analytics);
+                EscrowContract::update_token_analytics(env, &escrow.token, |a| {
+                    a.released += escrow.amount
+                });
                 EscrowContract::update_merchant_analytics(env, &escrow.merchant, |a| {
                     a.total_escrows_released += 1;
                     a.total_value_released += escrow.amount;
@@ -10970,6 +11004,23 @@ impl EscrowContract {
             .instance()
             .get(&DataKey::Dispute(DisputeKey::EscrowAnalytics))
             .unwrap_or(EscrowAnalytics::default_value())
+    }
+
+    /// Returns the escrow volume, released and refunded amounts for one token (issue #992).
+    ///
+    /// Tokens that have never been used in an escrow return all-zero counters.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `token` - The escrow token to report on.
+    ///
+    /// # Returns
+    /// The per-token `TokenEscrowAnalytics` counters.
+    pub fn get_escrow_analytics_by_token(env: Env, token: Address) -> TokenEscrowAnalytics {
+        env.storage()
+            .instance()
+            .get(&DataKey::EscrowExt(EscrowExtKey::TokenAnalytics(token)))
+            .unwrap_or_default()
     }
 
     /// Returns merchant analytics.
@@ -14162,6 +14213,7 @@ impl EscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Dispute(DisputeKey::EscrowAnalytics), &analytics);
+        EscrowContract::update_token_analytics(env, &entry.token, |a| a.volume += entry.amount);
 
         // Update per-address analytics
         EscrowContract::update_customer_analytics(env, &entry.customer, |a| {
@@ -14996,6 +15048,21 @@ impl EscrowContract {
     }
 
     // ── ANALYTICS HELPERS ─────────────────────────────────────────────────
+
+    /// Issue #992: applies `update_fn` to the per-token counters for `token`.
+    fn update_token_analytics<F>(env: &Env, token: &Address, update_fn: F)
+    where
+        F: Fn(&mut TokenEscrowAnalytics),
+    {
+        let key = DataKey::EscrowExt(EscrowExtKey::TokenAnalytics(token.clone()));
+        let mut analytics: TokenEscrowAnalytics = env
+            .storage()
+            .instance()
+            .get(&key)
+            .unwrap_or_default();
+        update_fn(&mut analytics);
+        env.storage().instance().set(&key, &analytics);
+    }
 
     fn update_customer_analytics<F>(env: &Env, customer: &Address, update_fn: F)
     where
@@ -16809,6 +16876,9 @@ impl EscrowContract {
 
         let refund_amount = escrow.amount.saturating_sub(escrow.released_amount);
         EscrowContract::transfer_if_token_contract(&env, &escrow.token, &recipient, refund_amount)?;
+        EscrowContract::update_token_analytics(&env, &escrow.token, |a| {
+            a.refunded += refund_amount
+        });
 
         EscrowResolved {
             escrow_id,
@@ -17232,3 +17302,6 @@ mod clawback_test;
 
 #[cfg(test)]
 mod tip_release_test;
+
+#[cfg(test)]
+mod token_analytics_test;

@@ -1830,3 +1830,41 @@ A vesting schedule can be created as revocable so the funder (customer) can stop
 ```rust
 client.revoke_vesting(&customer, &escrow_id);
 ```
+
+## Per-Token Escrow Analytics (Issue #992)
+
+`get_escrow_analytics` mixes every token into one volume figure. The per-token counters below give
+volume, released and refunded amounts for each token separately. They are additional: the totals
+returned by `get_escrow_analytics` are unchanged.
+
+| Function | Parameters | Returns | Authorization / errors | Event |
+|---|---|---|---|---|
+| `get_escrow_analytics_by_token` | `env: Env`, `token: Address` | `TokenEscrowAnalytics` | Read-only; never fails. A token with no recorded activity returns all-zero counters | None |
+
+`TokenEscrowAnalytics` fields, in the token's base units:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `volume` | `i128` | Sum of amounts locked into escrows in this token |
+| `released` | `i128` | Sum of amounts paid out to merchants in this token, from full releases, partial releases and multi-token releases |
+| `refunded` | `i128` | Sum of amounts returned to customers in this token, from refunds and multi-token cancellations |
+
+- Multi-token escrows update each token's counters separately: `create_multi_token_escrow` adds
+  each entry's amount to that token's `volume`, `release_multi_token_escrow` adds each entry to
+  `released`, and `cancel_multi_token_escrow` adds each entry to `refunded`.
+- For single-token escrows, `volume` is updated by every creation that goes through the shared
+  creation path (`create_escrow` and its variants, child escrows) and by `create_escrow_batch`
+  (per entry). `released` is updated by every full release, including `release_escrow_with_tip`,
+  batch releases and delegated or approved releases, because they all share one release path.
+  It is also updated by `release_partial`. `refunded` is updated by `refund_escrow` and
+  `refund_escrow_to`.
+- Other cancellation paths (cooling-off cancellation, hashlock refunds, multi-party cancellation) do
+  not update the per-token counters.
+- The tip paid by `release_escrow_with_tip` is not counted, as with the global totals.
+
+This feature adds no error codes and emits no events.
+
+```rust
+let usdc = client.get_escrow_analytics_by_token(&usdc_token);
+let released_usdc = usdc.released;
+```
