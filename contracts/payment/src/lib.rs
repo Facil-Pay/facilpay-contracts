@@ -164,6 +164,8 @@ pub enum FeatureKey {
     RouteOptions(Address, Address),
     PendingChannelSettlement(u64),
     SubscriptionLastAnnouncedCycle(u64),
+    // Issue #959: per-token platform fee rate (falls back to FeeConfig::fee_bps)
+    TokenFeeBps(Address),
 }
 
 #[derive(Clone)]
@@ -415,6 +417,8 @@ pub enum FeatureExtError {
     InvalidReferrer = 554,
     // Issue #960: negotiated fee override must expire in the future
     InvalidFeeOverrideExpiry = 555,
+    // Issue #959: no per-token fee rate is set for the token
+    TokenFeeBpsNotSet = 556,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -462,7 +466,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (550..=555).contains(&code) {
+            if (550..=556).contains(&code) {
                 return Ok(Error::FeatureExt(unsafe {
                     core::mem::transmute::<u32, FeatureExtError>(code)
                 }));
@@ -2601,6 +2605,19 @@ pub struct MerchantFeeOverrideSet {
     pub merchant: Address,
     pub fee_bps: u32,
     pub expires_at: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenFeeBpsSet {
+    pub token: Address,
+    pub fee_bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenFeeBpsRemoved {
+    pub token: Address,
 }
 
 #[contractevent]
@@ -11521,6 +11538,87 @@ impl PaymentContract {
             .ok_or(Error::Feature(FeatureError::FeeConfigNotFound))
     }
 
+    /// Admin sets a platform fee rate for a specific token, overriding the global
+    /// `FeeConfig::fee_bps` for payments settled in that token.
+    ///
+    /// # Arguments
+    /// * `admin` - The admin authorizing this operation (must be a multisig admin).
+    /// * `token` - The token the rate applies to.
+    /// * `fee_bps` - The platform fee in basis points (1..=10000).
+    ///
+    /// # Returns
+    /// `Ok(())` on success. Returns `InvalidBps` if `fee_bps` is out of range, or
+    /// `Unauthorized` if the caller is not an admin.
+    pub fn set_token_fee_bps(
+        env: Env,
+        admin: Address,
+        token: Address,
+        fee_bps: u32,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        let config: MultiSigConfig = env
+            .store()
+            .get(&DataKey::Config(ConfigKey::MultiSigConfig))
+            .ok_or(Error::Basic(BasicError::MultiSigNotInitialized))?;
+        if !config.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        Self::validate_bps(fee_bps)?;
+
+        env.store()
+            .set(&DataKey::Feature(FeatureKey::TokenFeeBps(token.clone())), &fee_bps);
+        (TokenFeeBpsSet { token, fee_bps }).publish(&env);
+        Ok(())
+    }
+
+    /// Admin removes a token's fee rate, so the token falls back to the global rate.
+    ///
+    /// # Arguments
+    /// * `admin` - The admin authorizing this operation (must be a multisig admin).
+    /// * `token` - The token whose rate should be removed.
+    ///
+    /// # Returns
+    /// `Ok(())` on success. Returns `TokenFeeBpsNotSet` if no rate is set for `token`,
+    /// or `Unauthorized` if the caller is not an admin.
+    pub fn remove_token_fee_bps(env: Env, admin: Address, token: Address) -> Result<(), Error> {
+        admin.require_auth();
+        let config: MultiSigConfig = env
+            .store()
+            .get(&DataKey::Config(ConfigKey::MultiSigConfig))
+            .ok_or(Error::Basic(BasicError::MultiSigNotInitialized))?;
+        if !config.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        let key = DataKey::Feature(FeatureKey::TokenFeeBps(token.clone()));
+        if !env.store().has(&key) {
+            return Err(Error::FeatureExt(FeatureExtError::TokenFeeBpsNotSet));
+        }
+        env.store().remove(&key);
+        (TokenFeeBpsRemoved { token }).publish(&env);
+        Ok(())
+    }
+
+    /// Returns the platform fee rate in basis points for a token, falling back to
+    /// the global `FeeConfig::fee_bps` when no token rate is set (0 if no fee config exists).
+    ///
+    /// # Arguments
+    /// * `token` - The token to query.
+    pub fn get_token_fee_bps(env: Env, token: Address) -> u32 {
+        let config: Option<FeeConfig> = env.store().get(&DataKey::Config(ConfigKey::FeeConfig));
+        let global_fee_bps = config.map(|c| c.fee_bps).unwrap_or(0);
+        Self::resolve_token_fee_bps(&env, &token, global_fee_bps)
+    }
+
+    /// Internal: the platform fee rate for `token`, or `global_fee_bps` if unset.
+    /// Shared by `calculate_fee` and `deduct_fee` so quotes and charges agree.
+    fn resolve_token_fee_bps(env: &Env, token: &Address, global_fee_bps: u32) -> u32 {
+        let stored: Option<u32> = env
+            .store()
+            .get(&DataKey::Feature(FeatureKey::TokenFeeBps(token.clone())));
+        stored.unwrap_or(global_fee_bps)
+    }
+
     /// Admin sets the maximum forward chain depth.
     ///
     /// # Arguments
@@ -11558,6 +11656,7 @@ impl PaymentContract {
         merchant: Address,
         customer: Address,
         currency: Currency,
+        token: Address,
     ) -> i128 {
         let config: Option<FeeConfig> = env.store().get(&DataKey::Config(ConfigKey::FeeConfig));
         let config = match config {
@@ -11570,9 +11669,9 @@ impl PaymentContract {
             Some(c) => c,
         };
 
-        // Get effective fee BPS including tier discounts and waivers
-        let effective_fee_bps =
-            PaymentContract::get_effective_fee_bps(env.clone(), merchant.clone());
+        // Token rate, then merchant override / tier discount and waivers
+        let token_fee_bps = PaymentContract::resolve_token_fee_bps(&env, &token, config.fee_bps);
+        let effective_fee_bps = PaymentContract::merchant_fee_bps(&env, merchant, token_fee_bps);
 
         // Risk-based surcharge applied at completion time by `deduct_fee`.
         let risk_surcharge_bps =
@@ -11727,13 +11826,14 @@ impl PaymentContract {
         }
 
         let record = PaymentContract::get_or_default_merchant_fee_record(env, merchant.clone());
+        let token_fee_bps = PaymentContract::resolve_token_fee_bps(env, token, config.fee_bps);
         // Risk-based surcharge (opt-in: only applied when a RiskFeeConfig has
         // been configured). Previewed by `calculate_fee`.
         let risk_surcharge_bps =
             PaymentContract::risk_surcharge_bps(env, customer, amount, &currency);
         let fee = PaymentContract::compute_fee_amount(
             amount,
-            config.fee_bps,
+            token_fee_bps,
             &record.fee_tier,
             config.min_fee,
             config.max_fee,
@@ -11762,8 +11862,8 @@ impl PaymentContract {
         );
 
         if risk_surcharge_bps > 0 {
-            let base_fee_bps = config.fee_bps
-                - (config.fee_bps * PaymentContract::get_tier_discount_bps(&record.fee_tier))
+            let base_fee_bps = token_fee_bps
+                - (token_fee_bps * PaymentContract::get_tier_discount_bps(&record.fee_tier))
                     / 10000;
             (RiskFeeApplied {
                 payment_id,
@@ -12241,6 +12341,13 @@ impl PaymentContract {
             Some(c) => c,
         };
 
+        PaymentContract::merchant_fee_bps(&env, merchant, config.fee_bps)
+    }
+
+    /// Internal: applies a merchant's negotiated override (or tier discount) to
+    /// `base_fee_bps`, then any fee waiver. `base_fee_bps` is the platform rate
+    /// (token-specific or global) before merchant adjustments.
+    fn merchant_fee_bps(env: &Env, merchant: Address, base_fee_bps: u32) -> u32 {
         // A negotiated override replaces the tier-derived rate
         let active_override =
             PaymentContract::get_merchant_fee_override(env.clone(), merchant.clone());
@@ -12249,9 +12356,9 @@ impl PaymentContract {
             None => {
                 // Get merchant's tier discount
                 let record =
-                    PaymentContract::get_or_default_merchant_fee_record(&env, merchant.clone());
+                    PaymentContract::get_or_default_merchant_fee_record(env, merchant.clone());
                 let tier_discount = PaymentContract::get_tier_discount_bps(&record.fee_tier);
-                config.fee_bps - (config.fee_bps * tier_discount) / 10000
+                base_fee_bps - (base_fee_bps * tier_discount) / 10000
             }
         };
 
@@ -18947,6 +19054,9 @@ mod test_referral_commission;
 
 #[cfg(test)]
 mod test_merchant_fee_override;
+
+#[cfg(test)]
+mod test_token_fee_bps;
 
 #[cfg(test)]
 mod test_scheduled_payment;

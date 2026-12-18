@@ -5964,6 +5964,7 @@ fn test_calculate_fee_respects_tier() {
         &merchant,
         &Address::generate(&env),
         &Currency::USDC,
+        &Address::generate(&env),
     );
     assert_eq!(fee_standard, 1000);
 }
@@ -6812,7 +6813,13 @@ fn test_calculate_fee_with_waiver() {
     // Calculate fee for 1000 amount
     // Without waiver: 1000 * 200 / 10000 = 20
     // With 50% waiver: 1000 * 100 / 10000 = 10
-    let fee = client.calculate_fee(&1000, &merchant, &Address::generate(&env), &Currency::USDC);
+    let fee = client.calculate_fee(
+        &1000,
+        &merchant,
+        &Address::generate(&env),
+        &Currency::USDC,
+        &Address::generate(&env),
+    );
     assert_eq!(fee, 10);
 }
 
@@ -6828,7 +6835,13 @@ fn test_calculate_fee_with_100_percent_waiver() {
     client.grant_fee_waiver(&admin, &merchant, &10000, &1000000000, &reason);
 
     // Calculate fee for 1000 amount - should be zero
-    let fee = client.calculate_fee(&1000, &merchant, &Address::generate(&env), &Currency::USDC);
+    let fee = client.calculate_fee(
+        &1000,
+        &merchant,
+        &Address::generate(&env),
+        &Currency::USDC,
+        &Address::generate(&env),
+    );
     assert_eq!(fee, 0);
 }
 
@@ -6859,7 +6872,13 @@ fn test_calculate_fee_respects_min_fee_with_waiver() {
     // Calculate fee for small amount that would be below min_fee
     // 2% * (1 - 0.99) = 0.02% = 2 bps
     // 100 * 2 / 10000 = 0.02, but min_fee is 100, so fee should be 100
-    let fee = client.calculate_fee(&100, &merchant, &Address::generate(&env), &Currency::USDC);
+    let fee = client.calculate_fee(
+        &100,
+        &merchant,
+        &Address::generate(&env),
+        &Currency::USDC,
+        &Address::generate(&env),
+    );
     assert_eq!(fee, 100); // Min fee still applies
 }
 
@@ -6879,7 +6898,13 @@ fn test_waiver_with_no_fee_config() {
 
     // Calculate fee should return 0
     assert_eq!(
-        client.calculate_fee(&1000, &merchant, &Address::generate(&env), &Currency::USDC),
+        client.calculate_fee(
+            &1000,
+            &merchant,
+            &Address::generate(&env),
+            &Currency::USDC,
+            &Address::generate(&env),
+        ),
         0
     );
 }

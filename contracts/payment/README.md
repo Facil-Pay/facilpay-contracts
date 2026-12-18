@@ -1469,7 +1469,10 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | --------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | `set_fee_config(admin, fee_config)`                 | Set platform-wide fee tiers and basis-point rates.                                 |
 | `get_fee_config()`                                  | Return the current `FeeConfig`.                                                    |
-| `calculate_fee(amount, merchant)`                   | Calculate the fee for a given amount and merchant tier.                            |
+| `calculate_fee(amount, merchant, customer, currency, token)` | Calculate the fee for a given amount, merchant tier and token rate.       |
+| `set_token_fee_bps(admin, token, fee_bps)`          | Set a per-token platform fee rate that overrides the global rate.                  |
+| `remove_token_fee_bps(admin, token)`                | Remove a token's fee rate so it falls back to the global rate.                     |
+| `get_token_fee_bps(token)`                          | Return the platform fee rate for a token (the global rate if unset).               |
 | `get_merchant_fee_record(merchant)`                 | Return a merchant's cumulative fee payment record.                                 |
 | `get_merchant_tier(merchant)`                       | Return the fee tier for a merchant based on volume.                                |
 | `manually_set_merchant_tier(admin, merchant, tier)` | Override a merchant's fee tier manually.                                           |
@@ -1493,6 +1496,22 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | `set_risk_fee_config(admin, config)`                | Configure risk-score-based fee surcharges.                                         |
 | `get_effective_fee_for_payment(payment_id)`         | Return the effective fee that would apply to a specific payment.                   |
 | `calculate_risk_score(customer, merchant, amount)`  | Compute a fraud-risk score for a potential payment.                                |
+
+#### Per-Token Platform Fee Rates (Issue #959)
+
+Stablecoins and volatile assets carry different risk and cost, so the platform rate can differ per token. `set_token_fee_bps(admin, token, fee_bps)` sets a rate for one token. `calculate_fee` and the completion path (`complete_payment`) both resolve the base rate through the same lookup: the token's rate if set, otherwise `FeeConfig::fee_bps`. Merchant tier discounts and fee overrides are then applied on top of that base rate as before.
+
+`remove_token_fee_bps(admin, token)` clears a token's rate so it falls back to the global rate. `get_token_fee_bps(token)` returns the rate that applies to the token right now.
+
+- `fee_bps` must be between `1` and `10000` (`BasicError::InvalidBps`).
+- Only multisig admins may call `set_token_fee_bps` or `remove_token_fee_bps` (`BasicError::Unauthorized`).
+- `calculate_fee` takes the `token` as its last argument so quotes use the same rate as the charge.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `FeatureExtError::TokenFeeBpsNotSet` | `556` | `remove_token_fee_bps`: no rate is set for the token |
+
+Emits `TokenFeeBpsSet` (`token`, `fee_bps`) from `set_token_fee_bps()` and `TokenFeeBpsRemoved` (`token`) from `remove_token_fee_bps()`.
 
 #### Merchant Fee Override
 
@@ -1910,6 +1929,8 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `FeeWaiverRevoked`     | `FeeWaiverRevoked`     | `merchant`, `revoked_by`                                            | `revoke_fee_waiver()` removes waiver                          |
 | `FeeWaiverExpired`     | `FeeWaiverExpired`     | `merchant`                                                          | Fee waiver validity period expires                            |
 | `MerchantFeeOverrideSet` | `MerchantFeeOverrideSet` | `merchant`, `fee_bps`, `expires_at`                           | `set_merchant_fee_override()` sets a negotiated fee rate      |
+| `TokenFeeBpsSet`       | `TokenFeeBpsSet`       | `token`, `fee_bps`                                                  | `set_token_fee_bps()` sets a per-token fee rate               |
+| `TokenFeeBpsRemoved`   | `TokenFeeBpsRemoved`   | `token`                                                             | `remove_token_fee_bps()` clears a per-token fee rate          |
 | `FeeConfigUpdated`     | `FeeConfigUpdated`     | `fee_bps`, `treasury`                                               | `set_fee_config()` updates fee structure                      |
 | `RiskFeeApplied`       | `RiskFeeApplied`       | `payment_id`, `base_fee_bps`, `risk_surcharge_bps`, `total_fee_bps` | `create_payment()` applies dynamic risk surcharge             |
 
