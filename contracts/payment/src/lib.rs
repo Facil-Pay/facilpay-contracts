@@ -15401,41 +15401,9 @@ impl PaymentContract {
         if sub.customer != customer {
             return Err(Error::Basic(BasicError::Unauthorized));
         }
-        if new_quantity == 0 {
-            return Err(Error::Subscription(SubscriptionError::InvalidQuantity));
-        }
-        if sub.status != SubscriptionStatus::Active {
-            return Err(Error::Subscription(SubscriptionError::NotActive));
-        }
-        // Issue #902: enforce merchant-set seat bounds.
-        if let Some(bounds) = Self::get_subscription_seat_bounds(env.clone(), subscription_id) {
-            let below = bounds.min_seats.is_some_and(|min| new_quantity < min);
-            let above = bounds.max_seats.is_some_and(|max| new_quantity > max);
-            if below || above {
-                return Err(Error::Subscription(SubscriptionError::SeatsOutOfBounds));
-            }
-        }
-
-        let mut seats = Self::load_subscription_seats(&env, &sub);
+        let (mut seats, new_amount, proration_amount) =
+            Self::compute_quantity_change(&env, &sub, new_quantity)?;
         let old_quantity = seats.quantity;
-        let new_amount = seats
-            .unit_amount
-            .checked_mul(new_quantity as i128)
-            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
-
-        let now = env.ledger().timestamp();
-        let in_trial = sub.trial_data.ends_at > 0 && now < sub.trial_data.ends_at;
-        let prorate = sub.pause_data.proration_enabled && !in_trial && sub.next_payment_at > now;
-        let proration_amount = if prorate {
-            // Same formula as resume_subscription: diff * remaining / interval
-            let remaining_time = (sub.next_payment_at - now).min(sub.interval);
-            let diff = (new_amount - sub.amount)
-                .checked_mul(remaining_time as i128)
-                .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
-            diff / sub.interval as i128
-        } else {
-            0
-        };
 
         if proration_amount > 0 {
             let merchant_paused: bool = env
@@ -15498,6 +15466,96 @@ impl PaymentContract {
         .publish(&env);
 
         Ok(())
+    }
+
+    /// Quote the charge or credit for a seat change without applying it.
+    ///
+    /// Runs the same validation and proration as `update_subscription_quantity`,
+    /// so the quote equals what that call would charge or credit in the same
+    /// ledger. Returns `(charge, credit)`: `charge` is pulled from the customer
+    /// now and `credit` is added to the seat credit; at most one is non-zero.
+    /// Read-only: changes no state and emits no events.
+    ///
+    /// # Errors
+    /// Returns `NotFound`, `InvalidQuantity`, `NotActive`, `SeatsOutOfBounds` or
+    /// `BillingOverflow` as `update_subscription_quantity` would. Returns
+    /// `MerchantPaused` or `SpendLimitExceeded` if the prorated charge would be
+    /// refused.
+    pub fn quote_quantity_change(
+        env: Env,
+        subscription_id: u64,
+        new_quantity: u32,
+    ) -> Result<(i128, i128), Error> {
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+
+        let (_, _, proration_amount) = Self::compute_quantity_change(&env, &sub, new_quantity)?;
+        if proration_amount > 0 {
+            let merchant_paused: bool = env
+                .store()
+                .get(&DataKey::Merchant(MerchantDataKey::MerchantPaused(
+                    sub.merchant.clone(),
+                )))
+                .unwrap_or(false);
+            if merchant_paused {
+                return Err(Error::Subscription(SubscriptionError::MerchantPaused));
+            }
+            if !Self::check_spend_allowance(env.clone(), sub.customer.clone(), proration_amount) {
+                return Err(Error::Feature(FeatureError::SpendLimitExceeded));
+            }
+            Ok((proration_amount, 0))
+        } else {
+            Ok((0, -proration_amount))
+        }
+    }
+
+    /// Validate a seat change and compute its amounts without touching state.
+    /// Shared by `update_subscription_quantity` and `quote_quantity_change`.
+    /// Returns `(current seats, new amount, proration amount)`.
+    fn compute_quantity_change(
+        env: &Env,
+        sub: &Subscription,
+        new_quantity: u32,
+    ) -> Result<(SubscriptionSeats, i128, i128), Error> {
+        if new_quantity == 0 {
+            return Err(Error::Subscription(SubscriptionError::InvalidQuantity));
+        }
+        if sub.status != SubscriptionStatus::Active {
+            return Err(Error::Subscription(SubscriptionError::NotActive));
+        }
+        // Issue #902: enforce merchant-set seat bounds.
+        if let Some(bounds) = Self::get_subscription_seat_bounds(env.clone(), sub.id) {
+            let below = bounds.min_seats.is_some_and(|min| new_quantity < min);
+            let above = bounds.max_seats.is_some_and(|max| new_quantity > max);
+            if below || above {
+                return Err(Error::Subscription(SubscriptionError::SeatsOutOfBounds));
+            }
+        }
+
+        let seats = Self::load_subscription_seats(env, sub);
+        let new_amount = seats
+            .unit_amount
+            .checked_mul(new_quantity as i128)
+            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+
+        let now = env.ledger().timestamp();
+        let in_trial = sub.trial_data.ends_at > 0 && now < sub.trial_data.ends_at;
+        let prorate = sub.pause_data.proration_enabled && !in_trial && sub.next_payment_at > now;
+        let proration_amount = if prorate {
+            // Same formula as resume_subscription: diff * remaining / interval
+            let remaining_time = (sub.next_payment_at - now).min(sub.interval);
+            let diff = (new_amount - sub.amount)
+                .checked_mul(remaining_time as i128)
+                .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+            diff / sub.interval as i128
+        } else {
+            0
+        };
+        Ok((seats, new_amount, proration_amount))
     }
 
     /// Set or update the min/max seat bounds on a seat-based subscription (#902).
@@ -19015,6 +19073,9 @@ mod test_partial_payment_request;
 
 #[cfg(test)]
 mod test_seat_bounds;
+
+#[cfg(test)]
+mod test_quantity_quote;
 
 #[cfg(test)]
 mod test_merchant_registry;

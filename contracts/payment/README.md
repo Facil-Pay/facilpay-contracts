@@ -760,6 +760,7 @@ A subscription bills `unit_amount * quantity` per cycle, so merchants can bill p
 | `get_subscription_seat_credit(subscription_id)` | Returns the unused proration credit (`0` if none) that will be deducted from the next recurring charges. |
 | `set_subscription_seat_bounds(merchant, subscription_id, min_seats, max_seats)` | **(Issue #902)** Merchant (must authorize) sets or updates optional seat bounds. See [Seat Bounds](#seat-bounds-issue-902). |
 | `get_subscription_seat_bounds(subscription_id)` | **(Issue #902)** Returns `Option<SeatBounds { min_seats: Option<u32>, max_seats: Option<u32> }>`; `None` if unbounded. |
+| `quote_quantity_change(subscription_id, new_quantity)` | **(Issue #957)** Read-only preview. Returns `Result<(i128 charge, i128 credit), Error>` for a seat change. See [Proration Preview](#proration-preview-issue-957). |
 
 | Parameter | Type | Rule |
 | --- | --- | --- |
@@ -791,6 +792,22 @@ Example: a 30-day subscription at 10 per seat, 5 seats (`amount = 50`), with pro
 | `FeatureError::SpendLimitExceeded` | `527` | The prorated charge would exceed the customer's spend limit |
 
 Emits `SubscriptionQuantityChanged { subscription_id, old_quantity, new_quantity, unit_amount, new_amount, proration_amount }`. `proration_amount` is positive when charged, negative when credited, and `0` when nothing was prorated.
+
+#### Proration Preview (Issue #957)
+
+`quote_quantity_change(subscription_id, new_quantity) -> Result<(i128, i128), Error>` shows what `update_subscription_quantity` would charge or credit, before the customer commits.
+
+| Parameter | Type | Rule |
+| --- | --- | --- |
+| `subscription_id` | `u64` | An existing, `Active` subscription |
+| `new_quantity` | `u32` | `>= 1`, within any seat bounds set by `set_subscription_seat_bounds` |
+
+- **Return value.** `(charge, credit)`. `charge` is the amount `update_subscription_quantity` would pull from the customer now; `credit` is the amount it would add to the seat credit. At most one is non-zero, and both are `0` when proration is disabled, the subscription is in trial, or the next billing date has passed.
+- **Same logic.** The quote runs the same validation and proration as `update_subscription_quantity`, so it equals the amount actually charged or credited when the change is applied in the same ledger.
+- **Read-only.** It requires no authorization, changes no state, and emits no events. It does not reserve the spend limit, so a later change may still fail if the limit is used up in the meantime.
+- **Errors.** `SubscriptionError::NotFound` (`300`), `NotActive` (`301`), `InvalidQuantity` (`328`), `SeatsOutOfBounds` (`335`) and `PaymentError::BillingOverflow` (`221`) as for `update_subscription_quantity`. A charge that would be refused returns `SubscriptionError::MerchantPaused` (`317`) or `FeatureError::SpendLimitExceeded` (`527`).
+
+Example: with the subscription from the example above (5 seats, `amount = 50`, 10 days left in a 30-day cycle), `quote_quantity_change(id, 8)` returns `(10, 0)`, and `quote_quantity_change(id, 2)` from 8 seats returns `(0, 20)`.
 
 #### Price Lock for Existing Subscribers (Issue #906)
 
