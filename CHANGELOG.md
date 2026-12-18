@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Referral commissions on payments (#961)** — `set_referral_program(merchant, commission_bps, duration_seconds)` configures a merchant's referral programme. `create_payment_with_referrer(...)` credits a referrer; payments made within the window after the customer's first referral pay `commission_bps` of the merchant's share to that referrer on completion, emitting `ReferralCommissionPaid`. The referrer cannot be the customer or the merchant.
+
 - **Payment rolling reserve (#901)** — `set_rolling_reserve(admin, merchant, bps, hold_seconds)` withholds `bps` of each merchant settlement as a slice that `release_rolling_reserve(merchant)` pays out after `hold_seconds`. Held funds are visible through `get_rolling_reserve_held` and `get_rolling_reserve_slices`. Disabling the reserve (`bps = 0`) never releases held slices early.
 
 - **Merge refund vouchers (#910)** — `merge_vouchers(customer, voucher_ids)` combines same-merchant, same-token, transferable, unexpired vouchers into one voucher with the earliest source expiry. Sources are marked consumed and `get_voucher_merged_into` points to the merged voucher.
