@@ -125,6 +125,28 @@ These are distinct timers rather than one combined timeout. Escalation timeout i
 
 ---
 
+## Dispute Rounds (Issue #982)
+
+The number of dispute rounds is configurable. A round is the Initial dispute or an appeal filed with `file_dispute_appeal`. `max_dispute_rounds` is the total number of rounds allowed, counting the Initial round as round 1:
+
+| Value | Meaning |
+| --- | --- |
+| `1` | Single round: appeals are disabled. |
+| `2` | Initial round plus one appeal. This is the default and matches the behaviour before this setting existed. |
+
+| Function | Signature | Auth | Requirements | Errors |
+| :-------- | :-------- | :--- | :----------- | :----- |
+| `set_max_dispute_rounds` | `set_max_dispute_rounds(env: Env, admin: Address, n: u32) -> Result<(), Error>` | `admin.require_auth()` | Caller must be in the multisig admin set; contract must not be paused; `n` must be in `1..=2` | `Error::Basic(BasicError::NotAnAdmin)` when the signer is not an admin; `Error::Basic(BasicError::ContractPaused)` when paused; `Error::Basic(BasicError::InvalidMaxDisputeRounds)` (code `117`) when `n` is `0` or above the hard limit |
+| `get_max_dispute_rounds` | `get_max_dispute_rounds(env: Env) -> u32` | None | Returns `2` if never set | None |
+
+`file_dispute_appeal` rejects a new appeal with `Error::Escrow(EscrowError::DisputeRoundLimitReached)` (code `240`) when the Initial round plus the escrow's existing appeals, plus the new one, would exceed the configured maximum. Lowering the maximum does not affect disputes that are already in progress: `resolve_appeal` and `expire_appeal` do not check the limit, so a pending appeal can still finish its current round.
+
+The hard upper bound is `2`. Appeal resolution pays out the escrow and moves the round to `Final`, so a third round cannot be supported safely until intermediate rounds are defined without settling funds. Raising the bound requires changing that flow.
+
+`set_max_dispute_rounds` publishes `MaxDisputeRoundsUpdated { max_rounds: u32 }` on each successful update.
+
+---
+
 ## Escrow Fees
 
 The contract can charge a fee on released escrow funds, configured either platform-wide (the "global" config) or per token (an "override" that replaces the global config entirely for that token).

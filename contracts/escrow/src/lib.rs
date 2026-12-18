@@ -36,6 +36,8 @@ pub enum ConfigKey {
     EscrowFeeConfig,
     StaleThresholdConfig,
     DisputeConfig,
+    // Issue #982: total dispute rounds (Initial counts as round 1)
+    MaxDisputeRounds,
     InsurancePool(Address),
     InsuranceConfig,
     // Issue #984: risk-based insurance premium tiers as (min_reputation, premium_bps)
@@ -221,6 +223,8 @@ pub enum BasicError {
     MigrationInProgress = 115,
     // Issue #984: risk-based insurance premium tiers
     InvalidInsuranceTiers = 116,
+    // Issue #982: max dispute rounds outside 1..=MAX_DISPUTE_ROUNDS_LIMIT
+    InvalidMaxDisputeRounds = 117,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -280,6 +284,8 @@ pub enum EscrowError {
     ExposureLimitExceeded = 344,
     // Issue #882
     AmountBelowMinimum = 345,
+    // Issue #982: no dispute round left for another appeal
+    DisputeRoundLimitReached = 240,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1185,6 +1191,12 @@ pub struct TenureConfigUpdated {
     pub base_score: u32,
     pub weight_per_day: u32,
     pub max_bonus_days: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaxDisputeRoundsUpdated {
+    pub max_rounds: u32,
 }
 
 #[contractevent]
@@ -2394,6 +2406,11 @@ const INITIAL_SCHEMA_VERSION: u32 = 1;
 const MIGRATION_TARGET_SCHEMA_VERSION: u32 = 2;
 const MIN_CLAWBACK_DELAY: u64 = 86_400;
 const MAX_NOTES_PER_ESCROW: u64 = 50;
+// Issue #982: default total dispute rounds (Initial + one Appeal), the behaviour before configurability.
+const DEFAULT_MAX_DISPUTE_ROUNDS: u32 = 2;
+// Issue #982: hard upper bound for `set_max_dispute_rounds`. Appeal resolution currently settles
+// funds and moves the round to Final, so a third round cannot yet be supported safely.
+const MAX_DISPUTE_ROUNDS_LIMIT: u32 = 2;
 
 /// Ledgers closed per day at ~5s per ledger.
 const LEDGERS_PER_DAY: u32 = 17_280;
@@ -7669,7 +7686,7 @@ impl EscrowContract {
         // Get current dispute round
         let current_round = EscrowContract::get_dispute_round(env.clone(), escrow_id);
 
-        // Maximum of two rounds (Initial + Appeal); third appeal not allowed
+        // Once the dispute has reached Final, no further appeal is allowed
         if current_round == DisputeRound::Final {
             return Err(Error::Escrow(EscrowError::InvalidStatus));
         }
@@ -7690,16 +7707,26 @@ impl EscrowContract {
             .get(&DataKey::Dispute(DisputeKey::AppealCounter))
             .unwrap_or(0);
 
+        let mut escrow_appeals: u32 = 0;
         for i in 0..appeals_count {
             if let Some(appeal) = env
                 .storage()
                 .instance()
                 .get::<DataKey, DisputeAppeal>(&DataKey::Dispute(DisputeKey::Appeal(i)))
             {
-                if appeal.escrow_id == escrow_id && !appeal.resolved {
-                    return Err(Error::Escrow(EscrowError::InvalidStatus));
+                if appeal.escrow_id == escrow_id {
+                    escrow_appeals += 1;
+                    if !appeal.resolved {
+                        return Err(Error::Escrow(EscrowError::InvalidStatus));
+                    }
                 }
             }
+        }
+
+        // The Initial round plus every earlier appeal, plus this one, must fit within the limit.
+        let rounds_after_appeal = escrow_appeals + 2;
+        if rounds_after_appeal > EscrowContract::get_max_dispute_rounds(env.clone()) {
+            return Err(Error::Escrow(EscrowError::DisputeRoundLimitReached));
         }
 
         // Create new appeal
@@ -12857,6 +12884,54 @@ impl EscrowContract {
             .instance()
             .set(&DataKey::Config(ConfigKey::DisputeConfig), &config);
         Ok(())
+    }
+
+    /// Sets the total number of dispute rounds, counting the Initial round as round 1.
+    /// `1` disables appeals; `2` allows one appeal. Disputes already past a lowered
+    /// limit still finish their current round.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `admin` - Address of the signer or participant.
+    /// * `n` - Total rounds, between `1` and `MAX_DISPUTE_ROUNDS_LIMIT` inclusive.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// * `NotAnAdmin` - the signer is not a multisig admin.
+    /// * `ContractPaused` - the contract is paused.
+    /// * `InvalidMaxDisputeRounds` - `n` is outside the allowed range.
+    pub fn set_max_dispute_rounds(env: Env, admin: Address, n: u32) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "set_max_dispute_rounds")?;
+        let multisig = Self::get_multisig_config(env.clone());
+        if !multisig.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::NotAnAdmin));
+        }
+        if !(1..=MAX_DISPUTE_ROUNDS_LIMIT).contains(&n) {
+            return Err(Error::Basic(BasicError::InvalidMaxDisputeRounds));
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::MaxDisputeRounds), &n);
+        MaxDisputeRoundsUpdated { max_rounds: n }.publish(&env);
+        Ok(())
+    }
+
+    /// Returns the total number of dispute rounds allowed (default `2`).
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    ///
+    /// # Returns
+    /// The configured maximum dispute rounds.
+    pub fn get_max_dispute_rounds(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::MaxDisputeRounds))
+            .unwrap_or(DEFAULT_MAX_DISPUTE_ROUNDS)
     }
 
     /// Returns dispute config.
