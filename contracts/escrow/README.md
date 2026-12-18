@@ -125,6 +125,60 @@ These are distinct timers rather than one combined timeout. Escalation timeout i
 
 ---
 
+## Dispute Rounds (Issue #982)
+
+The number of dispute rounds is configurable. A round is the Initial dispute or an appeal filed with `file_dispute_appeal`. `max_dispute_rounds` is the total number of rounds allowed, counting the Initial round as round 1:
+
+| Value | Meaning |
+| --- | --- |
+| `1` | Single round: appeals are disabled. |
+| `2` | Initial round plus one appeal. This is the default and matches the behaviour before this setting existed. |
+
+| Function | Signature | Auth | Requirements | Errors |
+| :-------- | :-------- | :--- | :----------- | :----- |
+| `set_max_dispute_rounds` | `set_max_dispute_rounds(env: Env, admin: Address, n: u32) -> Result<(), Error>` | `admin.require_auth()` | Caller must be in the multisig admin set; contract must not be paused; `n` must be in `1..=2` | `Error::Basic(BasicError::NotAnAdmin)` when the signer is not an admin; `Error::Basic(BasicError::ContractPaused)` when paused; `Error::Basic(BasicError::InvalidMaxDisputeRounds)` (code `117`) when `n` is `0` or above the hard limit |
+| `get_max_dispute_rounds` | `get_max_dispute_rounds(env: Env) -> u32` | None | Returns `2` if never set | None |
+
+`file_dispute_appeal` rejects a new appeal with `Error::Escrow(EscrowError::DisputeRoundLimitReached)` (code `240`) when the Initial round plus the escrow's existing appeals, plus the new one, would exceed the configured maximum. Lowering the maximum does not affect disputes that are already in progress: `resolve_appeal` and `expire_appeal` do not check the limit, so a pending appeal can still finish its current round.
+
+The hard upper bound is `2`. Appeal resolution pays out the escrow and moves the round to `Final`, so a third round cannot be supported safely until intermediate rounds are defined without settling funds. Raising the bound requires changing that flow.
+
+`set_max_dispute_rounds` publishes `MaxDisputeRoundsUpdated { max_rounds: u32 }` on each successful update.
+
+---
+
+## Merchant Delivery Performance (Issue #981)
+
+Each merchant has a set of outcome counters so customers can judge a track record beyond the single reputation score. The counters are updated as escrows settle; reading them is a single storage lookup.
+
+### `MerchantPerformance`
+
+| Field | Meaning |
+| :---- | :------ |
+| `released_without_dispute` | Escrows released to the merchant that were never disputed. |
+| `disputes_won` | Disputes resolved in the merchant's favour. |
+| `disputes_lost` | Disputes resolved against the merchant. |
+| `total_releases` | Escrows released to the merchant through the release paths. |
+| `avg_time_to_release_seconds` | Average seconds from escrow creation to release, over `total_releases`. |
+
+| Function | Signature | Auth | Requirements | Errors |
+| :-------- | :-------- | :--- | :----------- | :----- |
+| `get_merchant_performance` | `get_merchant_performance(env: Env, merchant: Address) -> MerchantPerformance` | None | Unknown merchants return all-zero counters | None |
+
+### What updates the counters
+
+- **Release**: every path that releases an escrow to the merchant through the shared release logic increments `released_without_dispute` (only if the escrow was never disputed), `total_releases` and `avg_time_to_release_seconds`. This includes `release_escrow`, delegate approval, batch release, and queued or multi-sig `ReleaseEscrow` actions. It is the same set of paths that updates `total_escrows_released` in the per-merchant analytics.
+- **Dispute resolution**: `resolve_dispute`, `auto_resolve_dispute`, `auto_resolve_with_oracle`, a queued or multi-sig `ResolveDispute` action, and `resolve_appeal` increment `disputes_won` or `disputes_lost` for the merchant, based on the winner.
+- **Refund**: a plain refund of an undisputed escrow does not change these counters. A refund that results from a dispute is counted as a dispute outcome above.
+
+Counters are never reset by `reset_analytics`, which only clears the global analytics.
+
+### Events
+
+None. This function and the counters emit no events.
+
+---
+
 ## Escrow Fees
 
 The contract can charge a fee on released escrow funds, configured either platform-wide (the "global" config) or per token (an "override" that replaces the global config entirely for that token).
@@ -248,13 +302,26 @@ Insurance is an opt-in protection layer for `Locked` escrows. It introduces a pe
 | `total_premiums_collected` | `i128` | token units | Cumulative premium value collected from opt-in escrows. |
 | `total_claims_paid` | `i128` | token units | Cumulative amount paid out to claimants. |
 
+### Risk-based premium tiers (Issue #984)
+
+By default every escrow pays `InsuranceConfig::premium_bps`. An admin can instead price the premium by the merchant's reputation with `set_insurance_premium_tiers`. Each tier is a `(min_reputation, premium_bps)` pair; the merchant's effective reputation (from `get_effective_reputation`, after decay) is compared against the tiers when `opt_into_insurance` runs.
+
+- The highest tier whose `min_reputation` is less than or equal to the merchant's effective reputation applies.
+- If no tier qualifies, or no tiers are set, `premium_bps` from `InsuranceConfig` applies.
+- Passing an empty list clears the tiers.
+- Each `premium_bps` must be in `0..=10000`; `min_reputation` values must be unique.
+
+Tiers are stored under `ConfigKey::InsurancePremiumTiers` as `Vec<(u32, i128)>`.
+
 ### Premium and claim calculation
 
-When `opt_into_insurance` is called, the premium is calculated as:
+When `opt_into_insurance` is called, the premium rate is the tier rate (or `config.premium_bps` as a fallback) and the premium is calculated as:
 
 ```rust
-let premium = (escrow.amount * config.premium_bps) / 10000;
+let premium = (escrow.amount * premium_bps) / 10000;
 ```
+
+An `InsurancePremiumCharged { escrow_id, token, premium_bps, premium }` event is published whenever a non-zero premium is charged.
 
 If the premium is non-zero, the escrow amount is reduced by that premium before the balance is added to the token-specific pool:
 
@@ -277,6 +344,7 @@ The submitted `amount` must be less than or equal to `max_coverage`; otherwise t
 | Function | Signature | Auth | Requirements | Errors |
 | :-------- | :-------- | :--- | :----------- | :----- |
 | `set_insurance_config` | `set_insurance_config(env: Env, admin: Address, config: InsuranceConfig) -> Result<(), Error>` | `admin.require_auth()` | Caller must be in the multisig admin set; contract must not be paused | `Error::Basic(BasicError::Unauthorized)` when the signer is not an admin; `Error::Basic(BasicError::ContractPaused)` when paused |
+| `set_insurance_premium_tiers` | `set_insurance_premium_tiers(env: Env, admin: Address, tiers: Vec<(u32, i128)>) -> Result<(), Error>` | `admin.require_auth()` | Caller must be in the multisig admin set; contract must not be paused; each `premium_bps` in `0..=10000`; `min_reputation` values unique | `Error::Basic(BasicError::NotAnAdmin)` when the signer is not an admin; `Error::Basic(BasicError::ContractPaused)` when paused; `Error::Basic(BasicError::InvalidBps)` when a tier rate is out of range; `Error::Basic(BasicError::InvalidInsuranceTiers)` (code `116`) on duplicate thresholds |
 | `get_insurance_pool` | `get_insurance_pool(env: Env, token: Address) -> InsurancePool` | None | Reads the pool for a token; returns a zeroed default if no pool exists | None (`panic` only if storage is structurally invalid) |
 | `opt_into_insurance` | `opt_into_insurance(env: Env, escrow_id: u64) -> Result<(), Error>` | None | `InsuranceConfig` must exist and `enabled` must be `true`; the escrow must be in `EscrowStatus::Locked` | `Error::Basic(BasicError::Unauthorized)` when insurance is disabled or config is missing; `Error::Escrow(EscrowError::InvalidStatus)` when the escrow is not `Locked` |
 | `file_insurance_claim` | `file_insurance_claim(env: Env, admin: Address, escrow_id: u64, amount: i128) -> Result<u64, Error>` | `admin.require_auth()` | Caller must be in the multisig admin set; escrow status must be `Resolved` or `Cancelled`; `amount <= max_coverage` | `Error::Basic(BasicError::Unauthorized)` for non-admins, missing config, or over-coverage claims; `Error::Escrow(EscrowError::InvalidStatus)` when the escrow is neither `Resolved` nor `Cancelled` |
@@ -285,7 +353,7 @@ The submitted `amount` must be less than or equal to `max_coverage`; otherwise t
 ### Insurance lifecycle
 
 1. An admin sets the policy with `set_insurance_config`.
-2. Any caller can invoke `opt_into_insurance` on a `Locked` escrow. The escrow amount is reduced by the computed premium, and the premium is added to the token pool.
+2. Any caller can invoke `opt_into_insurance` on a `Locked` escrow. The premium rate comes from the merchant's reputation tier (or `premium_bps` when no tier applies). The escrow amount is reduced by the computed premium, the premium is added to the token pool, and `InsurancePremiumCharged` is emitted.
 3. After the escrow is resolved or cancelled, an admin can file a claim with `file_insurance_claim` and a claim amount up to the configured `max_coverage_bps` share.
 4. An admin can then approve the claim with `approve_claim`, which transfers funds from the insurance pool to the original customer (`claim.claimant`) and marks the claim as paid.
 5. Pool balances change in two directions: premium collection increases `balance` and `total_premiums_collected`, while approved payouts reduce `balance` and increase `total_claims_paid`.
@@ -1159,6 +1227,34 @@ When `EscrowRenewalConfig` has been set by an admin, the following additional ch
 
 ---
 
+### Expiry Warnings (issue #979)
+
+`announce_expiring_escrows(within_seconds, limit) -> Vec<u64>` lets any keeper announce escrows that are about to expire, so customers and merchants can act before auto-refund.
+
+#### Parameters
+
+- `within_seconds` - Window after the ledger timestamp. Candidates satisfy `now < expiry_timestamp <= now + within_seconds`.
+- `limit` - Maximum number of escrows announced by this call. Values above `50` are capped to `50`. A `limit` of `0` announces nothing.
+
+#### Behaviour
+
+- Only escrows in `Locked` status with a non-zero `expiry_timestamp` are considered.
+- Each escrow is announced at most once per expiry. The announced expiry is recorded under `EscrowExt::ExpiryWarningAnnounced(escrow_id)`, and an escrow is skipped while that value equals its current `expiry_timestamp`.
+- `extend_escrow_expiry` changes `expiry_timestamp`, so the escrow is announced again for its new deadline if it falls inside a later window.
+- Iteration walks escrow IDs from `1` to the escrow counter and stops after `limit` announcements.
+
+#### Errors
+
+No function-specific errors. Returns `BasicError::ContractPaused` (`103`) when the contract is paused.
+
+#### Events
+
+| Event | Topic | Payload fields | Fires when |
+| :---- | :---- | :------------- | :--------- |
+| `EscrowExpiringSoon` | `escrow_expiring_soon` | `escrow_id`, `customer`, `merchant`, `expiry_timestamp` | An escrow is announced by `announce_expiring_escrows` |
+
+---
+
 ### Renewal Storage and Lifecycle
 
 Renewal history is stored per escrow using two keys:
@@ -1217,6 +1313,7 @@ Renewal records persist for the lifetime of the contract's instance storage (see
 | `expire_escrow` | `(keeper: Address, escrow_id: u64) -> Result<(), Error>` | None (any caller) | `Ok(())` |
 | `set_renewal_config` | `(admin: Address, config: EscrowRenewalConfig) -> Result<(), Error>` | Multisig admin | `Ok(())` |
 | `extend_escrow_expiry` | `(caller: Address, escrow_id: u64, new_expiry_timestamp: u64) -> Result<(), Error>` | Customer or merchant | `Ok(())` |
+| `announce_expiring_escrows` | `(within_seconds: u64, limit: u32) -> Result<Vec<u64>, Error>` | None (any caller) | IDs of escrows announced |
 
 ---
 

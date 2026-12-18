@@ -36,8 +36,12 @@ pub enum ConfigKey {
     EscrowFeeConfig,
     StaleThresholdConfig,
     DisputeConfig,
+    // Issue #982: total dispute rounds (Initial counts as round 1)
+    MaxDisputeRounds,
     InsurancePool(Address),
     InsuranceConfig,
+    // Issue #984: risk-based insurance premium tiers as (min_reputation, premium_bps)
+    InsurancePremiumTiers,
     TimeLockConfig,
     AdminClawbackEscrow(u64),
     SchemaVersion,
@@ -119,6 +123,8 @@ pub enum ParticipantKey {
     TenureBonusApplied(u64, Address),
     CustomerAnalytics(Address),
     MerchantAnalytics(Address),
+    // Issue #981: per-merchant delivery outcome counters
+    MerchantPerformance(Address),
     AccumulatedFees(Address),
     BeneficiaryTransferHistory(u64, u64),
     BeneficiaryTransferCount(u64),
@@ -182,6 +188,8 @@ pub enum EscrowExtKey {
     // Issue #884: shared escrow note log (escrow_id, index) and per-escrow count.
     Note(u64, u64),
     NoteCount(u64),
+    // Issue #979: expiry timestamp last announced via `EscrowExpiringSoon`, keyed by escrow id.
+    ExpiryWarningAnnounced(u64),
 }
 
 #[derive(Clone)]
@@ -217,6 +225,10 @@ pub enum BasicError {
     InvalidAddress = 113,
     SchemaAlreadyAtTarget = 114,
     MigrationInProgress = 115,
+    // Issue #984: risk-based insurance premium tiers
+    InvalidInsuranceTiers = 116,
+    // Issue #982: max dispute rounds outside 1..=MAX_DISPUTE_ROUNDS_LIMIT
+    InvalidMaxDisputeRounds = 117,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -276,6 +288,8 @@ pub enum EscrowError {
     ExposureLimitExceeded = 344,
     // Issue #882
     AmountBelowMinimum = 345,
+    // Issue #982: no dispute round left for another appeal
+    DisputeRoundLimitReached = 240,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -393,7 +407,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
                     core::mem::transmute::<u32, EscrowError>(code)
                 }));
             }
-            if (100..=114).contains(&code) {
+            if (100..=116).contains(&code) {
                 return Ok(Error::Basic(unsafe {
                     core::mem::transmute::<u32, BasicError>(code)
                 }));
@@ -538,6 +552,15 @@ pub struct MinEscrowAmountUpdated {
     pub token: Address,
     pub min_amount: i128,
     pub admin: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InsurancePremiumCharged {
+    pub escrow_id: u64,
+    pub token: Address,
+    pub premium_bps: i128,
+    pub premium: i128,
 }
 
 #[contracttype]
@@ -1054,6 +1077,16 @@ pub struct EscrowRenewed {
     pub renewal_count: u32,
 }
 
+/// Event emitted by `announce_expiring_escrows` once per escrow expiry (issue #979)
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowExpiringSoon {
+    pub escrow_id: u64,
+    pub customer: Address,
+    pub merchant: Address,
+    pub expiry_timestamp: u64,
+}
+
 /// Event emitted when escrow renewal configuration is updated
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1172,6 +1205,12 @@ pub struct TenureConfigUpdated {
     pub base_score: u32,
     pub weight_per_day: u32,
     pub max_bonus_days: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaxDisputeRoundsUpdated {
+    pub max_rounds: u32,
 }
 
 #[contractevent]
@@ -1947,6 +1986,17 @@ pub struct EscrowAnalytics {
     pub total_escrows_released: u64,
 }
 
+/// Issue #981: per-merchant delivery outcomes, read via `get_merchant_performance`.
+#[derive(Clone)]
+#[contracttype]
+pub struct MerchantPerformance {
+    pub released_without_dispute: u64,
+    pub disputes_won: u64,
+    pub disputes_lost: u64,
+    pub total_releases: u64,
+    pub avg_time_to_release_seconds: u64,
+}
+
 #[derive(Clone)]
 #[contracttype]
 pub struct PauseState {
@@ -2381,6 +2431,11 @@ const INITIAL_SCHEMA_VERSION: u32 = 1;
 const MIGRATION_TARGET_SCHEMA_VERSION: u32 = 2;
 const MIN_CLAWBACK_DELAY: u64 = 86_400;
 const MAX_NOTES_PER_ESCROW: u64 = 50;
+// Issue #982: default total dispute rounds (Initial + one Appeal), the behaviour before configurability.
+const DEFAULT_MAX_DISPUTE_ROUNDS: u32 = 2;
+// Issue #982: hard upper bound for `set_max_dispute_rounds`. Appeal resolution currently settles
+// funds and moves the round to Final, so a third round cannot yet be supported safely.
+const MAX_DISPUTE_ROUNDS_LIMIT: u32 = 2;
 
 /// Ledgers closed per day at ~5s per ledger.
 const LEDGERS_PER_DAY: u32 = 17_280;
@@ -2392,6 +2447,8 @@ pub const INSTANCE_BUMP_THRESHOLD: u32 = 30 * LEDGERS_PER_DAY;
 pub const INSTANCE_BUMP_AMOUNT: u32 = 90 * LEDGERS_PER_DAY;
 /// Issue #880: maximum number of status-history entries kept per escrow.
 pub const MAX_STATUS_HISTORY: u32 = 10;
+/// Issue #979: maximum number of `EscrowExpiringSoon` events emitted per `announce_expiring_escrows` call.
+const MAX_EXPIRY_WARNINGS_PER_CALL: u32 = 50;
 
 // Issue #649: Persistent storage TTL constants for per-record and per-user data
 #[allow(dead_code)]
@@ -5677,6 +5734,7 @@ impl EscrowContract {
             a.total_escrows_released += 1;
             a.total_value_released += rel_amount;
         });
+        EscrowContract::record_merchant_release(&env, &escrow, current_time);
 
         // Issue #879: close out the merchant's open exposure
         Self::reduce_exposure(&env, &escrow.merchant, &escrow.token, escrow.amount);
@@ -7110,6 +7168,7 @@ impl EscrowContract {
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
         EscrowContract::update_reputation_on_dispute_outcome(&env, &winner, &loser);
+        EscrowContract::record_merchant_dispute_outcome(&env, &escrow.merchant, &winner);
         EscrowResolved {
             escrow_id,
             released_to_merchant: release_to_merchant,
@@ -7533,6 +7592,7 @@ impl EscrowContract {
             (escrow.customer.clone(), escrow.merchant.clone())
         };
         EscrowContract::update_reputation_on_dispute_outcome(&env, &winner, &loser);
+        EscrowContract::record_merchant_dispute_outcome(&env, &escrow.merchant, &winner);
 
         // Update global analytics
         let mut analytics: EscrowAnalytics = env
@@ -7656,7 +7716,7 @@ impl EscrowContract {
         // Get current dispute round
         let current_round = EscrowContract::get_dispute_round(env.clone(), escrow_id);
 
-        // Maximum of two rounds (Initial + Appeal); third appeal not allowed
+        // Once the dispute has reached Final, no further appeal is allowed
         if current_round == DisputeRound::Final {
             return Err(Error::Escrow(EscrowError::InvalidStatus));
         }
@@ -7677,16 +7737,26 @@ impl EscrowContract {
             .get(&DataKey::Dispute(DisputeKey::AppealCounter))
             .unwrap_or(0);
 
+        let mut escrow_appeals: u32 = 0;
         for i in 0..appeals_count {
             if let Some(appeal) = env
                 .storage()
                 .instance()
                 .get::<DataKey, DisputeAppeal>(&DataKey::Dispute(DisputeKey::Appeal(i)))
             {
-                if appeal.escrow_id == escrow_id && !appeal.resolved {
-                    return Err(Error::Escrow(EscrowError::InvalidStatus));
+                if appeal.escrow_id == escrow_id {
+                    escrow_appeals += 1;
+                    if !appeal.resolved {
+                        return Err(Error::Escrow(EscrowError::InvalidStatus));
+                    }
                 }
             }
+        }
+
+        // The Initial round plus every earlier appeal, plus this one, must fit within the limit.
+        let rounds_after_appeal = escrow_appeals + 2;
+        if rounds_after_appeal > EscrowContract::get_max_dispute_rounds(env.clone()) {
+            return Err(Error::Escrow(EscrowError::DisputeRoundLimitReached));
         }
 
         // Create new appeal
@@ -7848,6 +7918,7 @@ impl EscrowContract {
 
         // Update reputation scores based on appeal outcome
         EscrowContract::update_reputation_on_dispute_outcome(&env, &in_favour_of, &loser);
+        EscrowContract::record_merchant_dispute_outcome(&env, &escrow.merchant, &in_favour_of);
 
         // Update escrow status
         let mut escrow_mut = escrow;
@@ -10346,6 +10417,7 @@ impl EscrowContract {
                     a.total_escrows_released += 1;
                     a.total_value_released += escrow.amount;
                 });
+                EscrowContract::record_merchant_release(env, &escrow, current_time);
                 EscrowContract::update_customer_analytics(env, &escrow.customer, |a| {
                     a.total_escrows_released += 1;
                     a.total_value_released += escrow.amount;
@@ -10394,6 +10466,7 @@ impl EscrowContract {
                     (escrow.customer.clone(), escrow.merchant.clone())
                 };
                 EscrowContract::update_reputation_on_dispute_outcome(env, &winner, &loser);
+                EscrowContract::record_merchant_dispute_outcome(env, &escrow.merchant, &winner);
 
                 if release_to_merchant {
                     EscrowContract::transfer_if_token_contract(
@@ -10818,6 +10891,26 @@ impl EscrowContract {
                 merchant,
             )))
             .unwrap_or(EscrowAnalytics::default_value())
+    }
+
+    /// Returns a merchant's delivery performance counters (Issue #981).
+    ///
+    /// Reads a single stored record, so the cost does not grow with the number
+    /// of escrows. Unknown merchants return all-zero counters.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `merchant` - Address of the merchant.
+    ///
+    /// # Returns
+    /// The merchant's `MerchantPerformance` counters.
+    pub fn get_merchant_performance(env: Env, merchant: Address) -> MerchantPerformance {
+        env.storage()
+            .instance()
+            .get(&DataKey::Participant(ParticipantKey::MerchantPerformance(
+                merchant,
+            )))
+            .unwrap_or(MerchantPerformance::default_value())
     }
 
     /// Returns customer analytics.
@@ -12418,7 +12511,9 @@ impl EscrowContract {
             return Err(Error::Escrow(EscrowError::InvalidStatus));
         }
 
-        let premium = (escrow.amount * config.premium_bps) / 10000;
+        let reputation = Self::get_effective_reputation(env.clone(), escrow.merchant.clone());
+        let premium_bps = Self::insurance_premium_bps(&env, &config, reputation);
+        let premium = (escrow.amount * premium_bps) / 10000;
         if premium == 0 {
             return Ok(());
         }
@@ -12436,7 +12531,82 @@ impl EscrowContract {
             &pool,
         );
 
+        InsurancePremiumCharged {
+            escrow_id,
+            token: escrow.token.clone(),
+            premium_bps,
+            premium,
+        }
+        .publish(&env);
+
         Ok(())
+    }
+
+    /// Sets risk-based insurance premium tiers (Issue #984).
+    ///
+    /// Each tier is `(min_reputation, premium_bps)`. When an escrow opts into
+    /// insurance, the highest tier whose `min_reputation` is at or below the
+    /// merchant's effective reputation applies. An empty list clears the tiers,
+    /// and `InsuranceConfig::premium_bps` applies to every escrow again.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `admin` - Address of the signer or participant.
+    /// * `tiers` - `(min_reputation, premium_bps)` pairs.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `Err(Error)` when the operation cannot be completed.
+    pub fn set_insurance_premium_tiers(
+        env: Env,
+        admin: Address,
+        tiers: Vec<(u32, i128)>,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "set_insurance_premium_tiers")?;
+        let multisig = Self::get_multisig_config(env.clone());
+        if !multisig.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::NotAnAdmin));
+        }
+        for i in 0..tiers.len() {
+            let (min_reputation, premium_bps) = tiers.get(i).unwrap();
+            if !(0..=10000).contains(&premium_bps) {
+                return Err(Error::Basic(BasicError::InvalidBps));
+            }
+            for j in 0..i {
+                if tiers.get(j).unwrap().0 == min_reputation {
+                    return Err(Error::Basic(BasicError::InvalidInsuranceTiers));
+                }
+            }
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::InsurancePremiumTiers), &tiers);
+        Ok(())
+    }
+
+    /// Resolves the premium rate for a merchant with the given effective reputation.
+    /// Uses the highest tier the reputation qualifies for, otherwise `premium_bps`.
+    fn insurance_premium_bps(env: &Env, config: &InsuranceConfig, reputation: i128) -> i128 {
+        let tiers: Vec<(u32, i128)> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::InsurancePremiumTiers))
+            .unwrap_or(Vec::new(env));
+        let mut selected: Option<(u32, i128)> = None;
+        for (min_reputation, premium_bps) in tiers.iter() {
+            if (min_reputation as i128) > reputation {
+                continue;
+            }
+            match selected {
+                Some((best, _)) if best >= min_reputation => {}
+                _ => selected = Some((min_reputation, premium_bps)),
+            }
+        }
+        selected.map_or(config.premium_bps, |(_, premium_bps)| premium_bps)
     }
 
     /// Files a record or claim for an escrow.
@@ -12767,6 +12937,54 @@ impl EscrowContract {
             .instance()
             .set(&DataKey::Config(ConfigKey::DisputeConfig), &config);
         Ok(())
+    }
+
+    /// Sets the total number of dispute rounds, counting the Initial round as round 1.
+    /// `1` disables appeals; `2` allows one appeal. Disputes already past a lowered
+    /// limit still finish their current round.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `admin` - Address of the signer or participant.
+    /// * `n` - Total rounds, between `1` and `MAX_DISPUTE_ROUNDS_LIMIT` inclusive.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// * `NotAnAdmin` - the signer is not a multisig admin.
+    /// * `ContractPaused` - the contract is paused.
+    /// * `InvalidMaxDisputeRounds` - `n` is outside the allowed range.
+    pub fn set_max_dispute_rounds(env: Env, admin: Address, n: u32) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "set_max_dispute_rounds")?;
+        let multisig = Self::get_multisig_config(env.clone());
+        if !multisig.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::NotAnAdmin));
+        }
+        if !(1..=MAX_DISPUTE_ROUNDS_LIMIT).contains(&n) {
+            return Err(Error::Basic(BasicError::InvalidMaxDisputeRounds));
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::MaxDisputeRounds), &n);
+        MaxDisputeRoundsUpdated { max_rounds: n }.publish(&env);
+        Ok(())
+    }
+
+    /// Returns the total number of dispute rounds allowed (default `2`).
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    ///
+    /// # Returns
+    /// The configured maximum dispute rounds.
+    pub fn get_max_dispute_rounds(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::MaxDisputeRounds))
+            .unwrap_or(DEFAULT_MAX_DISPUTE_ROUNDS)
     }
 
     /// Returns dispute config.
@@ -14860,6 +15078,52 @@ impl EscrowContract {
         );
     }
 
+    fn update_merchant_performance<F>(env: &Env, merchant: &Address, update_fn: F)
+    where
+        F: Fn(&mut MerchantPerformance),
+    {
+        let key = DataKey::Participant(ParticipantKey::MerchantPerformance(merchant.clone()));
+        let mut performance: MerchantPerformance = env
+            .storage()
+            .instance()
+            .get(&key)
+            .unwrap_or(MerchantPerformance::default_value());
+        update_fn(&mut performance);
+        env.storage().instance().set(&key, &performance);
+    }
+
+    /// Issue #981: records a merchant payout. `released_without_dispute` is
+    /// counted only when the escrow was never disputed.
+    fn record_merchant_release(env: &Env, escrow: &Escrow, released_at: u64) {
+        let duration = released_at.saturating_sub(escrow.created_at);
+        let undisputed = escrow.dispute_started_at == 0;
+        EscrowContract::update_merchant_performance(env, &escrow.merchant, |p| {
+            let old_releases = p.total_releases;
+            p.total_releases += 1;
+            if undisputed {
+                p.released_without_dispute += 1;
+            }
+            p.avg_time_to_release_seconds = if old_releases == 0 {
+                duration
+            } else {
+                let prev_total = p.avg_time_to_release_seconds.saturating_mul(old_releases);
+                prev_total.saturating_add(duration) / p.total_releases
+            };
+        });
+    }
+
+    /// Issue #981: records a dispute outcome for the merchant of an escrow.
+    fn record_merchant_dispute_outcome(env: &Env, merchant: &Address, winner: &Address) {
+        let merchant_won = winner == merchant;
+        EscrowContract::update_merchant_performance(env, merchant, |p| {
+            if merchant_won {
+                p.disputes_won += 1;
+            } else {
+                p.disputes_lost += 1;
+            }
+        });
+    }
+
     /// Configure the thresholds used to classify escrow health (admin only).
     ///
     /// `inactivity_seconds` controls when a non-terminal escrow is considered
@@ -15025,6 +15289,73 @@ impl EscrowContract {
             id += 1;
         }
         result
+    }
+
+    /// Emits `EscrowExpiringSoon` for Locked escrows expiring within `within_seconds` from now.
+    /// Callable by anyone (keeper). Each escrow is announced at most once per expiry: the
+    /// announced expiry timestamp is recorded, and `extend_escrow_expiry` changes the expiry
+    /// so the escrow is announced again for its new deadline.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `within_seconds` - Window after the ledger timestamp; escrows with
+    ///   `now < expiry_timestamp <= now + within_seconds` are candidates.
+    /// * `limit` - Maximum number of escrows announced by this call. Capped at
+    ///   `MAX_EXPIRY_WARNINGS_PER_CALL`.
+    ///
+    /// # Returns
+    /// The IDs of the escrows announced by this call.
+    ///
+    /// # Errors
+    /// `BasicError::ContractPaused` when the contract is paused.
+    pub fn announce_expiring_escrows(
+        env: Env,
+        within_seconds: u64,
+        limit: u32,
+    ) -> Result<Vec<u64>, Error> {
+        Self::bump_instance_ttl(&env);
+        Self::require_not_paused(&env, "announce_expiring_escrows")?;
+
+        let now = env.ledger().timestamp();
+        let horizon = now.saturating_add(within_seconds);
+        let limit = limit.min(MAX_EXPIRY_WARNINGS_PER_CALL);
+        let counter: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::Counter))
+            .unwrap_or(0);
+
+        let mut announced = Vec::new(&env);
+        let mut id: u64 = 1;
+        while id <= counter && announced.len() < limit {
+            if let Some(escrow) = env
+                .storage()
+                .instance()
+                .get::<DataKey, Escrow>(&DataKey::Escrow(EscrowKey::Data(id)))
+            {
+                let expiry = escrow.expiry_timestamp;
+                let key = DataKey::EscrowExt(EscrowExtKey::ExpiryWarningAnnounced(id));
+                let announced_expiry: Option<u64> = env.storage().instance().get(&key);
+                if expiry != 0
+                    && expiry > now
+                    && expiry <= horizon
+                    && escrow.status == EscrowStatus::Locked
+                    && announced_expiry != Some(expiry)
+                {
+                    env.storage().instance().set(&key, &expiry);
+                    EscrowExpiringSoon {
+                        escrow_id: id,
+                        customer: escrow.customer,
+                        merchant: escrow.merchant,
+                        expiry_timestamp: expiry,
+                    }
+                    .publish(&env);
+                    announced.push_back(id);
+                }
+            }
+            id += 1;
+        }
+        Ok(announced)
     }
 
     fn effective_sub_account_fee_bps(sub: &EscrowSubAccount, parent_fee_bps: i128) -> i128 {
@@ -16962,6 +17293,18 @@ impl EscrowAnalytics {
             dispute_rate_bps: 0,
             avg_escrow_duration_seconds: 0,
             total_escrows_released: 0,
+        }
+    }
+}
+
+impl MerchantPerformance {
+    fn default_value() -> Self {
+        MerchantPerformance {
+            released_without_dispute: 0,
+            disputes_won: 0,
+            disputes_lost: 0,
+            total_releases: 0,
+            avg_time_to_release_seconds: 0,
         }
     }
 }
