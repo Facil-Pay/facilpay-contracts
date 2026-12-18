@@ -192,6 +192,45 @@ Fees are **not** charged when `get_effective_escrow_fee_config` is called — th
 5. Because `fee_recipient` resolved to the contract's own address, the 25 USDC is not transferred anywhere yet — it is added to the running total returned by `get_accumulated_escrow_fees(env, <USDC address>)`.
 6. Later, an admin calls `withdraw_escrow_fees(env, admin, <USDC address>, <treasury address>)`, which transfers the full accumulated balance (25 USDC, plus whatever else has accumulated from other released escrows since the last withdrawal) to the treasury address, zeroes the accumulated balance, and emits `EscrowFeesWithdrawn { amount: 25_0000000, withdrawn_by: admin }`.
 
+### Volume-based fee rebates (Issue #990)
+
+Merchants with high settled volume can earn back part of the escrow fees they generate. The programme is configured per contract and tracked per merchant and per token.
+
+#### Configuration
+
+- `EscrowFeeRebateConfig { volume_threshold: i128, rebate_bps: u32, period_seconds: u64 }` is stored by `configure_escrow_fee_rebate`. Once configured, it stays active; to turn rebates off, set `rebate_bps` to `0`.
+- A merchant's settled volume is counted per token in a rolling window of `period_seconds`. The window resets once `period_seconds` has elapsed since `period_start`.
+- When a fee is retained by the contract (see *When fees are charged* above) and the merchant's `period_volume` in that window is **strictly greater** than `volume_threshold`, the merchant accrues `fee_amount * rebate_bps / 10000`. Volume at or below the threshold earns nothing.
+
+#### Functions
+
+| Function | Parameters | Returns | Auth | Errors |
+| --- | --- | --- | --- | --- |
+| `configure_escrow_fee_rebate` | `env: Env`, `admin: Address`, `volume_threshold: i128`, `rebate_bps: u32`, `period_seconds: u64` | `Result<(), Error>` | `admin` must authorize and be a multisig admin | `Error::Basic(BasicError::NotAnAdmin)`; `Error::Basic(BasicError::InvalidBps)` if `rebate_bps > 10000`; `Error::Action(ActionError::InvalidFeeRebateConfig)` if `volume_threshold < 0` or `period_seconds == 0`; `ContractPaused`. |
+| `get_escrow_rebate_accrual` | `env: Env`, `merchant: Address`, `token: Address` | `Option<EscrowFeeRebateAccrual>` (`period_start: u64`, `period_volume: i128`, `accrued_rebate: i128`) | None | None. `None` if the merchant has never settled an escrow in `token` while the programme was configured. |
+| `claim_escrow_fee_rebate` | `env: Env`, `merchant: Address`, `token: Address` | `Result<i128, Error>`: the amount paid | `merchant` must authorize | `Error::Action(ActionError::EscrowFeeRebateNotConfigured)` if the programme was never configured; `Error::Action(ActionError::NoEscrowFeeRebateAvailable)` if nothing is claimable in `token`; `ContractPaused`. |
+
+#### Claim semantics
+
+- Rebates are paid out of `AccumulatedFees(token)`, the same pool `withdraw_escrow_fees` drains. A claim transfers `min(accrued_rebate, accumulated fees)`, so a payout never exceeds the fees the contract holds. Any remainder stays accrued for a later claim.
+- A claim reduces both the accumulated fee balance and the merchant's `accrued_rebate` by the paid amount. It does not reset the volume window.
+- Unclaimed rebates survive period rollovers. Only `period_start` and `period_volume` reset.
+- Because `rebate_bps` is capped at `10000`, a single accrual never exceeds the fee it came from.
+
+### Fee rebate events
+
+| Event | Fields | Emitted by |
+| --- | --- | --- |
+| `EscrowFeeRebateClaimed` | `merchant: Address`, `token: Address`, `amount: i128` | `claim_escrow_fee_rebate`, only when the payout is non-zero |
+
+### Fee rebate errors
+
+| Error | Code | When |
+| --- | --- | --- |
+| `ActionError::InvalidFeeRebateConfig` | `349` | `configure_escrow_fee_rebate`: negative `volume_threshold` or zero `period_seconds` |
+| `ActionError::EscrowFeeRebateNotConfigured` | `350` | `claim_escrow_fee_rebate` before `configure_escrow_fee_rebate` has run |
+| `ActionError::NoEscrowFeeRebateAvailable` | `351` | `claim_escrow_fee_rebate`: no accrual, zero accrual, or no fees left in `token` to pay it from |
+
 ---
 
 ## Order References

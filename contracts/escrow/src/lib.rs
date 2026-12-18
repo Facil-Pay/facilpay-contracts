@@ -51,6 +51,8 @@ pub enum ConfigKey {
     MerchantExposure(Address, Address),
     // Issue #882: minimum escrow amount per token
     MinEscrowAmount(Address),
+    // Issue #990: volume-based escrow fee rebate programme
+    EscrowFeeRebateConfig,
 }
 
 #[derive(Clone)]
@@ -179,6 +181,8 @@ pub enum HookKey {
 pub enum EscrowExtKey {
     // Issue #877: hashlock escrow parameters keyed by escrow id.
     Hashlock(u64),
+    // Issue #990: per-(merchant, token) escrow fee rebate accrual.
+    FeeRebateAccrual(Address, Address),
     // Issue #884: shared escrow note log (escrow_id, index) and per-escrow count.
     Note(u64, u64),
     NoteCount(u64),
@@ -337,6 +341,10 @@ pub enum ActionError {
     MaxNotesPerEscrowReached = 347,
     // Issue #885: absolute fee cap
     InvalidMaxFee = 348,
+    // Issue #990: escrow fee rebates
+    InvalidFeeRebateConfig = 349,
+    EscrowFeeRebateNotConfigured = 350,
+    NoEscrowFeeRebateAvailable = 351,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -383,7 +391,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (300..=338).contains(&code) {
+            if (300..=338).contains(&code) || (349..=351).contains(&code) {
                 return Ok(Error::Action(unsafe {
                     core::mem::transmute::<u32, ActionError>(code)
                 }));
@@ -501,6 +509,38 @@ pub struct TokenEscrowFeeConfigUpdated {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TokenEscrowFeeConfigRemoved {
     pub token: Address,
+}
+
+// ── Issue #990: volume-based escrow fee rebates ──────────────────────────────
+
+/// Admin-set rebate programme: a merchant earns `rebate_bps` of the retained
+/// escrow fee on every settled escrow once their settled volume within the
+/// current `period_seconds` window exceeds `volume_threshold`.
+#[derive(Clone)]
+#[contracttype]
+pub struct EscrowFeeRebateConfig {
+    pub volume_threshold: i128,
+    pub rebate_bps: u32,
+    pub period_seconds: u64,
+}
+
+/// Per-(merchant, token) rebate state. `accrued_rebate` is a claim on fees
+/// already retained in `AccumulatedFees(token)` and survives period rollovers
+/// until claimed.
+#[derive(Clone)]
+#[contracttype]
+pub struct EscrowFeeRebateAccrual {
+    pub period_start: u64,
+    pub period_volume: i128,
+    pub accrued_rebate: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowFeeRebateClaimed {
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
 }
 
 // ── Issue #881: escrow token allowlist events ────────────────────────────────
@@ -2699,6 +2739,56 @@ impl EscrowContract {
             .unwrap_or_else(|| Self::get_escrow_fee_config(env.clone()))
     }
 
+    /// Accrues the volume-based fee rebate for a settled escrow amount (Issue #990).
+    ///
+    /// Only called for fees the contract retains in `AccumulatedFees(token)`, so
+    /// every accrued unit is at most the fee that was added to that pool.
+    fn accrue_escrow_fee_rebate(
+        env: &Env,
+        merchant: &Address,
+        token: &Address,
+        volume: i128,
+        fee_amount: i128,
+    ) {
+        let config: EscrowFeeRebateConfig = match env
+            .storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::EscrowFeeRebateConfig))
+        {
+            Some(c) => c,
+            None => return,
+        };
+
+        let key = DataKey::EscrowExt(EscrowExtKey::FeeRebateAccrual(
+            merchant.clone(),
+            token.clone(),
+        ));
+        let now = env.ledger().timestamp();
+        let mut accrual: EscrowFeeRebateAccrual =
+            env.storage()
+                .instance()
+                .get(&key)
+                .unwrap_or(EscrowFeeRebateAccrual {
+                    period_start: now,
+                    period_volume: 0,
+                    accrued_rebate: 0,
+                });
+
+        // Roll the volume window over. Unclaimed rebates are kept until claimed.
+        if now >= accrual.period_start.saturating_add(config.period_seconds) {
+            accrual.period_start = now;
+            accrual.period_volume = 0;
+        }
+
+        accrual.period_volume = accrual.period_volume.saturating_add(volume);
+        if accrual.period_volume > config.volume_threshold && fee_amount > 0 {
+            // rebate_bps <= 10000 is enforced on configuration, so rebate <= fee_amount.
+            accrual.accrued_rebate += (fee_amount * config.rebate_bps as i128) / 10000;
+        }
+
+        env.storage().instance().set(&key, &accrual);
+    }
+
     /// Returns accumulated escrow fees.
     ///
     /// # Arguments
@@ -2770,6 +2860,142 @@ impl EscrowContract {
         .publish(&env);
 
         Ok(amount)
+    }
+
+    /// Configures the volume-based escrow fee rebate programme (Issue #990).
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `admin` - Address of a multisig admin.
+    /// * `volume_threshold` - Settled volume per period above which fees earn a rebate (>= 0).
+    /// * `rebate_bps` - Share of retained escrow fees rebated, in basis points (0..=10000).
+    /// * `period_seconds` - Length of the volume measurement window (> 0).
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `NotAnAdmin` if `admin` is not a multisig admin.
+    /// Returns `InvalidBps` if `rebate_bps` is above `10000`.
+    /// Returns `InvalidFeeRebateConfig` if `volume_threshold` is negative or `period_seconds` is zero.
+    pub fn configure_escrow_fee_rebate(
+        env: Env,
+        admin: Address,
+        volume_threshold: i128,
+        rebate_bps: u32,
+        period_seconds: u64,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "configure_escrow_fee_rebate")?;
+        let multisig = Self::get_multisig_config(env.clone());
+        if !multisig.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::NotAnAdmin));
+        }
+        if rebate_bps > 10000 {
+            return Err(Error::Basic(BasicError::InvalidBps));
+        }
+        if volume_threshold < 0 || period_seconds == 0 {
+            return Err(Error::Action(ActionError::InvalidFeeRebateConfig));
+        }
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::EscrowFeeRebateConfig),
+            &EscrowFeeRebateConfig {
+                volume_threshold,
+                rebate_bps,
+                period_seconds,
+            },
+        );
+        Ok(())
+    }
+
+    /// Returns the current rebate accrual for a merchant in a token, if any.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `merchant` - Merchant whose accrual is requested.
+    /// * `token` - Token the fees were retained in.
+    ///
+    /// # Returns
+    /// `Some(EscrowFeeRebateAccrual)` if accrual state exists, `None` otherwise.
+    pub fn get_escrow_rebate_accrual(
+        env: Env,
+        merchant: Address,
+        token: Address,
+    ) -> Option<EscrowFeeRebateAccrual> {
+        env.storage()
+            .instance()
+            .get(&DataKey::EscrowExt(EscrowExtKey::FeeRebateAccrual(
+                merchant, token,
+            )))
+    }
+
+    /// Claims a merchant's accrued escrow fee rebate in `token` (Issue #990).
+    ///
+    /// The payout is paid from `AccumulatedFees(token)` and is capped at the
+    /// balance currently held there, so it never exceeds retained fees. Any
+    /// remainder stays accrued for a later claim.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `merchant` - Merchant claiming the rebate (must authorize).
+    /// * `token` - Token to claim in.
+    ///
+    /// # Returns
+    /// The amount transferred to `merchant`.
+    ///
+    /// # Errors
+    /// Returns `EscrowFeeRebateNotConfigured` if the rebate programme was never configured.
+    /// Returns `NoEscrowFeeRebateAvailable` if nothing is claimable in `token`.
+    pub fn claim_escrow_fee_rebate(
+        env: Env,
+        merchant: Address,
+        token: Address,
+    ) -> Result<i128, Error> {
+        Self::bump_instance_ttl(&env);
+        merchant.require_auth();
+        Self::require_not_paused(&env, "claim_escrow_fee_rebate")?;
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::Config(ConfigKey::EscrowFeeRebateConfig))
+        {
+            return Err(Error::Action(ActionError::EscrowFeeRebateNotConfigured));
+        }
+
+        let accrual_key = DataKey::EscrowExt(EscrowExtKey::FeeRebateAccrual(
+            merchant.clone(),
+            token.clone(),
+        ));
+        let mut accrual: EscrowFeeRebateAccrual = env
+            .storage()
+            .instance()
+            .get(&accrual_key)
+            .ok_or(Error::Action(ActionError::NoEscrowFeeRebateAvailable))?;
+
+        let fees_key = DataKey::Participant(ParticipantKey::AccumulatedFees(token.clone()));
+        let accumulated: i128 = env.storage().instance().get(&fees_key).unwrap_or(0);
+        let payout = core::cmp::min(accrual.accrued_rebate, accumulated);
+        if payout <= 0 {
+            return Err(Error::Action(ActionError::NoEscrowFeeRebateAvailable));
+        }
+
+        env.storage()
+            .instance()
+            .set(&fees_key, &(accumulated - payout));
+        accrual.accrued_rebate -= payout;
+        env.storage().instance().set(&accrual_key, &accrual);
+
+        Self::transfer_if_token_contract(&env, &token, &merchant, payout)?;
+
+        EscrowFeeRebateClaimed {
+            merchant,
+            token,
+            amount: payout,
+        }
+        .publish(&env);
+
+        Ok(payout)
     }
 
     /// Returns multisig config.
@@ -5571,6 +5797,13 @@ impl EscrowContract {
             )?;
 
             if fee_config.fee_recipient == env.current_contract_address() {
+                Self::accrue_escrow_fee_rebate(
+                    &env,
+                    &escrow.merchant,
+                    &escrow.token,
+                    escrow.amount,
+                    fee_amount,
+                );
                 let mut acc: i128 = env
                     .storage()
                     .instance()
@@ -5763,6 +5996,13 @@ impl EscrowContract {
             )?;
 
             if fee_config.fee_recipient == env.current_contract_address() {
+                Self::accrue_escrow_fee_rebate(
+                    &env,
+                    &escrow.merchant,
+                    &escrow.token,
+                    amount,
+                    fee_amount,
+                );
                 let mut acc: i128 = env
                     .storage()
                     .instance()
@@ -6254,6 +6494,13 @@ impl EscrowContract {
                 fee_amount,
             )?;
             if fee_config.fee_recipient == env.current_contract_address() {
+                Self::accrue_escrow_fee_rebate(
+                    &env,
+                    &escrow.merchant,
+                    &escrow.token,
+                    undisputed,
+                    fee_amount,
+                );
                 let key =
                     DataKey::Participant(ParticipantKey::AccumulatedFees(escrow.token.clone()));
                 let acc: i128 = env.storage().instance().get(&key).unwrap_or(0);
@@ -10286,6 +10533,13 @@ impl EscrowContract {
                     )?;
 
                     if fee_config.fee_recipient == env.current_contract_address() {
+                        EscrowContract::accrue_escrow_fee_rebate(
+                            env,
+                            &escrow.merchant,
+                            &escrow.token,
+                            escrow.amount,
+                            fee_amount,
+                        );
                         let mut acc: i128 = env
                             .storage()
                             .instance()
@@ -13248,6 +13502,13 @@ impl EscrowContract {
                 )?;
 
                 if fee_config.fee_recipient == env.current_contract_address() {
+                    Self::accrue_escrow_fee_rebate(
+                        &env,
+                        &escrow.merchant,
+                        &escrow.token,
+                        escrow.amount,
+                        fee_amount,
+                    );
                     let mut acc: i128 = env
                         .storage()
                         .instance()
@@ -17056,3 +17317,6 @@ mod oracle_conditional_test;
 
 #[cfg(test)]
 mod clawback_test;
+
+#[cfg(test)]
+mod fee_rebate_test;
