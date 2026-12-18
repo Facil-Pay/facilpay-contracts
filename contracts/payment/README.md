@@ -15,6 +15,7 @@ The payment contract is the core of the FacilPay platform. It handles the full l
 - **Payment channels** — off-chain micro-payments settled on-chain in a single transaction
 - **Split payments** — distribute a payment to multiple recipients by share percentage
 - **Payment forwarding** — automatically forward a portion of a payment to a third address
+- **Referral commissions** — pay a referrer a share of the merchant's proceeds for customers they bring in
 - **Batch payments** — create or complete many payments in one call
 - **Multi-sig governance** — require multiple admin approvals for large or sensitive actions
 - **Fee management** — tiered fees, fee waivers, rebate programmes, and platform fee sweeping
@@ -1267,6 +1268,44 @@ No parameters, no auth. Returns the stored `MaxForwardDepth`, or `5` if it was n
 - If a merchant's forwarding config is removed or the `forward_to` address is later paused,
   removal simply stops future forwards; it does not retroactively affect completed payments.
 
+### Referral Commissions (Issue #961)
+
+| Function                                                                                                                             | Description                                                                                       |
+| ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| `set_referral_program(merchant, commission_bps, duration_seconds)`                                                                   | Configure the merchant's referral programme: commission rate and window after a customer's first referral. |
+| `create_payment_with_referrer(customer, merchant, amount, token, currency, expiration_duration, metadata, referrer)`                 | Create a payment credited to `referrer`. Takes the same arguments as `create_payment`, plus `referrer`. |
+
+#### How Referral Commissions Work
+
+- `set_referral_program` is authorized by the **merchant** (`require_auth()`) and is guarded
+  by the contract-wide pause only. `commission_bps` must be between `1` and `10000`
+  (`InvalidBps` otherwise), and `duration_seconds` must be positive (`InvalidInterval`
+  otherwise). Calling it again replaces the programme for future payments.
+- The programme starts with a customer's **first** referral to the merchant. The first
+  `create_payment_with_referrer` call for a `(merchant, customer)` pair records the referrer
+  and the start time. Later calls for that customer keep the original referrer and do not
+  restart the window.
+- A payment created at or before `started_at + duration_seconds` snapshots the referrer and
+  the `commission_bps` in effect at creation. Payments created after the window, and payments
+  created with plain `create_payment` (or `create_payment_for`), earn no commission.
+- Commission is `base * commission_bps / 10000`, where `base` is the merchant's share:
+  the net amount after the platform fee (and after any auto-escrow carve-out for immediate
+  settlements). It is paid from the contract to the referrer when the payment completes, and
+  it is deducted from the merchant's settlement. Rolling reserve and payment forwarding apply
+  to what remains. A commission that rounds to `0` produces no transfer and no event.
+- The referrer cannot be the customer or the merchant (`InvalidReferrer`).
+- Commission is not clawed back if the payment is refunded after it completes.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::InvalidInterval` | `124` | `set_referral_program`: `duration_seconds` is `0` |
+| `BasicError::InvalidBps` | `125` | `set_referral_program`: `commission_bps` is `0` or above `10000` |
+| `FeatureExtError::ReferralProgramNotFound` | `553` | `create_payment_with_referrer`: the merchant has no referral programme |
+| `FeatureExtError::InvalidReferrer` | `554` | `create_payment_with_referrer`: the referrer is the customer or the merchant |
+
+Emits `ReferralCommissionPaid` (`payment_id`, `merchant`, `referrer`, `commission_amount`)
+from `complete_payment` (and the other completion paths) when a commission is paid.
+
 ### Routing
 
 | Function                                                                        | Description                                                                  |
@@ -1937,6 +1976,14 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `PaymentForwardConfigSet`     | `PaymentForwardConfigSet`     | `merchant`, `forward_to`, `forward_bps`                  | `set_payment_forward()` configures forwarding               |
 | `PaymentForwardConfigRemoved` | `PaymentForwardConfigRemoved` | `merchant`                                               | `remove_payment_forward()` removes forwarding               |
 | `PaymentForwarded`            | `PaymentForwarded`            | `payment_id`, `merchant`, `forward_to`, `forward_amount` | `complete_payment()` forwards portion to configured address |
+
+---
+
+### Referral Commission Events (Issue #961)
+
+| Event                    | Topic Name               | Payload Fields                                                | Fires When                                                  |
+| ------------------------ | ------------------------ | ------------------------------------------------------------- | ----------------------------------------------------------- |
+| `ReferralCommissionPaid` | `ReferralCommissionPaid` | `payment_id`, `merchant`, `referrer`, `commission_amount`     | A payment with a referrer completes and commission is paid  |
 
 ---
 

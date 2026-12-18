@@ -103,6 +103,8 @@ pub enum PaymentKey {
     RequestContributions(u64),
     // Issue #900: payment whose funds are already held by the contract
     Prefunded(u64),
+    // Issue #961: referrer and commission snapshot for a payment within the window
+    Referral(u64),
 }
 
 pub const MAX_MEMO_VERSIONS: u32 = 10;
@@ -408,6 +410,9 @@ pub enum FeatureExtError {
     // Issue #901: rolling reserve on merchant payouts
     InvalidRollingReserve = 551,
     NoReleasableReserve = 552,
+    // Issue #961: referral commissions on payments
+    ReferralProgramNotFound = 553,
+    InvalidReferrer = 554,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -455,7 +460,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (550..=552).contains(&code) {
+            if (550..=554).contains(&code) {
                 return Ok(Error::FeatureExt(unsafe {
                     core::mem::transmute::<u32, FeatureExtError>(code)
                 }));
@@ -578,6 +583,9 @@ pub enum MerchantDataKey {
     RollingReserveHead(Address),
     RollingReserveCount(Address),
     RollingReserveHeld(Address, Address),
+    // Issue #961: referral programme config, and the first referral per (merchant, customer)
+    ReferralProgram(Address),
+    CustomerReferral(Address, Address),
 }
 
 // State and proposal data keys
@@ -1609,6 +1617,31 @@ pub struct PaymentForwardConfig {
     pub forward_to: Address,
     pub forward_bps: u32,
     pub active: bool,
+}
+
+/// A merchant's referral programme (#961).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[contracttype]
+pub struct ReferralProgram {
+    pub commission_bps: u32,
+    pub duration_seconds: u64,
+}
+
+/// The referrer who first brought a customer to a merchant (#961).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[contracttype]
+pub struct CustomerReferral {
+    pub referrer: Address,
+    pub started_at: u64,
+}
+
+/// Referrer and commission rate locked in for a payment made within the
+/// programme window (#961).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[contracttype]
+pub struct PaymentReferral {
+    pub referrer: Address,
+    pub commission_bps: u32,
 }
 
 #[contractevent]
@@ -2716,6 +2749,15 @@ pub struct PaymentForwarded {
     pub merchant: Address,
     pub forward_to: Address,
     pub forward_amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralCommissionPaid {
+    pub payment_id: u64,
+    pub merchant: Address,
+    pub referrer: Address,
+    pub commission_amount: i128,
 }
 
 #[derive(Clone)]
@@ -6238,12 +6280,20 @@ impl PaymentContract {
             env.store().get(&DataKey::Config(ConfigKey::FinalityConfig));
         if let Some(ref fc) = finality {
             if fc.active && payment.amount >= fc.min_amount_threshold {
+                // Referral commission (#961) comes out of the merchant's share.
+                let referral_commission = PaymentContract::pay_referral_commission(
+                    env,
+                    payment_id,
+                    &payment.merchant,
+                    &payment.token,
+                    net_amount,
+                );
                 // Hold funds — create PendingSettlement instead of transferring
                 let release_at = env.ledger().timestamp() + fc.delay_seconds;
                 let settlement = PendingSettlement {
                     payment_id,
                     merchant: payment.merchant.clone(),
-                    amount: net_amount + tip,
+                    amount: net_amount - referral_commission + tip,
                     token: payment.token.clone(),
                     release_at,
                 };
@@ -6345,11 +6395,21 @@ impl PaymentContract {
             );
         }
 
+        // Referral commission (#961) comes out of the merchant's share.
+        let referral_commission = PaymentContract::pay_referral_commission(
+            env,
+            payment_id,
+            &payment.merchant,
+            &payment.token,
+            merchant_amount,
+        );
+        let merchant_net = merchant_amount - referral_commission;
+
         let reserve_held = PaymentContract::settle_or_accumulate(
             env,
             payment.merchant.clone(),
             payment.token.clone(),
-            merchant_amount + tip,
+            merchant_net + tip,
         )?;
         if tip > 0 {
             (PaymentTipSettled {
@@ -6379,7 +6439,7 @@ impl PaymentContract {
                 if forward_config.active {
                     // Calculate the forward amount based on forward_bps, on
                     // the proceeds actually paid out after the rolling reserve (#901).
-                    let paid_out = (merchant_amount - reserve_held).max(0);
+                    let paid_out = (merchant_net - reserve_held).max(0);
                     let forward_amount = (paid_out * (forward_config.forward_bps as i128)) / 10000;
 
                     // Transfer the forward amount from merchant to forward_to address
@@ -6605,6 +6665,167 @@ impl PaymentContract {
                 merchant,
             )))
             .ok_or(Error::Feature(FeatureError::ForwardConfigNotFound))
+    }
+
+    /// Configures the merchant's referral programme (#961).
+    ///
+    /// Payments created with `create_payment_with_referrer` within `duration_seconds`
+    /// of the customer's first referral pay `commission_bps` of the merchant's share
+    /// to that referrer when they complete.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant configuring the programme (must authorize)
+    /// * `commission_bps` - Commission in basis points (`1` to `10000`)
+    /// * `duration_seconds` - Window after a customer's first referral (must be positive)
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or an error if `commission_bps` is out of range
+    /// (`InvalidBps`), `duration_seconds` is zero (`InvalidInterval`), or the contract is paused.
+    ///
+    /// # Events
+    /// None.
+    pub fn set_referral_program(
+        env: Env,
+        merchant: Address,
+        commission_bps: u32,
+        duration_seconds: u64,
+    ) -> Result<(), Error> {
+        Self::require_not_paused(&env, "set_referral_program")?;
+        merchant.require_auth();
+        Self::validate_bps(commission_bps)?;
+        if duration_seconds == 0 {
+            return Err(Error::Basic(BasicError::InvalidInterval));
+        }
+        env.store().set(
+            &DataKey::Merchant(MerchantDataKey::ReferralProgram(merchant)),
+            &ReferralProgram {
+                commission_bps,
+                duration_seconds,
+            },
+        );
+        Ok(())
+    }
+
+    /// Creates a payment attributed to a referrer (#961).
+    ///
+    /// The first referral a customer brings to a merchant is recorded and starts the
+    /// merchant's programme window. Payments created within that window carry the
+    /// referrer and the commission rate in effect at creation; later referrers passed
+    /// for the same customer are ignored. Commission is paid when the payment completes.
+    ///
+    /// # Arguments
+    /// * `customer` - The customer making the payment (must authorize)
+    /// * `merchant` - The merchant receiving the payment
+    /// * `amount` - The payment amount in base token units
+    /// * `token` - The token for the payment
+    /// * `currency` - The fiat currency associated with the payment
+    /// * `expiration_duration` - Seconds until the payment expires (0 for no expiration)
+    /// * `metadata` - Arbitrary metadata string for the payment
+    /// * `referrer` - The address credited with the referral; must differ from `customer`
+    ///   and `merchant`
+    ///
+    /// # Returns
+    /// `Ok(payment_id)` on success, or an error if the merchant has no referral programme
+    /// (`ReferralProgramNotFound`), the referrer is the customer or merchant
+    /// (`InvalidReferrer`), or any error `create_payment` returns.
+    pub fn create_payment_with_referrer(
+        env: Env,
+        customer: Address,
+        merchant: Address,
+        amount: i128,
+        token: Address,
+        currency: Currency,
+        expiration_duration: u64,
+        metadata: String,
+        referrer: Address,
+    ) -> Result<u64, Error> {
+        Self::require_not_paused(&env, "create_payment")?;
+        Self::require_merchant_not_paused(&env, &merchant)?;
+        customer.require_auth();
+
+        let program: ReferralProgram = env
+            .store()
+            .get(&DataKey::Merchant(MerchantDataKey::ReferralProgram(
+                merchant.clone(),
+            )))
+            .ok_or(Error::FeatureExt(FeatureExtError::ReferralProgramNotFound))?;
+        if referrer == customer || referrer == merchant {
+            return Err(Error::FeatureExt(FeatureExtError::InvalidReferrer));
+        }
+
+        let payment_id = PaymentContract::do_create_payment(
+            &env,
+            customer.clone(),
+            customer.clone(),
+            merchant.clone(),
+            amount,
+            token,
+            currency,
+            expiration_duration,
+            metadata,
+        )?;
+
+        let now = env.ledger().timestamp();
+        let key = DataKey::Merchant(MerchantDataKey::CustomerReferral(merchant, customer));
+        let first_referral: CustomerReferral = match env.store().get(&key) {
+            Some(existing) => existing,
+            None => {
+                let first = CustomerReferral {
+                    referrer,
+                    started_at: now,
+                };
+                env.store().set(&key, &first);
+                first
+            }
+        };
+        if now <= first_referral.started_at.saturating_add(program.duration_seconds) {
+            env.store().set(
+                &DataKey::Payment(PaymentKey::Referral(payment_id)),
+                &PaymentReferral {
+                    referrer: first_referral.referrer,
+                    commission_bps: program.commission_bps,
+                },
+            );
+        }
+
+        Ok(payment_id)
+    }
+
+    /// Pays the referral commission owed on a completing payment (#961).
+    ///
+    /// The commission is `base * commission_bps / 10000`, taken from funds the contract
+    /// already holds for the merchant. Returns the amount paid (`0` if the payment has
+    /// no referrer or the commission rounds to zero).
+    fn pay_referral_commission(
+        env: &Env,
+        payment_id: u64,
+        merchant: &Address,
+        token: &Address,
+        base: i128,
+    ) -> i128 {
+        let referral: Option<PaymentReferral> = env
+            .store()
+            .get(&DataKey::Payment(PaymentKey::Referral(payment_id)));
+        let Some(referral) = referral else {
+            return 0;
+        };
+        let commission = base * (referral.commission_bps as i128) / 10000;
+        if commission <= 0 {
+            return 0;
+        }
+        token::Client::new(env, token).transfer(
+            &env.current_contract_address(),
+            &referral.referrer,
+            &commission,
+        );
+        (ReferralCommissionPaid {
+            payment_id,
+            merchant: merchant.clone(),
+            referrer: referral.referrer,
+            commission_amount: commission,
+        })
+        .publish(env);
+        commission
     }
 
     /// Configures the loyalty points program settings.
@@ -18606,6 +18827,9 @@ mod test_fee_rebate;
 
 #[cfg(test)]
 mod test_payment_forward;
+
+#[cfg(test)]
+mod test_referral_commission;
 
 #[cfg(test)]
 mod test_scheduled_payment;
