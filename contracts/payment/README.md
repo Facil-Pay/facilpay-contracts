@@ -1379,6 +1379,35 @@ Admins can assign a registered merchant a numeric category (for example a high-r
 
 **Events:** `set_merchant_category` emits `MerchantCategorySet` (`merchant`, `category`).
 
+### Platform Fee Promotions (Issue #958)
+
+Admins can schedule a time-bound platform fee rate, for example a launch promotion at 0.5% for a month, without changing the base rate from `set_fee_config` and without a later manual revert.
+
+| Function | Parameters | Returns | Must authorize |
+| --- | --- | --- | --- |
+| `schedule_fee_promotion` | `admin: Address`, `fee_bps: u32`, `starts_at: u64`, `ends_at: u64` | `Result<(), Error>` | `admin` (multi-sig admin) |
+| `cancel_fee_promotion` | `admin: Address` | `Result<(), Error>` | `admin` (multi-sig admin) |
+| `get_fee_promotion` | — | `Option<FeePromotion>` (`None` if none is scheduled) | — |
+
+- **Window.** The promotion applies while `starts_at <= ledger timestamp < ends_at`. Outside the window the base rate applies again automatically.
+- **Rates.** `fee_bps` is at most `10000`. Inside the window `get_effective_fee_bps` uses the promotional rate in place of the base rate. If the merchant has a category rate (#962) that is lower, the category rate is used. Tier discounts and fee waivers still apply on top.
+- **Scheduling.** Only one promotion exists at a time. Scheduling replaces any promotion already scheduled.
+- **Cancelling.** `cancel_fee_promotion` removes the scheduled promotion, including one currently in its window.
+- **Scope.** As with category rates, the promotion is used by `get_effective_fee_bps`. `get_effective_fee_for_payment` still uses the base rate.
+
+**Errors:**
+- `BasicError::Unauthorized` (100) — the caller is not a multi-sig admin.
+- `BasicError::InvalidBps` (125) — `schedule_fee_promotion`: `fee_bps` exceeds `10000`.
+- `FeatureExtError::InvalidFeePromotion` (553) — `schedule_fee_promotion`: `starts_at >= ends_at`, or `ends_at` is not in the future.
+- `FeatureExtError::FeePromotionNotFound` (554) — `cancel_fee_promotion`: no promotion is scheduled.
+
+**Events:**
+
+| Event | Topic Name | Payload Fields | Fires When |
+| --- | --- | --- | --- |
+| `FeePromotionScheduled` | `FeePromotionScheduled` | `fee_bps`, `starts_at`, `ends_at`, `scheduled_by` | `schedule_fee_promotion()` stores a promotion |
+| `FeePromotionCancelled` | `FeePromotionCancelled` | `cancelled_by` | `cancel_fee_promotion()` removes the promotion |
+
 ### Payout Schedules
 
 | Function                                                 | Description                                                          |
@@ -1479,7 +1508,10 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | `grant_fee_waiver(admin, merchant, config)`         | Grant a merchant a temporary or permanent fee waiver.                              |
 | `revoke_fee_waiver(admin, merchant)`                | Revoke a merchant's fee waiver.                                                    |
 | `get_fee_waiver(merchant)`                          | Return a merchant's `FeeWaiver` record if one exists.                              |
-| `get_effective_fee_bps(merchant)`                   | Return the effective fee in basis points for a merchant after applying any category rate (#962), tier discount and waiver. |
+| `get_effective_fee_bps(merchant)`                   | Return the effective fee in basis points for a merchant after applying any scheduled promotion (#958), category rate (#962), tier discount and waiver. |
+| `schedule_fee_promotion(admin, fee_bps, starts_at, ends_at)` | Schedule a time-bound platform fee rate (#958).                          |
+| `cancel_fee_promotion(admin)`                       | Cancel the scheduled fee promotion (#958).                                         |
+| `get_fee_promotion()`                               | Return the scheduled fee promotion, if any (#958).                                 |
 | `configure_fee_rebate(admin, config)`               | Configure volume-based fee rebate thresholds.                                      |
 | `get_rebate_accrual(merchant)`                      | Return a merchant's accrued rebate balance.                                        |
 | `claim_fee_rebate(merchant)`                        | Merchant claims their accrued fee rebate.                                          |
@@ -1894,6 +1926,8 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `FeeWaiverRevoked`     | `FeeWaiverRevoked`     | `merchant`, `revoked_by`                                            | `revoke_fee_waiver()` removes waiver                          |
 | `FeeWaiverExpired`     | `FeeWaiverExpired`     | `merchant`                                                          | Fee waiver validity period expires                            |
 | `FeeConfigUpdated`     | `FeeConfigUpdated`     | `fee_bps`, `treasury`                                               | `set_fee_config()` updates fee structure                      |
+| `FeePromotionScheduled` | `FeePromotionScheduled` | `fee_bps`, `starts_at`, `ends_at`, `scheduled_by`                  | `schedule_fee_promotion()` stores a promotion                 |
+| `FeePromotionCancelled` | `FeePromotionCancelled` | `cancelled_by`                                                     | `cancel_fee_promotion()` removes the promotion                |
 | `RiskFeeApplied`       | `RiskFeeApplied`       | `payment_id`, `base_fee_bps`, `risk_surcharge_bps`, `total_fee_bps` | `create_payment()` applies dynamic risk surcharge             |
 
 ### Fraud & Rate Limit Events

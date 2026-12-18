@@ -229,6 +229,8 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `EscrowedPaymentDisputed` | `escrowed_payment_disputed` | `payment_id: u64`<br>`raised_by: Address` | `dispute_escrowed_payment` |
 | `FeeCollected` | `fee_collected` | `payment_id: u64`<br>`fee_amount: i128`<br>`merchant: Address` | `deduct_fee` (internal, used by `complete_batch_payment`, `complete_conditional_payment`, `complete_payment`, `create_payment_batch_optimized`, `execute_action`, `execute_if_condition_met`, `execute_large_payment`) |
 | `FeeConfigUpdated` | `fee_config_updated` | `fee_bps: u32`<br>`treasury: Address` | `set_fee_config` |
+| `FeePromotionCancelled` | `fee_promotion_cancelled` | `cancelled_by: Address` | `cancel_fee_promotion` |
+| `FeePromotionScheduled` | `fee_promotion_scheduled` | `fee_bps: u32`<br>`starts_at: u64`<br>`ends_at: u64`<br>`scheduled_by: Address` | `schedule_fee_promotion` |
 | `FeeWaiverExpired` | `fee_waiver_expired` | `merchant: Address` | `get_fee_waiver` |
 | `FeeWaiverGranted` | `fee_waiver_granted` | `merchant: Address`<br>`waiver_bps: u32`<br>`valid_until: u64` | `grant_fee_waiver` |
 | `FeeWaiverRevoked` | `fee_waiver_revoked` | `merchant: Address`<br>`revoked_by: Address` | `revoke_fee_waiver` |

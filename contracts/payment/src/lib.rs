@@ -57,6 +57,8 @@ pub enum ConfigKey {
     RecurringPaymentBatchLimit,
     // Issue #903: cap on open payment requests per (merchant, customer)
     MaxOpenRequests,
+    // Issue #958: the single scheduled platform fee promotion
+    FeePromotion,
 }
 
 #[derive(Clone)]
@@ -414,6 +416,10 @@ pub enum FeatureExtError {
     // Issue #901: rolling reserve on merchant payouts
     InvalidRollingReserve = 551,
     NoReleasableReserve = 552,
+    // Issue #958: fee promotion window ends before it starts or has already ended
+    InvalidFeePromotion = 553,
+    // Issue #958: no scheduled fee promotion to cancel
+    FeePromotionNotFound = 554,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -461,7 +467,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (550..=552).contains(&code) {
+            if (550..=554).contains(&code) {
                 return Ok(Error::FeatureExt(unsafe {
                     core::mem::transmute::<u32, FeatureExtError>(code)
                 }));
@@ -2434,6 +2440,16 @@ pub struct FeeConfig {
     pub active: bool,
 }
 
+/// A time-bound platform fee rate (#958). Applies while
+/// `starts_at <= now < ends_at`.
+#[derive(Clone)]
+#[contracttype]
+pub struct FeePromotion {
+    pub fee_bps: u32,
+    pub starts_at: u64,
+    pub ends_at: u64,
+}
+
 #[derive(Clone)]
 #[contracttype]
 pub struct MerchantFeeRecord {
@@ -2588,6 +2604,22 @@ pub struct ConditionalPaymentCreated {
 pub struct FeeConfigUpdated {
     pub fee_bps: u32,
     pub treasury: Address,
+}
+
+// Issue #958: time-bound platform fee promotions
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeePromotionScheduled {
+    pub fee_bps: u32,
+    pub starts_at: u64,
+    pub ends_at: u64,
+    pub scheduled_by: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeePromotionCancelled {
+    pub cancelled_by: Address,
 }
 
 #[contractevent]
@@ -11379,6 +11411,77 @@ impl PaymentContract {
             .ok_or(Error::Feature(FeatureError::FeeConfigNotFound))
     }
 
+    /// Schedules a time-bound platform fee promotion (#958).
+    ///
+    /// While `starts_at <= now < ends_at`, `get_effective_fee_bps` uses `fee_bps`
+    /// in place of the base rate. A lower category rate (#962) still wins, and
+    /// waivers and tier discounts still apply on top. Scheduling replaces any
+    /// promotion already scheduled.
+    ///
+    /// # Arguments
+    /// * `admin` - A multisig admin (must authorize)
+    /// * `fee_bps` - The promotional fee rate in basis points, at most 10000
+    /// * `starts_at` - Ledger timestamp at which the promotion starts (inclusive)
+    /// * `ends_at` - Ledger timestamp at which the promotion ends (exclusive)
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or `Unauthorized` / `InvalidBps` / `InvalidFeePromotion`.
+    pub fn schedule_fee_promotion(
+        env: Env,
+        admin: Address,
+        fee_bps: u32,
+        starts_at: u64,
+        ends_at: u64,
+    ) -> Result<(), Error> {
+        Self::require_registry_admin(&env, &admin)?;
+        if fee_bps > 10000 {
+            return Err(Error::Basic(BasicError::InvalidBps));
+        }
+        if starts_at >= ends_at || ends_at <= env.ledger().timestamp() {
+            return Err(Error::FeatureExt(FeatureExtError::InvalidFeePromotion));
+        }
+        let promotion = FeePromotion {
+            fee_bps,
+            starts_at,
+            ends_at,
+        };
+        env.store().set(&DataKey::Config(ConfigKey::FeePromotion), &promotion);
+        (FeePromotionScheduled {
+            fee_bps,
+            starts_at,
+            ends_at,
+            scheduled_by: admin,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancels the scheduled fee promotion, including one currently in its window (#958).
+    ///
+    /// # Arguments
+    /// * `admin` - A multisig admin (must authorize)
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or `Unauthorized` / `FeePromotionNotFound`.
+    pub fn cancel_fee_promotion(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_registry_admin(&env, &admin)?;
+        let key = DataKey::Config(ConfigKey::FeePromotion);
+        if !env.store().has(&key) {
+            return Err(Error::FeatureExt(FeatureExtError::FeePromotionNotFound));
+        }
+        env.store().remove(&key);
+        (FeePromotionCancelled {
+            cancelled_by: admin,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Returns the scheduled fee promotion, if any (#958).
+    pub fn get_fee_promotion(env: Env) -> Option<FeePromotion> {
+        env.store().get(&DataKey::Config(ConfigKey::FeePromotion))
+    }
+
     /// Admin sets the maximum forward chain depth.
     ///
     /// # Arguments
@@ -12018,9 +12121,22 @@ impl PaymentContract {
 
         // Issue #962: a merchant in a category with a configured rate pays that
         // rate instead of the platform base rate.
-        let base_bps = PaymentContract::get_merchant_category(env.clone(), merchant.clone())
-            .and_then(|category| PaymentContract::get_category_fee_bps(env.clone(), category))
-            .unwrap_or(config.fee_bps);
+        let category_bps = PaymentContract::get_merchant_category(env.clone(), merchant.clone())
+            .and_then(|category| PaymentContract::get_category_fee_bps(env.clone(), category));
+
+        // Issue #958: inside a promotion window the promotional rate replaces the
+        // base rate, but a lower category rate still takes precedence.
+        let now = env.ledger().timestamp();
+        let promotion: Option<FeePromotion> =
+            env.store().get(&DataKey::Config(ConfigKey::FeePromotion));
+        let promotion = promotion.filter(|p| p.starts_at <= now && now < p.ends_at);
+
+        let base_bps = match (promotion, category_bps) {
+            (Some(p), Some(category)) => p.fee_bps.min(category),
+            (Some(p), None) => p.fee_bps,
+            (None, Some(category)) => category,
+            (None, None) => config.fee_bps,
+        };
 
         // Get merchant's tier discount
         let record = PaymentContract::get_or_default_merchant_fee_record(&env, merchant.clone());
@@ -18905,6 +19021,9 @@ mod test_merchant_registry;
 
 #[cfg(test)]
 mod test_merchant_category;
+
+#[cfg(test)]
+mod test_fee_promotion;
 
 #[cfg(test)]
 mod test_mandates;
