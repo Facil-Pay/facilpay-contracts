@@ -97,6 +97,11 @@ pub enum PaymentKey {
     // Issue #904: per-link revenue stats and payer-seen markers
     PaymentLinkStats(u64),
     PaymentLinkPayer(u64, Address),
+    // Issue #966: accepted (token, amount) pairs, stored only for multi-token links
+    PaymentLinkTokens(u64),
+    // Issue #966: per-token stats and payer-seen markers for multi-token links
+    PaymentLinkTokenStats(u64, Address),
+    PaymentLinkTokenPayer(u64, Address, Address),
     // Issue #900: partial payments on payment requests
     RequestAllowPartial(u64),
     RequestPaidAmount(u64),
@@ -118,6 +123,9 @@ pub const SKIP_WINDOW_SECONDS: u64 = 365 * 86400;
 /// Seconds a renewal above the customer's ceiling waits for approval before it
 /// enters the dunning flow (#967).
 pub const RENEWAL_APPROVAL_GRACE_SECONDS: u64 = 7 * 86400;
+
+/// Maximum number of (token, amount) pairs a multi-token payment link accepts (#966).
+pub const MAX_PAYMENT_LINK_TOKENS: u32 = 10;
 
 #[derive(Clone)]
 #[contracttype]
@@ -421,6 +429,19 @@ pub enum FeatureExtError {
     NoReleasableReserve = 552,
 }
 
+// Payment link errors: kept out of `PaymentError`, which is at the 50-case limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u32)]
+#[contracterror]
+pub enum PaymentLinkError {
+    // Issue #966: the token is not one of the link's accepted tokens
+    TokenNotAccepted = 553,
+    // Issue #966: empty, duplicate or too many tokens in a multi-token link
+    InvalidPaymentLinkTokens = 554,
+    // Issue #966: per-link stats are not defined for multi-token links; use the per-token getter
+    MultiTokenStatsRequired = 555,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Error {
     Basic(BasicError),
@@ -429,6 +450,7 @@ pub enum Error {
     Proposal(ProposalError),
     Feature(FeatureError),
     FeatureExt(FeatureExtError),
+    PaymentLink(PaymentLinkError),
 }
 
 impl Error {
@@ -445,6 +467,7 @@ impl Error {
             Error::Proposal(e) => *e as u32,
             Error::Feature(e) => *e as u32,
             Error::FeatureExt(e) => *e as u32,
+            Error::PaymentLink(e) => *e as u32,
         }
     }
 }
@@ -1373,6 +1396,30 @@ pub struct PaymentLinkUsed {
     pub unique_payers: u32,
 }
 
+/// Emitted by `create_multi_token_payment_link` (#966) in place of `PaymentLinkCreated`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MultiTokenPaymentLinkCreated {
+    pub link_id: u64,
+    pub merchant: Address,
+    pub token_count: u32,
+    pub usage_cap: u32,
+}
+
+/// Emitted by `use_payment_link` on a multi-token link (#966) in place of `PaymentLinkUsed`.
+/// `total_collected` and `unique_payers` are scoped to `token`; `usage_count` is link-wide.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentLinkTokenUsed {
+    pub link_id: u64,
+    pub token: Address,
+    pub payment_id: u64,
+    pub customer: Address,
+    pub usage_count: u32,
+    pub total_collected: i128,
+    pub unique_payers: u32,
+}
+
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaymentLinkDeactivated {
@@ -2167,6 +2214,9 @@ pub enum PaymentLinkStatus {
 /// A reusable payment link with a usage cap.
 /// Allows merchants to create a link that can be used multiple times
 /// up to a specified limit before it expires or is deactivated.
+///
+/// For a multi-token link (#966) `token` and `amount` hold the first accepted
+/// pair; the full list is returned by `get_payment_link_tokens`.
 #[derive(Clone, Debug, PartialEq)]
 #[contracttype]
 pub struct PaymentLink {
@@ -4251,16 +4301,118 @@ impl PaymentContract {
         Ok(link_id)
     }
 
+    /// Creates a reusable payment link that accepts a choice of tokens (#966).
+    ///
+    /// Each token has its own amount. Usage cap and expiry are shared by all
+    /// tokens. Payers pick the token in `use_payment_link`.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant creating the link (must authorize)
+    /// * `tokens` - Accepted `(token, amount)` pairs: 1 to `MAX_PAYMENT_LINK_TOKENS`
+    ///   entries, no duplicate tokens, every amount positive and every token on
+    ///   the allowed-token list
+    /// * `currency` - The currency type
+    /// * `usage_cap` - Maximum number of uses across all tokens (0 = unlimited)
+    /// * `expiry_seconds` - Seconds until expiration (0 = never expires)
+    /// * `metadata` - Optional metadata string
+    /// * `description` - Description of what the link is for
+    ///
+    /// # Returns
+    /// The created link's ID, or an error if parameters are invalid.
+    pub fn create_multi_token_payment_link(
+        env: Env,
+        merchant: Address,
+        tokens: Vec<(Address, i128)>,
+        currency: Currency,
+        usage_cap: u32,
+        expiry_seconds: u64,
+        metadata: String,
+        description: String,
+    ) -> Result<u64, Error> {
+        merchant.require_auth();
+        Self::require_not_paused(&env, "create_payment_link")?;
+
+        let count = tokens.len();
+        if count == 0 || count > MAX_PAYMENT_LINK_TOKENS {
+            return Err(Error::PaymentLink(PaymentLinkError::InvalidPaymentLinkTokens));
+        }
+        for (i, (token, amount)) in tokens.iter().enumerate() {
+            if amount <= 0 {
+                return Err(Error::Payment(PaymentError::InvalidPaymentLinkAmount));
+            }
+            if !PaymentContract::is_token_allowed(&env, &token) {
+                return Err(Error::Payment(PaymentError::TokenNotAllowed));
+            }
+            for (earlier, _) in tokens.iter().take(i) {
+                if earlier == token {
+                    return Err(Error::PaymentLink(PaymentLinkError::InvalidPaymentLinkTokens));
+                }
+            }
+        }
+
+        // Get and increment counter
+        let counter_key = DataKey::Payment(PaymentKey::PaymentLinkCounter);
+        let link_id: u64 = env.store().get(&counter_key).unwrap_or(0) + 1;
+        env.store().set(&counter_key, &link_id);
+
+        let current_time = env.ledger().timestamp();
+        let expires_at = if expiry_seconds > 0 {
+            current_time + expiry_seconds
+        } else {
+            0
+        };
+
+        // `token` and `amount` mirror the first pair; the full list is stored separately.
+        let (token, amount) = tokens.get(0).unwrap();
+        let link = PaymentLink {
+            id: link_id,
+            merchant: merchant.clone(),
+            amount,
+            token,
+            currency,
+            usage_cap,
+            usage_count: 0,
+            expires_at,
+            metadata,
+            description,
+            status: PaymentLinkStatus::Active,
+            created_at: current_time,
+            last_used_at: None,
+        };
+
+        env.store()
+            .set(&DataKey::Payment(PaymentKey::PaymentLink(link_id)), &link);
+        env.store()
+            .set(&DataKey::Payment(PaymentKey::PaymentLinkTokens(link_id)), &tokens);
+
+        MultiTokenPaymentLinkCreated {
+            link_id,
+            merchant,
+            token_count: count,
+            usage_cap,
+        }
+        .publish(&env);
+
+        Ok(link_id)
+    }
+
     /// Uses a payment link to create a payment.
     ///
     /// # Arguments
     /// * `customer` - The customer making the payment (must authorize)
     /// * `link_id` - The payment link to use
+    /// * `token` - The token to pay in; must be one of the link's accepted tokens
+    ///   (the link's own token for a single-token link)
     ///
     /// # Returns
     /// The created payment's ID, or an error if the link is inactive, expired,
-    /// or has reached its usage cap.
-    pub fn use_payment_link(env: Env, customer: Address, link_id: u64) -> Result<u64, Error> {
+    /// has reached its usage cap, or does not accept `token`.
+    pub fn use_payment_link(
+        env: Env,
+        customer: Address,
+        link_id: u64,
+        token: Address,
+    ) -> Result<u64, Error> {
         // `customer` authorization is required by `create_payment` below;
         // requiring it here too fails with "frame is already authorized".
         Self::require_not_paused(&env, "use_payment_link")?;
@@ -4290,17 +4442,67 @@ impl PaymentContract {
             return Err(Error::Payment(PaymentError::PaymentLinkUsageCapReached));
         }
 
+        let amount = Self::link_amount_for_token(&env, &link, &token)?;
+
         // Create payment using the link details
         let payment_id = Self::create_payment(
             env.clone(),
             customer.clone(),
             link.merchant.clone(),
-            link.amount,
-            link.token.clone(),
+            amount,
+            token.clone(),
             link.currency.clone(),
             0, // no expiry on the payment itself
             link.metadata.clone(),
         )?;
+
+        // Multi-token links (#966): stats are kept per token, since amounts and
+        // units differ between tokens.
+        if env
+            .store()
+            .has(&DataKey::Payment(PaymentKey::PaymentLinkTokens(link_id)))
+        {
+            link.usage_count += 1;
+            link.last_used_at = Some(current_time);
+            env.store().set(&link_key, &link);
+
+            let stats_key =
+                DataKey::Payment(PaymentKey::PaymentLinkTokenStats(link_id, token.clone()));
+            let mut token_stats: PaymentLinkStats =
+                env.store().get(&stats_key).unwrap_or(PaymentLinkStats {
+                    link_id,
+                    usage_count: 0,
+                    total_collected: 0,
+                    unique_payers: 0,
+                    last_used_at: None,
+                });
+            token_stats.usage_count = token_stats.usage_count.saturating_add(1);
+            token_stats.total_collected = token_stats.total_collected.saturating_add(amount);
+            token_stats.last_used_at = Some(current_time);
+            let payer_key = DataKey::Payment(PaymentKey::PaymentLinkTokenPayer(
+                link_id,
+                token.clone(),
+                customer.clone(),
+            ));
+            if !env.store().has(&payer_key) {
+                env.store().set(&payer_key, &true);
+                token_stats.unique_payers = token_stats.unique_payers.saturating_add(1);
+            }
+            env.store().set(&stats_key, &token_stats);
+
+            PaymentLinkTokenUsed {
+                link_id,
+                token,
+                payment_id,
+                customer,
+                usage_count: link.usage_count,
+                total_collected: token_stats.total_collected,
+                unique_payers: token_stats.unique_payers,
+            }
+            .publish(&env);
+
+            return Ok(payment_id);
+        }
 
         // Issue #904: revenue stats, written in the same invocation as the payment.
         // Loaded before the usage increment so legacy links backfill correctly.
@@ -4418,12 +4620,95 @@ impl PaymentContract {
     /// # Returns
     /// The link's `PaymentLinkStats`, or `PaymentLinkNotFound` if the link
     /// does not exist. A link that has never been used reports zero totals.
+    ///
+    /// Fails with `MultiTokenStatsRequired` for a multi-token link; use
+    /// `get_payment_link_token_stats` instead (#966).
     pub fn get_payment_link_stats(env: Env, link_id: u64) -> Result<PaymentLinkStats, Error> {
         let link: PaymentLink = env
             .store()
             .get(&DataKey::Payment(PaymentKey::PaymentLink(link_id)))
             .ok_or(Error::Payment(PaymentError::PaymentLinkNotFound))?;
+        if Self::is_multi_token_link(&env, link_id) {
+            return Err(Error::PaymentLink(PaymentLinkError::MultiTokenStatsRequired));
+        }
         Ok(Self::load_payment_link_stats(&env, &link))
+    }
+
+    /// Returns the `(token, amount)` pairs a payment link accepts (#966).
+    /// A single-token link returns its one pair.
+    ///
+    /// # Returns
+    /// The accepted pairs, or `PaymentLinkNotFound` if the link does not exist.
+    pub fn get_payment_link_tokens(env: Env, link_id: u64) -> Result<Vec<(Address, i128)>, Error> {
+        let link: PaymentLink = env
+            .store()
+            .get(&DataKey::Payment(PaymentKey::PaymentLink(link_id)))
+            .ok_or(Error::Payment(PaymentError::PaymentLinkNotFound))?;
+        Ok(Self::link_tokens(&env, &link))
+    }
+
+    /// Returns revenue stats for one token of a payment link (#966).
+    ///
+    /// # Returns
+    /// The link's `PaymentLinkStats` for `token`, with a zeroed record if the
+    /// token has not been used yet. Fails with `PaymentLinkNotFound` if the link
+    /// does not exist, or `TokenNotAccepted` if the link does not accept `token`.
+    pub fn get_payment_link_token_stats(
+        env: Env,
+        link_id: u64,
+        token: Address,
+    ) -> Result<PaymentLinkStats, Error> {
+        let link: PaymentLink = env
+            .store()
+            .get(&DataKey::Payment(PaymentKey::PaymentLink(link_id)))
+            .ok_or(Error::Payment(PaymentError::PaymentLinkNotFound))?;
+        Self::link_amount_for_token(&env, &link, &token)?;
+        if !Self::is_multi_token_link(&env, link_id) {
+            return Ok(Self::load_payment_link_stats(&env, &link));
+        }
+        Ok(env
+            .store()
+            .get(&DataKey::Payment(PaymentKey::PaymentLinkTokenStats(
+                link_id, token,
+            )))
+            .unwrap_or(PaymentLinkStats {
+                link_id,
+                usage_count: 0,
+                total_collected: 0,
+                unique_payers: 0,
+                last_used_at: None,
+            }))
+    }
+
+    fn is_multi_token_link(env: &Env, link_id: u64) -> bool {
+        env.store()
+            .has(&DataKey::Payment(PaymentKey::PaymentLinkTokens(link_id)))
+    }
+
+    /// The `(token, amount)` pairs `link` accepts: the stored list for a
+    /// multi-token link, otherwise the link's own token and amount (#966).
+    fn link_tokens(env: &Env, link: &PaymentLink) -> Vec<(Address, i128)> {
+        env.store()
+            .get(&DataKey::Payment(PaymentKey::PaymentLinkTokens(link.id)))
+            .unwrap_or_else(|| {
+                let mut tokens = Vec::new(env);
+                tokens.push_back((link.token.clone(), link.amount));
+                tokens
+            })
+    }
+
+    /// Amount `link` charges in `token`, or `TokenNotAccepted` (#966).
+    fn link_amount_for_token(
+        env: &Env,
+        link: &PaymentLink,
+        token: &Address,
+    ) -> Result<i128, Error> {
+        for (accepted, amount) in Self::link_tokens(env, link).iter() {
+            if accepted == *token {
+                return Ok(amount);
+            }
+        }
+        Err(Error::PaymentLink(PaymentLinkError::TokenNotAccepted))
     }
 
     /// Stored stats for `link`, or a zeroed record. Links used before #904
@@ -18868,6 +19153,9 @@ mod test_analytics;
 
 #[cfg(test)]
 mod test_issues_904_905_906;
+
+#[cfg(test)]
+mod test_payment_link_tokens;
 
 #[cfg(test)]
 mod test_issues_678_679_680_681;
