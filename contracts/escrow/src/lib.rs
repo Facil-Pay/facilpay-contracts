@@ -51,6 +51,8 @@ pub enum ConfigKey {
     MerchantExposure(Address, Address),
     // Issue #882: minimum escrow amount per token
     MinEscrowAmount(Address),
+    // Issue #995: per-token amount at or above which releases need an admin co-signature.
+    LargeEscrowThreshold(Address),
 }
 
 #[derive(Clone)]
@@ -184,6 +186,8 @@ pub enum EscrowExtKey {
     // Issue #884: shared escrow note log (escrow_id, index) and per-escrow count.
     Note(u64, u64),
     NoteCount(u64),
+    // Issue #995: admin co-signature recorded for a large escrow.
+    LargeEscrowCosign(u64),
 }
 
 #[derive(Clone)]
@@ -341,6 +345,10 @@ pub enum ActionError {
     InvalidMaxFee = 348,
     // Issue #997: merchant-side escrow assignment
     MerchantAssignmentNotFound = 349,
+    // Issue #995: admin co-signature for large escrows
+    LargeEscrowCosignRequired = 350,
+    LargeEscrowAlreadyCosigned = 351,
+    LargeEscrowCosignNotRequired = 352,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -387,7 +395,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (300..=338).contains(&code) || (346..=349).contains(&code) {
+            if (300..=338).contains(&code) || (346..=352).contains(&code) {
                 return Ok(Error::Action(unsafe {
                     core::mem::transmute::<u32, ActionError>(code)
                 }));
@@ -541,6 +549,16 @@ pub struct MerchantExposureLimitUpdated {
 pub struct MinEscrowAmountUpdated {
     pub token: Address,
     pub min_amount: i128,
+    pub admin: Address,
+}
+
+// ── Issue #995: large escrow admin co-signature event ────────────────────────
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LargeEscrowCosigned {
+    pub escrow_id: u64,
+    pub token: Address,
     pub admin: Address,
 }
 
@@ -4282,6 +4300,89 @@ impl EscrowContract {
         Ok(())
     }
 
+    // ── Issue #995: admin co-signature for large escrows ─────────────────────
+
+    /// Sets the amount at or above which escrows of `token` need an admin
+    /// co-signature (`admin_cosign_release`) before any release of their funds.
+    pub fn set_large_escrow_threshold(
+        env: Env,
+        admin: Address,
+        token: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "set_large_escrow_threshold")?;
+        Self::require_multisig_admin(&env, &admin)?;
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::LargeEscrowThreshold(token)),
+            &amount,
+        );
+        Ok(())
+    }
+
+    /// Records a multisig admin's co-signature on a large escrow, enabling its release.
+    /// Disputes and refunds do not require this co-signature.
+    pub fn admin_cosign_release(env: Env, admin: Address, escrow_id: u64) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "admin_cosign_release")?;
+        Self::require_multisig_admin(&env, &admin)?;
+
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+        {
+            return Err(Error::Escrow(EscrowError::NotFound));
+        }
+        let escrow = EscrowContract::get_escrow(&env, escrow_id);
+        if escrow.status != EscrowStatus::Locked {
+            return Err(Error::Escrow(EscrowError::InvalidStatus));
+        }
+        if !Self::is_large_escrow(&env, &escrow) {
+            return Err(Error::Action(ActionError::LargeEscrowCosignNotRequired));
+        }
+
+        let key = DataKey::EscrowExt(EscrowExtKey::LargeEscrowCosign(escrow_id));
+        if env.storage().instance().has(&key) {
+            return Err(Error::Action(ActionError::LargeEscrowAlreadyCosigned));
+        }
+        env.storage().instance().set(&key, &true);
+
+        LargeEscrowCosigned {
+            escrow_id,
+            token: escrow.token,
+            admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    fn is_large_escrow(env: &Env, escrow: &Escrow) -> bool {
+        env.storage()
+            .instance()
+            .get::<DataKey, i128>(&DataKey::Config(ConfigKey::LargeEscrowThreshold(
+                escrow.token.clone(),
+            )))
+            .is_some_and(|threshold| escrow.amount >= threshold)
+    }
+
+    fn require_large_escrow_cosigned(
+        env: &Env,
+        escrow_id: u64,
+        escrow: &Escrow,
+    ) -> Result<(), Error> {
+        if !Self::is_large_escrow(env, escrow) {
+            return Ok(());
+        }
+        let key = DataKey::EscrowExt(EscrowExtKey::LargeEscrowCosign(escrow_id));
+        if !env.storage().instance().has(&key) {
+            return Err(Error::Action(ActionError::LargeEscrowCosignRequired));
+        }
+        Ok(())
+    }
+
     // ── Issue #880: bounded escrow status history ────────────────────────────
 
     /// Returns status transitions in chronological order (empty for unknown ids).
@@ -5549,6 +5650,7 @@ impl EscrowContract {
         }
 
         let mut escrow = EscrowContract::get_escrow(&env, escrow_id);
+        Self::require_large_escrow_cosigned(&env, escrow_id, &escrow)?;
         if escrow.status == EscrowStatus::Locked {
             let old_status = escrow.status.clone();
             escrow.status = EscrowStatus::Released;
@@ -5748,6 +5850,7 @@ impl EscrowContract {
         if escrow.status != EscrowStatus::Locked {
             return Err(Error::Escrow(EscrowError::InvalidStatus));
         }
+        Self::require_large_escrow_cosigned(&env, escrow_id, &escrow)?;
 
         let remaining = escrow.amount.saturating_sub(escrow.released_amount);
         if amount <= 0 || amount > remaining {
@@ -9292,6 +9395,7 @@ impl EscrowContract {
         }
 
         let escrow = EscrowContract::get_escrow(&env, escrow_id);
+        Self::require_large_escrow_cosigned(&env, escrow_id, &escrow)?;
 
         let mut vesting_schedule = env
             .storage()
@@ -9461,6 +9565,7 @@ impl EscrowContract {
             .instance()
             .get(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
             .ok_or(Error::Escrow(EscrowError::NotFound))?;
+        Self::require_large_escrow_cosigned(&env, escrow_id, &escrow)?;
 
         let mut found = false;
         let mut release_amount: i128 = 0;
@@ -15391,6 +15496,7 @@ impl EscrowContract {
         Self::require_not_paused(&env, "release_sub_account")?;
 
         let escrow = EscrowContract::get_escrow(&env, escrow_id);
+        Self::require_large_escrow_cosigned(&env, escrow_id, &escrow)?;
 
         let mut sub: EscrowSubAccount = env
             .storage()
@@ -17138,6 +17244,7 @@ mod verification_test;
 // #[cfg(test)]
 // mod beneficiary_transfer_test;
 mod merchant_assignment_test;
+mod large_escrow_cosign_test;
 //
 // #[cfg(test)]
 // mod multi_party_dispute_test;

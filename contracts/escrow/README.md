@@ -1318,6 +1318,33 @@ The merchant side of an escrow can be assigned to a new merchant (for example wh
 | --- | --- | --- | --- |
 | `BeneficiaryTransferred` | `beneficiary_transferred` | `escrow_id`, `old_merchant`, `new_merchant` | `accept_merchant_assignment` succeeds |
 
+## Large Escrow Admin Co-Signature (issue #995)
+
+Escrows at or above a per-token threshold cannot be released until a multisig admin co-signs them. This limits the damage a compromised party key can do on very large escrows.
+
+| Function | Parameters | Returns | Who may call | Required state |
+| --- | --- | --- | --- | --- |
+| `set_large_escrow_threshold` | `env: Env`, `admin: Address`, `token: Address`, `amount: i128` | `Result<(), Error>` | Multisig admin (`admin.require_auth()`) | None |
+| `admin_cosign_release` | `env: Env`, `admin: Address`, `escrow_id: u64` | `Result<(), Error>` | Multisig admin (`admin.require_auth()`) | Escrow is `Locked` and its `amount >= threshold` for its token |
+
+- An escrow is **large** when `escrow.amount >= threshold` for `escrow.token`. No threshold set means no escrow is large.
+- Large escrows need a co-signature before any release of their funds: `release_escrow`, `batch_release_escrows`, delegate releases, timelocked `ForceRelease`, `release_partial`, `release_milestone`, `release_vested_amount`, and `release_sub_account`. A co-signature is recorded once per escrow and is not consumed by a release, so later partial releases of the same escrow do not need a new one.
+- Disputes (`dispute_escrow`, dispute resolution) and refunds (`refund_escrow`, `refund_hashlock_escrow`, `cancel_within_cooling_off`) are **not** blocked by the co-signature.
+- Changing the threshold affects only subsequent release checks; it does not revoke existing co-signatures.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::NotAnAdmin` | `101` | `set_large_escrow_threshold` or `admin_cosign_release`: caller is not a multisig admin |
+| `EscrowError::NotFound` | `200` | `admin_cosign_release`: escrow does not exist |
+| `EscrowError::InvalidStatus` | `201` | `admin_cosign_release`: escrow is not `Locked` |
+| `ActionError::LargeEscrowCosignNotRequired` | `352` | `admin_cosign_release`: escrow is below the threshold or no threshold is set |
+| `ActionError::LargeEscrowAlreadyCosigned` | `351` | `admin_cosign_release`: escrow already has a co-signature |
+| `ActionError::LargeEscrowCosignRequired` | `350` | A release of a large escrow was attempted before `admin_cosign_release` |
+
+| Event | Topic | Payload fields | Fires when |
+| --- | --- | --- | --- |
+| `LargeEscrowCosigned` | `large_escrow_cosigned` | `escrow_id`, `token`, `admin` | `admin_cosign_release` succeeds |
+
 ## Multi-Party and Multi-Token Escrows
 
 Two escrow variants exist alongside the standard single-customer/single-merchant/single-token `Escrow`: a **multi-party** escrow that splits one token's payout across several participants once a weighted quorum approves, and a **multi-token** escrow that locks several different tokens under one agreement for a single customer/merchant pair.

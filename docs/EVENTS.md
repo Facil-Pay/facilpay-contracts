@@ -137,6 +137,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `MerchantEscrowCreationPaused` | `merchant_escrow_creation_paused` | `merchant: Address`<br>`paused_by: Address`<br>`reason: String` | `pause_merchant_escrow_creation` |
 | `MerchantEscrowCreationUnpaused` | `merchant_escrow_unpaused` **(explicit)** | `merchant: Address`<br>`unpaused_by: Address` | `unpause_merchant_escrow_creation` |
 | `MerchantExposureLimitUpdated` | `merchant_exposure_limit_updated` | `merchant: Address`<br>`token: Address`<br>`limit: i128`<br>`admin: Address` | `set_merchant_exposure_limit` |
+| `LargeEscrowCosigned` | `large_escrow_cosigned` | `escrow_id: u64`<br>`token: Address`<br>`admin: Address` | `admin_cosign_release` |
 | `MilestoneAmendmentAccepted` | `milestone_amendment_accepted` | `escrow_id: u64`<br>`milestone_id: u64`<br>`accepted_by: Address`<br>`new_amount: i128`<br>`new_deadline: Option<u64>`<br>`accepted_at: u64` | `accept_milestone_amendment` |
 | `MilestoneAmendmentProposed` | `milestone_amendment_proposed` | `escrow_id: u64`<br>`milestone_id: u64`<br>`proposed_by: Address`<br>`new_amount: i128`<br>`new_deadline: Option<u64>`<br>`proposed_at: u64` | `propose_milestone_amendment` |
 | `MilestoneAmendmentRejected` | `milestone_amendment_rejected` | `escrow_id: u64`<br>`milestone_id: u64`<br>`rejected_by: Address`<br>`rejected_at: u64` | `reject_milestone_amendment` |
