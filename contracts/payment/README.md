@@ -103,6 +103,7 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 | Function | Parameters | Returns | Must authorize |
 | --- | --- | --- | --- |
 | `create_payment_request` | `merchant: Address`, `amount: i128`, `token: Address`, `currency: Currency`, `expires_at: u64`, `metadata: String`, `customer: Option<Address>` | `Result<u64, Error>` — the new `request_id` | `merchant` |
+| `create_payment_requests_batch` | `merchant: Address`, `requests: Vec<PaymentRequestInput>` | `Result<Vec<u64>, Error>` — the new `request_id`s, in the order of `requests` | `merchant` |
 | `pay_payment_request` | `customer: Address`, `request_id: u64` | `Result<u64, Error>` — the created `payment_id` | `customer` |
 | `cancel_payment_request` | `merchant: Address`, `request_id: u64` | `Result<(), Error>` | `merchant` (must be the request's merchant) |
 | `get_payment_request` | `request_id: u64` | `Result<PaymentRequest, Error>` | — |
@@ -111,6 +112,7 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 | `get_open_request_count` | `merchant: Address`, `customer: Address` | `u32` — open requests `merchant` has issued to `customer` | — |
 
 - **Creating.** `amount` must be `> 0`; the token, currency and metadata are validated exactly as in `create_payment`. `expires_at` is an absolute ledger timestamp after which the request can no longer be paid; `0` means it never expires. Pass `customer: Some(address)` to restrict the request to one payer, or `None` to let anyone pay it. Request ids start at `1`.
+- **Batch creating (Issue #970).** `create_payment_requests_batch(merchant, requests)` issues 1 to 50 requests in one transaction. Each `PaymentRequestInput` has the fields `amount`, `token`, `currency`, `expires_at`, `metadata` and `customer`, validated exactly as in `create_payment_request`. The batch is atomic: every entry and the open request cap are checked before anything is stored, so one invalid entry rejects the whole batch. The cap is enforced per customer across the batch, so entries count against each other. Batch creation honours the `create_payment_request` function pause.
 - **Paying.** The request must be `Open`, not expired (`now < expires_at`), and — if restricted — paid by the named customer. The contract then runs the same logic as `create_payment(customer, merchant, amount, token, currency, 0, metadata)`: all `create_payment` checks (token allowlist, flagged addresses, rate and spend limits, merchant pause) apply, and the merchant's default payment expiry is used. As with `create_payment`, no tokens move at this point; the customer's approved allowance is drawn when the payment is completed. The request becomes `Paid` and records the `payment_id`, so it can be paid exactly once.
 - **Cancelling.** Only the issuing merchant can cancel, and only while the request is `Open` (an expired but unpaid request can still be cancelled).
 - **Open request cap (Issue #903).** The admin can cap how many open requests a merchant may have outstanding for one customer with `set_max_open_requests(admin, n)`; `0` (the default) means no cap. A request counts as open while it is unpaid, uncancelled and unexpired, so paying it, cancelling it, or letting it pass `expires_at` frees its slot. Only requests restricted to a customer (`customer: Some(address)`) are counted; open requests (`customer: None`) are not. Once the merchant has `n` open requests for the customer, `create_payment_request` fails with `OpenRequestLimitReached`. Lowering the cap does not affect requests that already exist; it only blocks new ones until the count drops below the cap.
@@ -124,7 +126,8 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 | `BasicError::MetadataTooLarge` | `101` | `create_payment_request`: metadata exceeds 512 bytes |
 | `BasicError::InvalidCurrency` | `103` | `create_payment_request`: unsupported currency |
 | `BasicError::ContractPaused` / `FunctionPaused` | `116` / `117` | The contract or the relevant function is paused |
-| `BasicError::InvalidAmount` | `121` | `create_payment_request`: `amount <= 0` |
+| `BasicError::InvalidAmount` | `121` | `create_payment_request`, `create_payment_requests_batch`: `amount <= 0` |
+| `BasicError::InvalidBatchSize` | `104` | `create_payment_requests_batch`: the batch is empty or has more than 50 entries |
 | `PaymentError::TokenNotAllowed` | `224` | The token is not on the allowlist |
 | `PaymentError::RequestNotFound` | `235` | No request with this id |
 | `PaymentError::RequestAlreadyPaid` | `236` | `pay_payment_request` / `cancel_payment_request`: the request was already paid |
@@ -132,11 +135,11 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 | `PaymentError::RequestExpired` | `238` | `create_payment_request`: `expires_at` is non-zero and not in the future. `pay_payment_request`: the request has expired |
 | `PaymentError::RequestCustomerMismatch` | `239` | `pay_payment_request`: the request is restricted to a different customer |
 | `SubscriptionError::MerchantPaused` | `317` | The merchant is paused |
-| `FeatureExtError::OpenRequestLimitReached` | `550` | `create_payment_request`: the merchant already has `get_max_open_requests()` open requests for this customer |
+| `FeatureExtError::OpenRequestLimitReached` | `550` | `create_payment_request`, `create_payment_requests_batch`: the merchant already has `get_max_open_requests()` open requests for this customer (counting earlier entries in the same batch) |
 
 `pay_payment_request` can also return any error `create_payment` returns (for example `AddressFlagged`, `RateLimitExceeded`, `SpendLimitExceeded`).
 
-Emits `PaymentRequestCreated`, `PaymentRequestPaid` (after the payment's own `PaymentCreated`), `PaymentRequestCancelled`, and `MaxOpenRequestsSet` (`max_open_requests`, `set_by`) from `set_max_open_requests`.
+Emits `PaymentRequestCreated` (once per request, including each request from `create_payment_requests_batch`), `PaymentRequestPaid` (after the payment's own `PaymentCreated`), `PaymentRequestCancelled`, and `MaxOpenRequestsSet` (`max_open_requests`, `set_by`) from `set_max_open_requests`.
 
 ### Payment Links
 

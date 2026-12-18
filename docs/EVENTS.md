@@ -277,7 +277,7 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `PaymentRefundSynced` | `payment_refund_synced` | `payment_id: u64`<br>`refund_id: u64`<br>`amount: i128`<br>`refunded_amount: i128`<br>`status: PaymentStatus` | `record_refund` |
 | `PaymentRefunded` | `payment_refunded` | `payment_id: u64`<br>`customer: Address`<br>`payer: Address`<br>`amount: i128` | `partial_refund`, `refund_completed_payment`, `do_refund_payment` (internal, used by `execute_action`, `refund_payment`) |
 | `PaymentRequestCancelled` | `payment_request_cancelled` | `request_id: u64`<br>`merchant: Address` | `cancel_payment_request` |
-| `PaymentRequestCreated` | `payment_request_created` | `request_id: u64`<br>`merchant: Address`<br>`customer: Option<Address>`<br>`amount: i128`<br>`token: Address`<br>`expires_at: u64` | `create_payment_request` |
+| `PaymentRequestCreated` | `payment_request_created` | `request_id: u64`<br>`merchant: Address`<br>`customer: Option<Address>`<br>`amount: i128`<br>`token: Address`<br>`expires_at: u64` | `create_payment_request`, `create_payment_requests_batch` (one per request) |
 | `PaymentRequestPaid` | `payment_request_paid` | `request_id: u64`<br>`payment_id: u64`<br>`customer: Address` | `pay_payment_request`, `do_pay_payment_request_partial` (internal, used by `pay_payment_request`, `pay_payment_request_partial`) |
 | `PaymentRequestPartialRefunded` | `payment_request_partial_refunded` | `request_id: u64`<br>`payer: Address`<br>`amount: i128` | `cancel_payment_request` |
 | `PaymentRequestPartialSet` | `payment_request_partial_set` | `request_id: u64`<br>`merchant: Address`<br>`allow_partial: bool` | `set_payment_request_partial` |

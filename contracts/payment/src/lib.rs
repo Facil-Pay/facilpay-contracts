@@ -2110,6 +2110,19 @@ pub struct PaymentRequest {
     pub payment_id: Option<u64>,
 }
 
+/// One entry of `create_payment_requests_batch` (#970), with the same meaning as
+/// the matching arguments of `create_payment_request`.
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct PaymentRequestInput {
+    pub amount: i128,
+    pub token: Address,
+    pub currency: Currency,
+    pub expires_at: u64,
+    pub metadata: String,
+    pub customer: Option<Address>,
+}
+
 /// Status of a reusable payment link.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
@@ -3676,78 +3689,49 @@ impl PaymentContract {
         customer: Option<Address>,
     ) -> Result<u64, Error> {
         Self::require_not_paused(&env, "create_payment_request")?;
-        Self::require_merchant_not_paused(&env, &merchant)?;
-        Self::require_registered_merchant(&env, &merchant)?;
-        merchant.require_auth();
-
-        if amount <= 0 {
-            return Err(Error::Basic(BasicError::InvalidAmount));
-        }
-        if !PaymentContract::is_token_allowed(&env, &token) {
-            return Err(Error::Payment(PaymentError::TokenNotAllowed));
-        }
-        if !PaymentContract::is_valid_currency(&currency) {
-            return Err(Error::Basic(BasicError::InvalidCurrency));
-        }
-        if metadata.len() > MAX_METADATA_SIZE {
-            return Err(Error::Basic(BasicError::MetadataTooLarge));
-        }
-        let now = env.ledger().timestamp();
-        if expires_at != 0 && expires_at <= now {
-            return Err(Error::Payment(PaymentError::RequestExpired));
-        }
-
-        // Issue #903: cap open requests per (merchant, customer).
-        let mut open_requests = Vec::new(&env);
-        if let Some(c) = &customer {
-            open_requests = Self::live_open_requests(&env, &merchant, c);
-            let max_open = Self::get_max_open_requests(env.clone());
-            if max_open > 0 && open_requests.len() >= max_open {
-                return Err(Error::FeatureExt(FeatureExtError::OpenRequestLimitReached));
-            }
-        }
-
-        let request_id = env
-            .store()
-            .get::<u64>(&DataKey::Payment(PaymentKey::RequestCounter))
-            .unwrap_or(0)
-            + 1;
-        let request = PaymentRequest {
-            id: request_id,
-            merchant: merchant.clone(),
-            customer: customer.clone(),
+        let mut requests = Vec::new(&env);
+        requests.push_back(PaymentRequestInput {
             amount,
-            token: token.clone(),
+            token,
             currency,
             expires_at,
             metadata,
-            status: PaymentRequestStatus::Open,
-            created_at: now,
-            payment_id: None,
-        };
-        env.store()
-            .set(&DataKey::Payment(PaymentKey::Request(request_id)), &request);
-        env.store()
-            .set(&DataKey::Payment(PaymentKey::RequestCounter), &request_id);
-        if let Some(c) = &customer {
-            open_requests.push_back(request_id);
-            env.store().set(
-                &DataKey::Payment(PaymentKey::OpenRequests(merchant.clone(), c.clone())),
-                &open_requests,
-            );
-        }
-
-        (PaymentRequestCreated {
-            request_id,
-            merchant,
             customer,
-            amount,
-            token,
-            expires_at,
-        })
-        .publish(&env);
+        });
+        let request_ids = Self::store_payment_requests(&env, merchant, requests)?;
+        Ok(request_ids.get(0).unwrap())
+    }
 
-        Ok(request_id)
+    /// Issues several payment requests for `merchant` in one transaction (#970).
+    ///
+    /// The batch is atomic: every entry is validated, and the open request cap
+    /// (`set_max_open_requests`) is checked per customer across the whole batch,
+    /// before anything is stored. If any entry fails, no request is created.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant issuing the requests (must authorize)
+    /// * `requests` - 1 to 50 entries, each validated exactly as `create_payment_request`
+    ///   validates its arguments
+    ///
+    /// # Returns
+    /// `Ok(request_ids)` in the same order as `requests`. Ids are assigned sequentially.
+    ///
+    /// # Errors
+    /// - `InvalidBatchSize` if the batch is empty or has more than 50 entries
+    /// - Any error `create_payment_request` returns for an entry (for example
+    ///   `InvalidAmount`, `TokenNotAllowed`, `RequestExpired`)
+    /// - `OpenRequestLimitReached` if the batch would take a customer past the cap
+    ///
+    /// # Events
+    /// Emits `PaymentRequestCreated` for each request, in order.
+    pub fn create_payment_requests_batch(
+        env: Env,
+        merchant: Address,
+        requests: Vec<PaymentRequestInput>,
+    ) -> Result<Vec<u64>, Error> {
+        Self::require_not_paused(&env, "create_payment_request")?;
+        PaymentContract::validate_batch_size(requests.len())?;
+        Self::store_payment_requests(&env, merchant, requests)
     }
 
     /// Pays an open payment request, creating a normal payment on its terms (#662).
@@ -14139,6 +14123,102 @@ impl PaymentContract {
             }
         }
         live
+    }
+
+    /// Validates and stores `requests` as open payment requests of `merchant` (#662,
+    /// #903, #970). Nothing is written until every entry and the per-customer open
+    /// request cap have been checked, so a failing batch leaves no trace.
+    fn store_payment_requests(
+        env: &Env,
+        merchant: Address,
+        requests: Vec<PaymentRequestInput>,
+    ) -> Result<Vec<u64>, Error> {
+        Self::require_merchant_not_paused(env, &merchant)?;
+        Self::require_registered_merchant(env, &merchant)?;
+        merchant.require_auth();
+
+        let now = env.ledger().timestamp();
+        let max_open = Self::get_max_open_requests(env.clone());
+        // Open requests per customer, counting entries earlier in this batch.
+        let mut projected_open: Map<Address, u32> = Map::new(env);
+        for input in requests.iter() {
+            if input.amount <= 0 {
+                return Err(Error::Basic(BasicError::InvalidAmount));
+            }
+            if !PaymentContract::is_token_allowed(env, &input.token) {
+                return Err(Error::Payment(PaymentError::TokenNotAllowed));
+            }
+            if !PaymentContract::is_valid_currency(&input.currency) {
+                return Err(Error::Basic(BasicError::InvalidCurrency));
+            }
+            if input.metadata.len() > MAX_METADATA_SIZE {
+                return Err(Error::Basic(BasicError::MetadataTooLarge));
+            }
+            if input.expires_at != 0 && input.expires_at <= now {
+                return Err(Error::Payment(PaymentError::RequestExpired));
+            }
+
+            // Issue #903: cap open requests per (merchant, customer).
+            if let Some(c) = &input.customer {
+                let open = match projected_open.get(c.clone()) {
+                    Some(count) => count,
+                    None => Self::live_open_requests(env, &merchant, c).len(),
+                };
+                if max_open > 0 && open >= max_open {
+                    return Err(Error::FeatureExt(FeatureExtError::OpenRequestLimitReached));
+                }
+                projected_open.set(c.clone(), open + 1);
+            }
+        }
+
+        let mut request_counter: u64 = env
+            .store()
+            .get::<u64>(&DataKey::Payment(PaymentKey::RequestCounter))
+            .unwrap_or(0);
+        let mut request_ids = Vec::new(env);
+        for input in requests.iter() {
+            request_counter += 1;
+            let request_id = request_counter;
+            let request = PaymentRequest {
+                id: request_id,
+                merchant: merchant.clone(),
+                customer: input.customer.clone(),
+                amount: input.amount,
+                token: input.token.clone(),
+                currency: input.currency.clone(),
+                expires_at: input.expires_at,
+                metadata: input.metadata.clone(),
+                status: PaymentRequestStatus::Open,
+                created_at: now,
+                payment_id: None,
+            };
+            env.store()
+                .set(&DataKey::Payment(PaymentKey::Request(request_id)), &request);
+            env.store()
+                .set(&DataKey::Payment(PaymentKey::RequestCounter), &request_id);
+            if let Some(c) = &input.customer {
+                let mut open_requests = Self::live_open_requests(env, &merchant, c);
+                open_requests.push_back(request_id);
+                env.store().set(
+                    &DataKey::Payment(PaymentKey::OpenRequests(merchant.clone(), c.clone())),
+                    &open_requests,
+                );
+            }
+
+            (PaymentRequestCreated {
+                request_id,
+                merchant: merchant.clone(),
+                customer: input.customer.clone(),
+                amount: input.amount,
+                token: input.token.clone(),
+                expires_at: input.expires_at,
+            })
+            .publish(env);
+
+            request_ids.push_back(request_id);
+        }
+
+        Ok(request_ids)
     }
 
     /// Removes a paid or cancelled request from its (merchant, customer) open
