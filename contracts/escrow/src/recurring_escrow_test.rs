@@ -226,3 +226,98 @@ fn get_recurring_escrow_schedule_unknown_returns_none() {
     let s = setup();
     assert!(s.client.get_recurring_escrow_schedule(&999u64).is_none());
 }
+
+#[test]
+fn paused_schedule_cannot_be_triggered() {
+    let s = setup();
+    let template_id = create_template(&s);
+    let schedule_id =
+        s.client
+            .create_recurring_escrow_schedule(&s.customer, &template_id, &1000_u64, &2u32);
+
+    s.client
+        .pause_recurring_escrow_schedule(&s.customer, &schedule_id);
+
+    let schedule = s
+        .client
+        .get_recurring_escrow_schedule(&schedule_id)
+        .unwrap();
+    assert!(schedule.paused_at.is_some());
+
+    s.env.ledger().with_mut(|l| l.timestamp += 1000);
+    let result = s.client.try_trigger_next_recurring_escrow(&schedule_id);
+    assert_eq!(
+        result,
+        Err(Ok(Error::Escrow(EscrowError::RecurringSchedulePaused)))
+    );
+}
+
+#[test]
+fn resume_moves_next_due_by_paused_duration() {
+    let s = setup();
+    let template_id = create_template(&s);
+    let schedule_id =
+        s.client
+            .create_recurring_escrow_schedule(&s.customer, &template_id, &1000_u64, &2u32);
+    let original_due = s
+        .client
+        .get_recurring_escrow_schedule(&schedule_id)
+        .unwrap()
+        .next_due_at;
+
+    s.env.ledger().with_mut(|l| l.timestamp += 300);
+    s.client
+        .pause_recurring_escrow_schedule(&s.customer, &schedule_id);
+
+    s.env.ledger().with_mut(|l| l.timestamp += 5000);
+    s.client
+        .resume_recurring_escrow_schedule(&s.customer, &schedule_id);
+
+    let schedule = s
+        .client
+        .get_recurring_escrow_schedule(&schedule_id)
+        .unwrap();
+    assert_eq!(schedule.paused_at, None);
+    assert_eq!(schedule.next_due_at, original_due + 5000);
+
+    // Not due at the original time, since the pause pushed it back.
+    s.env.ledger().with_mut(|l| l.timestamp = original_due);
+    assert_eq!(
+        s.client.try_trigger_next_recurring_escrow(&schedule_id),
+        Err(Ok(Error::Action(ActionError::NotReady)))
+    );
+}
+
+#[test]
+fn pause_and_resume_validate_state_and_owner() {
+    let s = setup();
+    let template_id = create_template(&s);
+    let schedule_id =
+        s.client
+            .create_recurring_escrow_schedule(&s.customer, &template_id, &1000_u64, &2u32);
+    let stranger = Address::generate(&s.env);
+
+    assert_eq!(
+        s.client
+            .try_resume_recurring_escrow_schedule(&s.customer, &schedule_id),
+        Err(Ok(Error::Escrow(EscrowError::RecurringScheduleNotPaused)))
+    );
+    assert_eq!(
+        s.client
+            .try_pause_recurring_escrow_schedule(&stranger, &schedule_id),
+        Err(Ok(Error::Basic(BasicError::Unauthorized)))
+    );
+
+    s.client
+        .pause_recurring_escrow_schedule(&s.customer, &schedule_id);
+    assert_eq!(
+        s.client
+            .try_pause_recurring_escrow_schedule(&s.customer, &schedule_id),
+        Err(Ok(Error::Escrow(EscrowError::RecurringSchedulePaused)))
+    );
+    assert_eq!(
+        s.client
+            .try_resume_recurring_escrow_schedule(&stranger, &schedule_id),
+        Err(Ok(Error::Basic(BasicError::Unauthorized)))
+    );
+}

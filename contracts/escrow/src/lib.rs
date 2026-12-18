@@ -278,6 +278,9 @@ pub enum EscrowError {
     AmountBelowMinimum = 345,
     // Issue #986: template updates
     InvalidTemplateParams = 349,
+    // Issue #985: pause and resume recurring escrow schedules
+    RecurringSchedulePaused = 350,
+    RecurringScheduleNotPaused = 351,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -629,6 +632,8 @@ pub struct RecurringEscrowSchedule {
     pub created_count: u32,
     pub next_due_at: u64,
     pub active: bool,
+    /// Ledger timestamp at which the schedule was paused, or `None` if it is not paused.
+    pub paused_at: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -1053,6 +1058,21 @@ pub struct RecurringEscrowTriggered {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecurringEscrowScheduleCancelled {
     pub schedule_id: u64,
+}
+
+#[contractevent(topics = ["recurring_escrow_paused"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecurringEscrowSchedulePaused {
+    pub schedule_id: u64,
+    pub paused_at: u64,
+}
+
+#[contractevent(topics = ["recurring_escrow_resumed"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecurringEscrowScheduleResumed {
+    pub schedule_id: u64,
+    pub paused_duration: u64,
+    pub next_due_at: u64,
 }
 
 /// Event emitted when an escrow is renewed
@@ -14560,6 +14580,7 @@ impl EscrowContract {
             created_count: 0,
             next_due_at,
             active: true,
+            paused_at: None,
         };
 
         env.storage().instance().set(
@@ -14619,6 +14640,9 @@ impl EscrowContract {
 
         if !schedule.active {
             return Err(Error::Escrow(EscrowError::RecurringScheduleInactive));
+        }
+        if schedule.paused_at.is_some() {
+            return Err(Error::Escrow(EscrowError::RecurringSchedulePaused));
         }
         if schedule.created_count >= schedule.total_count {
             return Err(Error::Escrow(EscrowError::RecurringScheduleComplete));
@@ -14712,6 +14736,121 @@ impl EscrowContract {
         );
 
         RecurringEscrowScheduleCancelled { schedule_id }.publish(&env);
+
+        Ok(())
+    }
+
+    /// Pauses a recurring escrow schedule (#985).
+    ///
+    /// While paused, `trigger_next_recurring_escrow` is rejected. The schedule
+    /// can be resumed with `resume_recurring_escrow_schedule`.
+    ///
+    /// # Arguments
+    /// * `customer` - Must match the schedule's customer and authorize.
+    /// * `schedule_id` - The schedule to pause.
+    ///
+    /// # Errors
+    /// Returns `RecurringScheduleNotFound` if the schedule does not exist.
+    /// Returns `Unauthorized` if `customer` does not match the schedule's customer.
+    /// Returns `RecurringScheduleInactive` if the schedule was cancelled.
+    /// Returns `RecurringSchedulePaused` if the schedule is already paused.
+    ///
+    /// # Events
+    /// Emits `RecurringEscrowSchedulePaused`.
+    pub fn pause_recurring_escrow_schedule(
+        env: Env,
+        customer: Address,
+        schedule_id: u64,
+    ) -> Result<(), Error> {
+        customer.require_auth();
+
+        let mut schedule: RecurringEscrowSchedule = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::RecurringSchedule(schedule_id)))
+            .ok_or(Error::Escrow(EscrowError::RecurringScheduleNotFound))?;
+
+        if schedule.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if !schedule.active {
+            return Err(Error::Escrow(EscrowError::RecurringScheduleInactive));
+        }
+        if schedule.paused_at.is_some() {
+            return Err(Error::Escrow(EscrowError::RecurringSchedulePaused));
+        }
+
+        let paused_at = env.ledger().timestamp();
+        schedule.paused_at = Some(paused_at);
+        env.storage().instance().set(
+            &DataKey::Escrow(EscrowKey::RecurringSchedule(schedule_id)),
+            &schedule,
+        );
+
+        RecurringEscrowSchedulePaused {
+            schedule_id,
+            paused_at,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Resumes a paused recurring escrow schedule (#985).
+    ///
+    /// `next_due_at` is moved forward by the time the schedule spent paused, so
+    /// the pause does not make the next escrow due sooner or later than the
+    /// remaining interval allowed.
+    ///
+    /// # Arguments
+    /// * `customer` - Must match the schedule's customer and authorize.
+    /// * `schedule_id` - The schedule to resume.
+    ///
+    /// # Errors
+    /// Returns `RecurringScheduleNotFound` if the schedule does not exist.
+    /// Returns `Unauthorized` if `customer` does not match the schedule's customer.
+    /// Returns `RecurringScheduleInactive` if the schedule was cancelled.
+    /// Returns `RecurringScheduleNotPaused` if the schedule is not paused.
+    ///
+    /// # Events
+    /// Emits `RecurringEscrowScheduleResumed`.
+    pub fn resume_recurring_escrow_schedule(
+        env: Env,
+        customer: Address,
+        schedule_id: u64,
+    ) -> Result<(), Error> {
+        customer.require_auth();
+
+        let mut schedule: RecurringEscrowSchedule = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::RecurringSchedule(schedule_id)))
+            .ok_or(Error::Escrow(EscrowError::RecurringScheduleNotFound))?;
+
+        if schedule.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if !schedule.active {
+            return Err(Error::Escrow(EscrowError::RecurringScheduleInactive));
+        }
+        let paused_at = schedule
+            .paused_at
+            .ok_or(Error::Escrow(EscrowError::RecurringScheduleNotPaused))?;
+
+        let paused_duration = env.ledger().timestamp().saturating_sub(paused_at);
+        schedule.next_due_at += paused_duration;
+        schedule.paused_at = None;
+        env.storage().instance().set(
+            &DataKey::Escrow(EscrowKey::RecurringSchedule(schedule_id)),
+            &schedule,
+        );
+
+        RecurringEscrowScheduleResumed {
+            schedule_id,
+            paused_duration,
+            next_due_at: schedule.next_due_at,
+        }
+        .publish(&env);
 
         Ok(())
     }

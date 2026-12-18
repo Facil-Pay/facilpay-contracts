@@ -770,7 +770,7 @@ create_recurring_escrow_schedule(customer, template_id, interval, count) -> sche
 - `customer` must authorize; they fund every escrow the schedule goes on to create.
 - `template_id` must reference an existing, active template (`EscrowError::TemplateNotFound` / `TemplateInactive` otherwise).
 - `interval` (seconds between escrows) and `count` (total number of escrows the schedule will create) must both be non-zero (`EscrowError::InvalidRecurringScheduleParams` otherwise).
-- Stores a `RecurringEscrowSchedule { schedule_id, customer, template_id, interval, total_count, created_count: 0, next_due_at, active: true }` with `next_due_at = now + interval` — the schedule governs escrows *after* this call, it does not create one itself.
+- Stores a `RecurringEscrowSchedule { schedule_id, customer, template_id, interval, total_count, created_count: 0, next_due_at, active: true, paused_at: None }` with `next_due_at = now + interval` — the schedule governs escrows *after* this call, it does not create one itself.
 - Emits `RecurringEscrowScheduleCreated { schedule_id, customer, template_id, next_due_at }` (topic `recurring_escrow_created`).
 
 ### Triggering the next escrow
@@ -783,6 +783,7 @@ Permissionless — anyone may call this once the next escrow is due; the custome
 
 - `EscrowError::RecurringScheduleNotFound` — no schedule with this id.
 - `EscrowError::RecurringScheduleInactive` — the schedule was cancelled via `cancel_recurring_escrow_schedule`.
+- `EscrowError::RecurringSchedulePaused` (`350`) — the schedule is paused via `pause_recurring_escrow_schedule`; resume it first.
 - `EscrowError::RecurringScheduleComplete` — `created_count` already reached `total_count`.
 - `EscrowError::TemplateNotFound` / `TemplateInactive` — the underlying template has since been removed or deactivated. This is re-checked fresh on every call rather than cached on the schedule (returning an error rolls back any storage writes made during the call, so a flag can't be persisted on this path) — since there is no way to reactivate a template once deactivated, re-checking it has the same effect: the schedule is permanently stopped from here on.
 - `ActionError::NotReady` — called before `next_due_at`.
@@ -798,6 +799,32 @@ cancel_recurring_escrow_schedule(customer, schedule_id) -> ()
 - `EscrowError::RecurringScheduleNotFound` if the schedule does not exist.
 - Marks the schedule inactive; a subsequent `trigger_next_recurring_escrow` call fails with `RecurringScheduleInactive`. Calling it again on an already-inactive schedule succeeds as a no-op.
 - Emits `RecurringEscrowScheduleCancelled { schedule_id }` (topic `recurring_escrow_cancelled`).
+
+### Pausing a schedule
+
+```
+pause_recurring_escrow_schedule(customer, schedule_id) -> ()
+```
+
+- `customer` must authorize and must match the schedule's `customer` (`BasicError::Unauthorized` otherwise).
+- `EscrowError::RecurringScheduleNotFound` if the schedule does not exist.
+- `EscrowError::RecurringScheduleInactive` if the schedule was cancelled.
+- `EscrowError::RecurringSchedulePaused` (`350`) if the schedule is already paused.
+- Sets `paused_at` to the current ledger timestamp. While paused, `trigger_next_recurring_escrow` fails with `RecurringSchedulePaused`.
+- Emits `RecurringEscrowSchedulePaused { schedule_id, paused_at }` (topic `recurring_escrow_paused`).
+
+### Resuming a schedule
+
+```
+resume_recurring_escrow_schedule(customer, schedule_id) -> ()
+```
+
+- `customer` must authorize and must match the schedule's `customer` (`BasicError::Unauthorized` otherwise).
+- `EscrowError::RecurringScheduleNotFound` if the schedule does not exist.
+- `EscrowError::RecurringScheduleInactive` if the schedule was cancelled.
+- `EscrowError::RecurringScheduleNotPaused` (`351`) if the schedule is not paused.
+- Moves `next_due_at` forward by the paused duration (`now - paused_at`), clears `paused_at`, so the remaining time until the next escrow is unchanged by the pause.
+- Emits `RecurringEscrowScheduleResumed { schedule_id, paused_duration, next_due_at }` (topic `recurring_escrow_resumed`).
 
 ### Querying a schedule
 
