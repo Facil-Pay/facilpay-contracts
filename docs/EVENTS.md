@@ -165,6 +165,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `ReleaseDelegateRemoved` | `release_delegate_removed` | `escrow_id: u64`<br>`removed_by: Address` | `remove_release_delegate` |
 | `ReleaseDelegateSet` | `release_delegate_set` | `escrow_id: u64`<br>`delegate: Address`<br>`set_by: Address` | `set_release_delegate` |
 | `ReputationConfigUpdated` | `reputation_config_updated` | `win_reward: i64`<br>`loss_penalty: i64`<br>`completion_reward: i64`<br>`dispute_initiation_penalty: i64` | `set_reputation_config` |
+| `ReputationFeeDiscountsUpdated` | `reputation_fee_discounts_updated` | `tiers: Vec<(u32, u32)>` | `set_reputation_fee_discounts` |
 | `ReputationDecayed` | `reputation_decayed` | `address: Address`<br>`old_score: i128`<br>`new_score: i128`<br>`days_inactive: u64` | `apply_reputation_decay` |
 | `ReputationUpdated` | `reputation_updated` | `address: Address`<br>`old_score: i64`<br>`new_score: i64` | `apply_tenure_bonus`, `update_reputation_on_completion` (internal, used by `approve_release_as_delegate`, `batch_release_escrows`, `execute_action`, `execute_queued_action`, `release_escrow`), `update_reputation_on_dispute_outcome` (internal, used by `auto_resolve_dispute`, `auto_resolve_with_oracle`, `execute_action`, `execute_queued_action`, `resolve_appeal`, `resolve_dispute`) |
 | `SettlementOfferAccepted` | `settlement_offer_accepted` | `escrow_id: u64`<br>`accepted_by: Address`<br>`customer_amount: i128`<br>`merchant_amount: i128`<br>`accepted_at: u64` | `accept_settlement_offer` |

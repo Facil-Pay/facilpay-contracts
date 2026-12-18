@@ -53,6 +53,8 @@ pub enum ConfigKey {
     MerchantExposure(Address, Address),
     // Issue #882: minimum escrow amount per token
     MinEscrowAmount(Address),
+    // Issue #976: (min_score, discount_bps) tiers sorted by min_score
+    ReputationFeeDiscounts,
 }
 
 #[derive(Clone)]
@@ -221,6 +223,8 @@ pub enum BasicError {
     InvalidAddress = 113,
     SchemaAlreadyAtTarget = 114,
     MigrationInProgress = 115,
+    // Issue #976: reputation fee discount tiers
+    DuplicateReputationTier = 116,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -399,7 +403,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
                     core::mem::transmute::<u32, EscrowError>(code)
                 }));
             }
-            if (100..=114).contains(&code) {
+            if (100..=116).contains(&code) {
                 return Ok(Error::Basic(unsafe {
                     core::mem::transmute::<u32, BasicError>(code)
                 }));
@@ -1170,6 +1174,12 @@ pub struct ReputationConfigUpdated {
     pub loss_penalty: i64,
     pub completion_reward: i64,
     pub dispute_initiation_penalty: i64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReputationFeeDiscountsUpdated {
+    pub tiers: Vec<(u32, u32)>,
 }
 
 #[contractevent]
@@ -2694,15 +2704,124 @@ impl EscrowContract {
     /// * `env` - Soroban environment.
     /// * `token` - Address of the token contract.
     ///
+    /// If `merchant` is given, `fee_bps` is reduced by the merchant's reputation
+    /// discount tier (see `set_reputation_fee_discounts`), matching what
+    /// `release` would charge that merchant now.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `token` - Address of the token contract.
+    /// * `merchant` - Optional merchant whose reputation discount to apply.
+    ///
     /// # Returns
     /// The effective EscrowFeeConfig for `token`.
-    pub fn get_effective_escrow_fee_config(env: Env, token: Address) -> EscrowFeeConfig {
-        Self::effective_fee_config(&env, &token)
+    pub fn get_effective_escrow_fee_config(
+        env: Env,
+        token: Address,
+        merchant: Option<Address>,
+    ) -> EscrowFeeConfig {
+        let mut config = Self::effective_fee_config(&env, &token);
+        if let Some(merchant) = merchant {
+            config.fee_bps = Self::discounted_fee_bps(&env, &merchant, config.fee_bps);
+        }
+        config
     }
 
-    /// Fee charged for `amount` using the rate snapshotted on the escrow.
+    /// Admin sets the reputation-based fee discount tiers.
+    ///
+    /// Each tier is `(min_score, discount_bps)`: a merchant whose effective
+    /// reputation is at least `min_score` gets `discount_bps` off the escrow fee
+    /// at release. The highest qualifying tier applies. Tiers are stored sorted
+    /// by `min_score`. An empty list removes all discounts.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `admin` - Address of a multisig admin.
+    /// * `tiers` - `(min_score, discount_bps)` pairs.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `NotAnAdmin` if `admin` is not a multisig admin.
+    /// Returns `InvalidBps` if any `discount_bps` exceeds `10000`.
+    /// Returns `DuplicateReputationTier` if two tiers share a `min_score`.
+    pub fn set_reputation_fee_discounts(
+        env: Env,
+        admin: Address,
+        tiers: Vec<(u32, u32)>,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "set_reputation_fee_discounts")?;
+        let multisig = Self::get_multisig_config(env.clone());
+        if !multisig.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::NotAnAdmin));
+        }
+        let mut sorted: Vec<(u32, u32)> = Vec::new(&env);
+        for tier in tiers.iter() {
+            if tier.1 > 10000 {
+                return Err(Error::Basic(BasicError::InvalidBps));
+            }
+            let mut index = sorted.len();
+            for (i, existing) in sorted.iter().enumerate() {
+                if existing.0 == tier.0 {
+                    return Err(Error::Basic(BasicError::DuplicateReputationTier));
+                }
+                if existing.0 > tier.0 && index == sorted.len() {
+                    index = i as u32;
+                }
+            }
+            sorted.insert(index, tier);
+        }
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::ReputationFeeDiscounts),
+            &sorted,
+        );
+        ReputationFeeDiscountsUpdated {
+            tiers: sorted.clone(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Returns the reputation fee discount tiers, sorted by `min_score`.
+    /// Empty if none are set.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    ///
+    /// # Returns
+    /// The `(min_score, discount_bps)` tiers.
+    pub fn get_reputation_fee_discounts(env: Env) -> Vec<(u32, u32)> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::ReputationFeeDiscounts))
+            .unwrap_or(Vec::new(&env))
+    }
+
+    /// Fee rate for `merchant`: `fee_bps` reduced by the highest reputation
+    /// discount tier the merchant's effective reputation qualifies for.
+    fn discounted_fee_bps(env: &Env, merchant: &Address, fee_bps: i128) -> i128 {
+        let tiers = Self::get_reputation_fee_discounts(env.clone());
+        if tiers.is_empty() {
+            return fee_bps;
+        }
+        let score = Self::get_effective_reputation(env.clone(), merchant.clone());
+        let mut discount: i128 = 0;
+        for (min_score, discount_bps) in tiers.iter() {
+            if score >= min_score as i128 {
+                discount = discount_bps as i128;
+            }
+        }
+        fee_bps * (10000 - discount) / 10000
+    }
+
+    /// Fee charged for `amount` using the rate snapshotted on the escrow,
+    /// reduced by the merchant's reputation discount at the time of release.
     fn escrow_fee_amount(env: &Env, escrow: &Escrow, amount: i128) -> i128 {
-        let raw = (amount * escrow.fee_bps) / 10000;
+        let fee_bps = Self::discounted_fee_bps(env, &escrow.merchant, escrow.fee_bps);
+        let raw = (amount * fee_bps) / 10000;
         match Self::effective_fee_config(env, &escrow.token).max_fee {
             Some(cap) => core::cmp::min(raw, cap),
             None => raw,
@@ -17252,6 +17371,7 @@ mod withdraw_dispute_test;
 
 #[cfg(test)]
 mod token_fee_config_test;
+mod reputation_fee_discount_test;
 
 #[cfg(test)]
 mod feat_687_688_689_690_test;

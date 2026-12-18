@@ -149,7 +149,9 @@ pub struct EscrowFeeConfig {
 | `set_token_escrow_fee_config` | `env: Env`, `admin: Address`, `token: Address`, `config: EscrowFeeConfig` | `Result<(), Error>` | `admin` must authorize and be a multisig admin | `Error::Basic(BasicError::NotAnAdmin)`; `Error::Basic(BasicError::InvalidBps)` if `config.fee_bps` is outside `0..=10000`. |
 | `get_token_escrow_fee_config` | `env: Env`, `token: Address` | `Option<EscrowFeeConfig>` | None | None. `None` if no override is set for `token`. |
 | `remove_token_escrow_fee_config` | `env: Env`, `admin: Address`, `token: Address` | `Result<(), Error>` | `admin` must authorize and be a multisig admin | `Error::Basic(BasicError::NotAnAdmin)`. |
-| `get_effective_escrow_fee_config` | `env: Env`, `token: Address` | `EscrowFeeConfig` | None | None. |
+| `get_effective_escrow_fee_config` | `env: Env`, `token: Address`, `merchant: Option<Address>` | `EscrowFeeConfig` | None | None. If `merchant` is `Some`, `fee_bps` is reduced by that merchant's reputation discount tier; pass `None` for the undiscounted config. |
+| `set_reputation_fee_discounts` | `env: Env`, `admin: Address`, `tiers: Vec<(u32, u32)>` | `Result<(), Error>` | `admin` must authorize and be a multisig admin | `Error::Basic(BasicError::NotAnAdmin)`; `Error::Basic(BasicError::InvalidBps)` if any `discount_bps` is above `10000`; `Error::Basic(BasicError::DuplicateReputationTier)` if two tiers share a `min_score`. Tiers are `(min_score, discount_bps)`, stored sorted by `min_score`. An empty list removes all discounts. Emits `ReputationFeeDiscountsUpdated` (`tiers`). |
+| `get_reputation_fee_discounts` | `env: Env` | `Vec<(u32, u32)>` | None | None. Empty if never set. |
 | `get_accumulated_escrow_fees` | `env: Env`, `token: Address` | `i128` | None | None. Defaults to `0`. |
 | `withdraw_escrow_fees` | `env: Env`, `admin: Address`, `token: Address`, `to: Address` | `Result<i128, Error>` | `admin` must authorize and be a multisig admin | `Error::Basic(BasicError::NotAnAdmin)`. Returns `Ok(0)` with no transfer and no event if the accumulated balance for `token` is already `0`. |
 
@@ -163,6 +165,10 @@ All of the above also require the contract not be paused for that specific funct
 2. Otherwise, the global config from `get_escrow_fee_config()` is returned.
 
 `remove_token_escrow_fee_config(token)` deletes the override, so a subsequent `get_effective_escrow_fee_config(token)` call falls back to the global config again.
+
+### Reputation fee discounts
+
+`set_reputation_fee_discounts` configures tiers of `(min_score, discount_bps)`. When an escrow's fee is computed at release, the merchant's effective reputation (`get_effective_reputation`) is matched against the tiers. The highest tier whose `min_score` the merchant meets applies, and `discount_bps` is subtracted from the escrow's snapshotted `fee_bps`. Passing the merchant to `get_effective_escrow_fee_config(token, Some(merchant))` shows the discounted rate. Discounts are capped at `10000` bps.
 
 ### When fees are charged
 
