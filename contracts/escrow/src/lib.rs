@@ -339,6 +339,8 @@ pub enum ActionError {
     InvalidMaxFee = 348,
     // Issue #996: optional tip on escrow release
     InvalidTipAmount = 349,
+    // Issue #993: revocable vesting escrows
+    VestingNotRevocable = 350,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1200,6 +1202,15 @@ pub struct VestedAmountReleased {
     pub released_at: u64,
 }
 
+// Issue #993: emitted by `revoke_vesting`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VestingRevoked {
+    pub escrow_id: u64,
+    pub paid_to_beneficiary: i128,
+    pub returned_to_funder: i128,
+}
+
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MilestoneReleased {
@@ -1485,6 +1496,8 @@ pub struct VestingSchedule {
     pub cliff_timestamp: u64,
     pub end_timestamp: u64,
     pub milestones: Vec<VestingMilestone>,
+    pub revocable: bool, // Issue #993: funder may revoke the unvested part
+    pub revoked: bool,   // Issue #993: set once `revoke_vesting` has run
 }
 
 /// Proposed amendment to a milestone by either party
@@ -8832,6 +8845,7 @@ impl EscrowContract {
     /// * `end_timestamp` - Timestamp when vesting completes
     /// * `milestones` - Optional vector of VestingMilestone for milestone-based vesting.
     ///   Each milestone's `unlock_timestamp` must be `>= cliff_timestamp` and `<= end_timestamp`.
+    /// * `revocable` - If true, the customer may later call `revoke_vesting`
     ///
     /// # Returns
     /// The escrow ID for the created vesting schedule
@@ -8847,6 +8861,7 @@ impl EscrowContract {
         cliff_timestamp: u64,
         end_timestamp: u64,
         milestones: Vec<VestingMilestone>,
+        revocable: bool,
     ) -> Result<u64, Error> {
         Self::bump_instance_ttl(&env);
         customer.require_auth();
@@ -8946,6 +8961,8 @@ impl EscrowContract {
             cliff_timestamp,
             end_timestamp,
             milestones: indexed_milestones,
+            revocable,
+            revoked: false,
         };
 
         env.storage().instance().set(
@@ -9316,6 +9333,10 @@ impl EscrowContract {
                 None => return 0,
             };
 
+        if vesting_schedule.revoked {
+            return 0;
+        }
+
         let vested_amount = EscrowContract::get_vested_amount(env, escrow_id);
         vested_amount.saturating_sub(vesting_schedule.released_amount)
     }
@@ -9364,6 +9385,11 @@ impl EscrowContract {
         // Enforce cliff period
         if current_timestamp < vesting_schedule.cliff_timestamp {
             return Err(Error::Escrow(EscrowError::CliffPeriodNotPassed));
+        }
+
+        // A revoked schedule has been settled by `revoke_vesting`
+        if vesting_schedule.revoked {
+            return Err(Error::Escrow(EscrowError::AlreadyProcessed));
         }
 
         // Calculate vested amount
@@ -9426,6 +9452,88 @@ impl EscrowContract {
         .publish(&env);
 
         Ok(releasable_amount)
+    }
+
+    /// Revokes a revocable vesting schedule (Issue #993). The vested-but-unreleased amount
+    /// is paid to the merchant (beneficiary) and the rest of the unreleased total is returned
+    /// to the customer (funder). The schedule cannot be released or revoked again afterwards.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `funder` - The customer who funded the vesting schedule
+    /// * `escrow_id` - The ID of the escrow
+    ///
+    /// # Errors
+    /// * NotFound - If the escrow or its vesting schedule does not exist
+    /// * Unauthorized - If `funder` is not the escrow's customer
+    /// * VestingNotRevocable - If the schedule was created with `revocable = false`
+    /// * AlreadyProcessed - If the schedule has already been revoked
+    pub fn revoke_vesting(env: Env, funder: Address, escrow_id: u64) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        funder.require_auth();
+        Self::require_not_paused(&env, "revoke_vesting")?;
+
+        let mut vesting_schedule = env
+            .storage()
+            .instance()
+            .get::<DataKey, VestingSchedule>(&DataKey::Escrow(EscrowKey::VestingSchedule(
+                escrow_id,
+            )))
+            .ok_or(Error::Escrow(EscrowError::NotFound))?;
+
+        // A vesting schedule is only ever created alongside its escrow, so this cannot panic
+        let escrow = EscrowContract::get_escrow(&env, escrow_id);
+        if escrow.customer != funder {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        if !vesting_schedule.revocable {
+            return Err(Error::Action(ActionError::VestingNotRevocable));
+        }
+        if vesting_schedule.revoked {
+            return Err(Error::Escrow(EscrowError::AlreadyProcessed));
+        }
+
+        let to_beneficiary = EscrowContract::get_releasable_amount(env.clone(), escrow_id);
+        let to_funder = vesting_schedule
+            .total_amount
+            .saturating_sub(vesting_schedule.released_amount)
+            .saturating_sub(to_beneficiary);
+
+        vesting_schedule.released_amount = vesting_schedule
+            .released_amount
+            .saturating_add(to_beneficiary);
+        vesting_schedule.revoked = true;
+        env.storage().instance().set(
+            &DataKey::Escrow(EscrowKey::VestingSchedule(escrow_id)),
+            &vesting_schedule,
+        );
+
+        if to_beneficiary > 0 {
+            EscrowContract::transfer_if_token_contract(
+                &env,
+                &escrow.token,
+                &escrow.merchant,
+                to_beneficiary,
+            )?;
+        }
+        if to_funder > 0 {
+            EscrowContract::transfer_if_token_contract(
+                &env,
+                &escrow.token,
+                &escrow.customer,
+                to_funder,
+            )?;
+        }
+
+        VestingRevoked {
+            escrow_id,
+            paid_to_beneficiary: to_beneficiary,
+            returned_to_funder: to_funder,
+        }
+        .publish(&env);
+
+        Ok(())
     }
 
     /// Admin approves a specific milestone, enabling it to be released.

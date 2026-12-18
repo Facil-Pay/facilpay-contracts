@@ -1804,3 +1804,29 @@ delegated releases.
 ```rust
 client.release_escrow_with_tip(&customer, &escrow_id, &50_0000000);
 ```
+
+## Revocable Vesting (Issue #993)
+
+A vesting schedule can be created as revocable so the funder (customer) can stop it, for example when an employment relationship ends. `create_vesting_escrow` takes a `revocable: bool` argument as its last parameter. Schedules created with `false` cannot be revoked.
+
+| Function | Parameters | Returns | Authorization / errors | Event |
+|---|---|---|---|---|
+| `create_vesting_escrow` | `customer`, `merchant`, `amount`, `token`, `cliff_timestamp`, `end_timestamp`, `milestones: Vec<VestingMilestone>`, `revocable: bool` | `Result<u64, Error>` | Unchanged, plus `revocable` stored on the schedule | `VestingScheduleCreated` |
+| `revoke_vesting` | `env: Env`, `funder: Address`, `escrow_id: u64` | `Result<(), Error>` | `funder.require_auth()`; `BasicError::ContractPaused` when paused; `EscrowError::NotFound` when the vesting schedule does not exist; `BasicError::Unauthorized` when `funder` is not the escrow's customer; `ActionError::VestingNotRevocable` (code `350`) when the schedule is not revocable; `EscrowError::AlreadyProcessed` when the schedule was already revoked | `VestingRevoked` |
+
+- The merchant (beneficiary) receives the vested amount that has not been released yet. The customer (funder) receives the rest of the unreleased total. Together the two payouts equal `total_amount - released_amount` at the time of revocation.
+- Revocation is allowed at any time, including before the cliff. Before the cliff nothing has vested, so the whole amount goes back to the customer.
+- After revocation, `get_releasable_amount` returns `0` and `release_vested_amount` fails with `EscrowError::AlreadyProcessed`. The schedule cannot be revoked again.
+- Revocation does not move the escrow's `EscrowStatus`. Vesting funds are paid out from the contract balance, as they are by `release_vested_amount`.
+
+`VestingRevoked` carries the two amounts:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `escrow_id` | `u64` | The revoked escrow |
+| `paid_to_beneficiary` | `i128` | Vested-but-unreleased amount paid to the merchant |
+| `returned_to_funder` | `i128` | Remaining unreleased amount returned to the customer |
+
+```rust
+client.revoke_vesting(&customer, &escrow_id);
+```
