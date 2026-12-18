@@ -170,7 +170,7 @@ Fees are **not** charged when `get_effective_escrow_fee_config` is called — th
 
 1. **Rate snapshot, at escrow creation.** `create_escrow` calls `get_effective_escrow_fee_config` for the escrow's token once, at creation time, and snapshots the resulting rate onto the escrow record itself: `fee_bps = if fee_config.enabled { fee_config.fee_bps } else { 0 }`. A later call to `set_escrow_fee_config` or `set_token_escrow_fee_config` never retroactively changes the rate on an escrow that already exists — only escrows created after the change see the new rate.
 2. **Fee computation and transfer, at release.** When an escrow is released, the fee amount is computed from the escrow's own snapshotted rate — `fee_amount = (escrow.amount * escrow.fee_bps) / 10000` — not from a freshly re-read config. If `fee_amount > 0`, the effective fee config for the escrow's token is looked up again at this point, but only to resolve where the fee goes:
-   - If the resolved `fee_recipient` is the contract's own address, the fee amount is added to that token's running balance in `get_accumulated_escrow_fees(token)` (no external transfer yet).
+   - If the resolved `fee_recipient` is the contract's own address, the fee amount is added to that token's running balance in `get_accumulated_escrow_fees(token)` (no external transfer yet), less any insurance share set by `set_insurance_fee_share_bps` (see [Insurance fee share](#insurance-fee-share-issue-991)), which goes to the token's insurance pool instead.
    - Otherwise, the fee amount is transferred directly to `fee_recipient` and is never reflected in `get_accumulated_escrow_fees`.
    Either way, `EscrowFeeCollected { escrow_id, fee_amount, recipient }` is emitted, and the remaining `escrow.amount - fee_amount` goes to the recipient of the release (normally the merchant).
 
@@ -290,6 +290,31 @@ The submitted `amount` must be less than or equal to `max_coverage`; otherwise t
 3. After the escrow is resolved or cancelled, an admin can file a claim with `file_insurance_claim` and a claim amount up to the configured `max_coverage_bps` share.
 4. An admin can then approve the claim with `approve_claim`, which transfers funds from the insurance pool to the original customer (`claim.claimant`) and marks the claim as paid.
 5. Pool balances change in two directions: premium collection increases `balance` and `total_premiums_collected`, while approved payouts reduce `balance` and increase `total_claims_paid`.
+
+### Insurance fee share (issue #991)
+
+Part of each escrow fee the contract retains can also fund the insurance pool, so claims are not paid only from premiums. The share is a platform-wide setting that applies per token.
+
+| Function | Signature | Auth | Requirements | Errors |
+| :-------- | :-------- | :--- | :----------- | :----- |
+| `set_insurance_fee_share_bps` | `set_insurance_fee_share_bps(env: Env, admin: Address, bps: i128) -> Result<(), Error>` | `admin.require_auth()` | Caller must be in the multisig admin set; contract must not be paused. `bps` is the share in basis points (`10000` equals `100%`); it defaults to `0` (no share). | `Error::Basic(BasicError::NotAnAdmin)` when the signer is not an admin; `Error::Basic(BasicError::InvalidBps)` when `bps` is outside `0..=10000`; `Error::Basic(BasicError::ContractPaused)` when paused |
+| `get_insurance_fee_share_bps` | `get_insurance_fee_share_bps(env: Env) -> i128` | None | None | None. Returns `0` if never set. |
+
+When an escrow fee is retained by the contract (its `fee_recipient` is the contract address), the fee is split at release:
+
+```rust
+let insurance_share = (fee_amount * insurance_fee_share_bps) / 10000;
+pool.balance += insurance_share;                        // get_insurance_pool(token).balance
+accumulated_fees += fee_amount - insurance_share;       // get_accumulated_escrow_fees(token)
+```
+
+Only the `accumulated_fees` part is withdrawable: `withdraw_escrow_fees` reads and zeroes that balance only, so the insurance share can be paid out only through `approve_claim`. The split is applied to the fee at every release path that retains a fee. The insurance share is not counted in `total_premiums_collected`. Fees sent directly to an external `fee_recipient` are not split.
+
+Changing the share does not affect fees already accumulated or already credited to the pool.
+
+| Event | Fields | Emitted by |
+| :---- | :----- | :--------- |
+| `InsuranceFeeShareUpdated` | `bps: i128`, `admin: Address` | `set_insurance_fee_share_bps` |
 
 ---
 

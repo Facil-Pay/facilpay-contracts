@@ -38,6 +38,8 @@ pub enum ConfigKey {
     DisputeConfig,
     InsurancePool(Address),
     InsuranceConfig,
+    // Issue #991: share of each retained escrow fee credited to the insurance pool
+    InsuranceFeeShareBps,
     TimeLockConfig,
     AdminClawbackEscrow(u64),
     SchemaVersion,
@@ -507,6 +509,13 @@ pub struct TokenEscrowFeeConfigUpdated {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TokenEscrowFeeConfigRemoved {
     pub token: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InsuranceFeeShareUpdated {
+    pub bps: i128,
+    pub admin: Address,
 }
 
 // ── Issue #881: escrow token allowlist events ────────────────────────────────
@@ -2718,6 +2727,32 @@ impl EscrowContract {
             Some(cap) => core::cmp::min(raw, cap),
             None => raw,
         }
+    }
+
+    /// Credits a fee the contract retains for `token`: `insurance_fee_share_bps`
+    /// of it goes to the token's insurance pool, the remainder to accumulated fees.
+    /// Only the accumulated part is withdrawable via `withdraw_escrow_fees`.
+    fn credit_escrow_fee(env: &Env, token: &Address, fee_amount: i128) {
+        let share_bps: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::InsuranceFeeShareBps))
+            .unwrap_or(0);
+        let insurance_share = (fee_amount * share_bps) / 10000;
+        if insurance_share > 0 {
+            let mut pool = Self::get_insurance_pool(env.clone(), token.clone());
+            pool.balance += insurance_share;
+            env.storage().instance().set(
+                &DataKey::Config(ConfigKey::InsurancePool(token.clone())),
+                &pool,
+            );
+        }
+
+        let key = DataKey::Participant(ParticipantKey::AccumulatedFees(token.clone()));
+        let acc: i128 = env.storage().instance().get(&key).unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&key, &(acc + fee_amount - insurance_share));
     }
 
     fn effective_fee_config(env: &Env, token: &Address) -> EscrowFeeConfig {
@@ -5669,18 +5704,7 @@ impl EscrowContract {
             )?;
 
             if fee_config.fee_recipient == env.current_contract_address() {
-                let mut acc: i128 = env
-                    .storage()
-                    .instance()
-                    .get(&DataKey::Participant(ParticipantKey::AccumulatedFees(
-                        escrow.token.clone(),
-                    )))
-                    .unwrap_or(0);
-                acc += fee_amount;
-                env.storage().instance().set(
-                    &DataKey::Participant(ParticipantKey::AccumulatedFees(escrow.token.clone())),
-                    &acc,
-                );
+                EscrowContract::credit_escrow_fee(&env, &escrow.token, fee_amount);
             }
 
             EscrowFeeCollected {
@@ -5865,18 +5889,7 @@ impl EscrowContract {
             )?;
 
             if fee_config.fee_recipient == env.current_contract_address() {
-                let mut acc: i128 = env
-                    .storage()
-                    .instance()
-                    .get(&DataKey::Participant(ParticipantKey::AccumulatedFees(
-                        escrow.token.clone(),
-                    )))
-                    .unwrap_or(0);
-                acc += fee_amount;
-                env.storage().instance().set(
-                    &DataKey::Participant(ParticipantKey::AccumulatedFees(escrow.token.clone())),
-                    &acc,
-                );
+                EscrowContract::credit_escrow_fee(&env, &escrow.token, fee_amount);
             }
 
             EscrowFeeCollected {
@@ -6360,10 +6373,7 @@ impl EscrowContract {
                 fee_amount,
             )?;
             if fee_config.fee_recipient == env.current_contract_address() {
-                let key =
-                    DataKey::Participant(ParticipantKey::AccumulatedFees(escrow.token.clone()));
-                let acc: i128 = env.storage().instance().get(&key).unwrap_or(0);
-                env.storage().instance().set(&key, &(acc + fee_amount));
+                Self::credit_escrow_fee(&env, &escrow.token, fee_amount);
             }
             EscrowFeeCollected {
                 escrow_id,
@@ -10487,20 +10497,7 @@ impl EscrowContract {
                     )?;
 
                     if fee_config.fee_recipient == env.current_contract_address() {
-                        let mut acc: i128 = env
-                            .storage()
-                            .instance()
-                            .get(&DataKey::Participant(ParticipantKey::AccumulatedFees(
-                                escrow.token.clone(),
-                            )))
-                            .unwrap_or(0);
-                        acc += fee_amount;
-                        env.storage().instance().set(
-                            &DataKey::Participant(ParticipantKey::AccumulatedFees(
-                                escrow.token.clone(),
-                            )),
-                            &acc,
-                        );
+                        EscrowContract::credit_escrow_fee(env, &escrow.token, fee_amount);
                     }
 
                     EscrowFeeCollected {
@@ -12557,6 +12554,52 @@ impl EscrowContract {
         Ok(())
     }
 
+    /// Sets the share of each retained escrow fee that is credited to the
+    /// insurance pool instead of the withdrawable fee balance.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `admin` - Address of a multisig admin.
+    /// * `bps` - Share of each fee in basis points; `10000` equals `100%`.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `NotAnAdmin` if `admin` is not a multisig admin.
+    /// Returns `InvalidBps` if `bps` is outside `0..=10000`.
+    pub fn set_insurance_fee_share_bps(env: Env, admin: Address, bps: i128) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "set_insurance_fee_share_bps")?;
+        let multisig = Self::get_multisig_config(env.clone());
+        if !multisig.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::NotAnAdmin));
+        }
+        if !(0..=10000).contains(&bps) {
+            return Err(Error::Basic(BasicError::InvalidBps));
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::InsuranceFeeShareBps), &bps);
+        InsuranceFeeShareUpdated { bps, admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Returns the share of each retained escrow fee credited to the insurance pool.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    ///
+    /// # Returns
+    /// The share in basis points; `0` if never set.
+    pub fn get_insurance_fee_share_bps(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::InsuranceFeeShareBps))
+            .unwrap_or(0)
+    }
+
     /// Sets watchdog config.
     ///
     /// # Arguments
@@ -13471,20 +13514,7 @@ impl EscrowContract {
                 )?;
 
                 if fee_config.fee_recipient == env.current_contract_address() {
-                    let mut acc: i128 = env
-                        .storage()
-                        .instance()
-                        .get(&DataKey::Participant(ParticipantKey::AccumulatedFees(
-                            escrow.token.clone(),
-                        )))
-                        .unwrap_or(0);
-                    acc += fee_amount;
-                    env.storage().instance().set(
-                        &DataKey::Participant(ParticipantKey::AccumulatedFees(
-                            escrow.token.clone(),
-                        )),
-                        &acc,
-                    );
+                    Self::credit_escrow_fee(&env, &escrow.token, fee_amount);
                 }
 
                 EscrowFeeCollected {
@@ -17293,6 +17323,9 @@ mod feat_687_688_689_690_test;
 
 #[cfg(test)]
 mod insurance_watchdog_test;
+
+#[cfg(test)]
+mod insurance_fee_share_test;
 
 #[cfg(test)]
 mod oracle_conditional_test;
