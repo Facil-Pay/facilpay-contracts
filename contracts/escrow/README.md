@@ -98,6 +98,7 @@ The private `weighted_auto_resolve` function sums evidence weights separately fo
 - refund_hashlock_escrow: Customer reclaims funds from an unclaimed hashlock escrow after its timeout.
 - set_merchant_cooling_off: Admin-only. Sets a per-merchant customer cooling-off window; see [Merchant Cooling-Off](#merchant-cooling-off-issue-878).
 - cancel_within_cooling_off: Customer cancels an unaccepted escrow during the cooling-off window for a full refund.
+- set_escrow_payout_address: Merchant sets the address that releases of its future escrows are paid to; see [Merchant escrow payout address](#merchant-escrow-payout-address-issue-988).
 - get_escrow_by_reference: Looks up an escrow by merchant and order reference.
 - get_escrow_reference: Returns the order reference an escrow was created with, if any.
 - release_escrow: Releases the held funds to the recipient once the agreed-upon conditions are successfully met.
@@ -1285,6 +1286,20 @@ An admin can give customers a window to undo a mistaken payment before the merch
 | `cancel_within_cooling_off(customer, escrow_id)` | — | Customer must authorize. Refunds the full amount and marks the escrow `Cancelled` only while `now < created_at + cooling_off_seconds` and the merchant has not accepted the escrow. Emits `CancelledWithinCoolingOff { escrow_id, customer, amount }`. |
 
 **Errors:** `CoolingOffNotConfigured` (237) when the merchant has no configured window, `CoolingOffWindowEnded` (238) at/after the deadline, `CoolingOffMerchantAccepted` (239) once the merchant has accepted, plus `NotFound`/`InvalidStatus` for unknown or non-Locked escrows and `NotAnAdmin` for a non-admin setter. **Events:** `CoolingOffConfigUpdated`, `CancelledWithinCoolingOff`.
+
+## Merchant escrow payout address (issue #988)
+
+A merchant that receives into a cold wallet can have releases paid there directly, instead of sweeping each escrow by hand.
+
+| Function | Parameters | Description |
+|---|---|---|
+| `set_escrow_payout_address(merchant, payout_address)` | `merchant: Address`, `payout_address: Address` | Merchant must authorize. Stores `payout_address` as the merchant's payout destination and emits `EscrowPayoutAddressSet { merchant, payout_address }`. |
+
+**Snapshot semantics:** each escrow records the payout address that is current when it is created. Changing the address later does not affect escrows that already exist, so in-flight transfers are never redirected. Escrows created before any address was set pay the merchant. If an escrow's merchant is later changed (`change_merchant` or the beneficiary transfer), the release pays the new merchant directly.
+
+**Release paths** that pay the merchant use the snapshotted address: `release_escrow` (and delegated or queued releases that call it), `release_partial`, `release_milestone`, `release_vested_amount`, `release_multi_token_escrow`, `release_sub_account`, and `claim_hashlock_escrow`. The `EscrowReleased` and `EscrowPartiallyReleased` `recipient` fields report the address that was paid. Dispute resolutions and refunds are unchanged and still go to the merchant.
+
+**Errors:** `ActionError::InvalidPayoutAddress` (353) when `payout_address` is this contract's own address, since funds sent there could never be released. `ContractPaused` when paused.
 
 ## Partial release (issue #687)
 

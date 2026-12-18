@@ -186,6 +186,9 @@ pub enum EscrowExtKey {
     // Issue #884: shared escrow note log (escrow_id, index) and per-escrow count.
     Note(u64, u64),
     NoteCount(u64),
+    // Issue #988: merchant's payout address, and the destination snapshotted per escrow.
+    MerchantPayoutAddress(Address),
+    EscrowPayout(u64),
 }
 
 #[derive(Clone)]
@@ -347,6 +350,8 @@ pub enum ActionError {
     InvalidFeeRebateConfig = 349,
     EscrowFeeRebateNotConfigured = 350,
     NoEscrowFeeRebateAvailable = 351,
+    // Issue #988: merchant escrow payout address
+    InvalidPayoutAddress = 353,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -393,7 +398,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (300..=338).contains(&code) || (349..=351).contains(&code) {
+            if (300..=338).contains(&code) || (349..=351).contains(&code) || code == 353 {
                 return Ok(Error::Action(unsafe {
                     core::mem::transmute::<u32, ActionError>(code)
                 }));
@@ -580,6 +585,23 @@ pub struct MinEscrowAmountUpdated {
     pub token: Address,
     pub min_amount: i128,
     pub admin: Address,
+}
+
+// ── Issue #988: merchant escrow payout address event ─────────────────────────
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowPayoutAddressSet {
+    pub merchant: Address,
+    pub payout_address: Address,
+}
+
+// Issue #988: the payout destination stored for an escrow when it was created.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowPayoutSnapshot {
+    pub merchant: Address,
+    pub payout_address: Address,
 }
 
 #[contracttype]
@@ -3983,7 +4005,8 @@ impl EscrowContract {
             .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
         Self::update_status_index(&env, escrow_id, &old_status, &EscrowStatus::Released);
         let merchant_amount = escrow.amount - lock.relayer_tip;
-        Self::transfer_if_token_contract(&env, &escrow.token, &escrow.merchant, merchant_amount)?;
+        let payout = Self::escrow_payout_destination(&env, escrow_id, &escrow.merchant);
+        Self::transfer_if_token_contract(&env, &escrow.token, &payout, merchant_amount)?;
         if lock.relayer_tip > 0 {
             Self::transfer_if_token_contract(&env, &escrow.token, &relayer, lock.relayer_tip)?;
         }
@@ -4391,6 +4414,68 @@ impl EscrowContract {
         Ok(())
     }
 
+    // ── Issue #988: merchant escrow payout address ───────────────────────────
+
+    /// Sets the address that releases of the merchant's escrows are paid to.
+    ///
+    /// Each escrow snapshots the payout address that is current when it is created,
+    /// so changing this later does not redirect escrows that are already in flight.
+    ///
+    /// # Errors
+    /// `ContractPaused`, and `ActionError::InvalidPayoutAddress` when `payout_address`
+    /// is this contract's own address (funds sent there could never be released).
+    pub fn set_escrow_payout_address(
+        env: Env,
+        merchant: Address,
+        payout_address: Address,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        merchant.require_auth();
+        Self::require_not_paused(&env, "set_escrow_payout_address")?;
+        if payout_address == env.current_contract_address() {
+            return Err(Error::Action(ActionError::InvalidPayoutAddress));
+        }
+        env.storage().instance().set(
+            &DataKey::EscrowExt(EscrowExtKey::MerchantPayoutAddress(merchant.clone())),
+            &payout_address,
+        );
+        EscrowPayoutAddressSet {
+            merchant,
+            payout_address,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Records the merchant's current payout address against a newly created escrow.
+    fn snapshot_escrow_payout(env: &Env, escrow_id: u64, merchant: &Address) {
+        let config_key = DataKey::EscrowExt(EscrowExtKey::MerchantPayoutAddress(merchant.clone()));
+        let payout_address: Option<Address> = env.storage().instance().get(&config_key);
+        if let Some(payout_address) = payout_address {
+            let snapshot_key = DataKey::EscrowExt(EscrowExtKey::EscrowPayout(escrow_id));
+            env.storage().instance().set(
+                &snapshot_key,
+                &EscrowPayoutSnapshot {
+                    merchant: merchant.clone(),
+                    payout_address,
+                },
+            );
+        }
+    }
+
+    /// Returns where a release of `escrow_id` to `merchant` should be paid. Falls back
+    /// to `merchant` when no payout address was set at creation, or when the escrow's
+    /// merchant has since changed.
+    fn escrow_payout_destination(env: &Env, escrow_id: u64, merchant: &Address) -> Address {
+        let snapshot_key = DataKey::EscrowExt(EscrowExtKey::EscrowPayout(escrow_id));
+        env.storage()
+            .instance()
+            .get::<DataKey, EscrowPayoutSnapshot>(&snapshot_key)
+            .filter(|snapshot| snapshot.merchant == *merchant)
+            .map(|snapshot| snapshot.payout_address)
+            .unwrap_or_else(|| merchant.clone())
+    }
+
     // ── Issue #879: per-merchant exposure limit ──────────────────────────────
 
     /// Sets the maximum total open escrow value for `(merchant, token)`.
@@ -4713,6 +4798,7 @@ impl EscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Counter), &escrow_id);
+        Self::snapshot_escrow_payout(&env, escrow_id, &merchant);
 
         if let Some(config) = multisig {
             if !config.signers.is_empty() {
@@ -5374,6 +5460,7 @@ impl EscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::MultiTokenCounter), &escrow_id);
+        Self::snapshot_escrow_payout(&env, escrow_id, &merchant);
 
         MultiTokenEscrowCreated {
             escrow_id,
@@ -5429,10 +5516,11 @@ impl EscrowContract {
             }
         }
 
+        let payout = Self::escrow_payout_destination(&env, escrow_id, &escrow.merchant);
         for entry in escrow.tokens.iter() {
             let token_client = token::Client::new(&env, &entry.token);
             if token_client
-                .try_transfer(&contract_address, &escrow.merchant, &entry.amount)
+                .try_transfer(&contract_address, &payout, &entry.amount)
                 .is_err()
             {
                 return Err(Error::Escrow(EscrowError::InvalidStatus));
@@ -5846,7 +5934,9 @@ impl EscrowContract {
             .publish(&env);
         }
 
-        let recipient = recipient_override.unwrap_or(escrow.merchant.clone());
+        let recipient = recipient_override.unwrap_or_else(|| {
+            Self::escrow_payout_destination(&env, escrow_id, &escrow.merchant)
+        });
 
         // Issue #689: split payout among configured beneficiaries when present.
         let shares: Option<Vec<BeneficiaryShare>> = env
@@ -6045,12 +6135,8 @@ impl EscrowContract {
             .publish(&env);
         }
 
-        EscrowContract::transfer_if_token_contract(
-            &env,
-            &escrow.token,
-            &escrow.merchant,
-            merchant_amount,
-        )?;
+        let payout = Self::escrow_payout_destination(&env, escrow_id, &escrow.merchant);
+        EscrowContract::transfer_if_token_contract(&env, &escrow.token, &payout, merchant_amount)?;
 
         escrow.released_amount = escrow.released_amount.saturating_add(amount);
         let released_total = escrow.released_amount;
@@ -6067,7 +6153,7 @@ impl EscrowContract {
 
         EscrowPartiallyReleased {
             escrow_id,
-            recipient: escrow.merchant.clone(),
+            recipient: payout,
             amount,
             released_total,
             token: escrow.token.clone(),
@@ -9132,6 +9218,7 @@ impl EscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Counter), &escrow_id);
+        Self::snapshot_escrow_payout(&env, escrow_id, &merchant);
 
         // Create and store the vesting schedule
         // Assign sequential milestone_ids if not already set
@@ -9615,11 +9702,12 @@ impl EscrowContract {
             &vesting_schedule,
         );
 
-        // Transfer the releasable tokens to the merchant
+        // Transfer the releasable tokens to the merchant's payout address
+        let payout = Self::escrow_payout_destination(&env, escrow_id, &escrow.merchant);
         EscrowContract::transfer_if_token_contract(
             &env,
             &escrow.token,
-            &escrow.merchant,
+            &payout,
             releasable_amount,
         )?;
 
@@ -9765,13 +9853,9 @@ impl EscrowContract {
             &vesting_schedule,
         );
 
-        // Transfer to merchant
-        EscrowContract::transfer_if_token_contract(
-            &env,
-            &escrow.token,
-            &escrow.merchant,
-            release_amount,
-        )?;
+        // Transfer to merchant's payout address
+        let payout = Self::escrow_payout_destination(&env, escrow_id, &escrow.merchant);
+        EscrowContract::transfer_if_token_contract(&env, &escrow.token, &payout, release_amount)?;
 
         MilestoneReleased {
             escrow_id,
@@ -13423,6 +13507,7 @@ impl EscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Counter), &escrow_id);
+        Self::snapshot_escrow_payout(&env, escrow_id, &merchant);
 
         let conditional = ConditionalEscrow {
             escrow_id,
@@ -14219,6 +14304,7 @@ impl EscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Counter), &escrow_id);
+        Self::snapshot_escrow_payout(env, escrow_id, &entry.merchant);
 
         // Index by customer
         let customer_count: u64 = env
@@ -15554,12 +15640,8 @@ impl EscrowContract {
             )?;
         }
 
-        EscrowContract::transfer_if_token_contract(
-            &env,
-            &escrow.token,
-            &escrow.merchant,
-            merchant_amount,
-        )?;
+        let payout = Self::escrow_payout_destination(&env, escrow_id, &escrow.merchant);
+        EscrowContract::transfer_if_token_contract(&env, &escrow.token, &payout, merchant_amount)?;
 
         sub.released = true;
         env.storage().instance().set(
@@ -17340,3 +17422,6 @@ mod clawback_test;
 
 #[cfg(test)]
 mod fee_rebate_test;
+
+// Issue #988: merchant escrow payout address
+mod payout_address_test;
