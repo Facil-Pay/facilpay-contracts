@@ -188,6 +188,8 @@ pub enum EscrowExtKey {
     // Issue #884: shared escrow note log (escrow_id, index) and per-escrow count.
     Note(u64, u64),
     NoteCount(u64),
+    // Issue #979: expiry timestamp last announced via `EscrowExpiringSoon`, keyed by escrow id.
+    ExpiryWarningAnnounced(u64),
 }
 
 #[derive(Clone)]
@@ -1073,6 +1075,16 @@ pub struct EscrowRenewed {
     pub new_expiry_timestamp: u64,
     pub renewal_fee: i128,
     pub renewal_count: u32,
+}
+
+/// Event emitted by `announce_expiring_escrows` once per escrow expiry (issue #979)
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowExpiringSoon {
+    pub escrow_id: u64,
+    pub customer: Address,
+    pub merchant: Address,
+    pub expiry_timestamp: u64,
 }
 
 /// Event emitted when escrow renewal configuration is updated
@@ -2435,6 +2447,8 @@ pub const INSTANCE_BUMP_THRESHOLD: u32 = 30 * LEDGERS_PER_DAY;
 pub const INSTANCE_BUMP_AMOUNT: u32 = 90 * LEDGERS_PER_DAY;
 /// Issue #880: maximum number of status-history entries kept per escrow.
 pub const MAX_STATUS_HISTORY: u32 = 10;
+/// Issue #979: maximum number of `EscrowExpiringSoon` events emitted per `announce_expiring_escrows` call.
+const MAX_EXPIRY_WARNINGS_PER_CALL: u32 = 50;
 
 // Issue #649: Persistent storage TTL constants for per-record and per-user data
 #[allow(dead_code)]
@@ -15275,6 +15289,73 @@ impl EscrowContract {
             id += 1;
         }
         result
+    }
+
+    /// Emits `EscrowExpiringSoon` for Locked escrows expiring within `within_seconds` from now.
+    /// Callable by anyone (keeper). Each escrow is announced at most once per expiry: the
+    /// announced expiry timestamp is recorded, and `extend_escrow_expiry` changes the expiry
+    /// so the escrow is announced again for its new deadline.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `within_seconds` - Window after the ledger timestamp; escrows with
+    ///   `now < expiry_timestamp <= now + within_seconds` are candidates.
+    /// * `limit` - Maximum number of escrows announced by this call. Capped at
+    ///   `MAX_EXPIRY_WARNINGS_PER_CALL`.
+    ///
+    /// # Returns
+    /// The IDs of the escrows announced by this call.
+    ///
+    /// # Errors
+    /// `BasicError::ContractPaused` when the contract is paused.
+    pub fn announce_expiring_escrows(
+        env: Env,
+        within_seconds: u64,
+        limit: u32,
+    ) -> Result<Vec<u64>, Error> {
+        Self::bump_instance_ttl(&env);
+        Self::require_not_paused(&env, "announce_expiring_escrows")?;
+
+        let now = env.ledger().timestamp();
+        let horizon = now.saturating_add(within_seconds);
+        let limit = limit.min(MAX_EXPIRY_WARNINGS_PER_CALL);
+        let counter: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::Counter))
+            .unwrap_or(0);
+
+        let mut announced = Vec::new(&env);
+        let mut id: u64 = 1;
+        while id <= counter && announced.len() < limit {
+            if let Some(escrow) = env
+                .storage()
+                .instance()
+                .get::<DataKey, Escrow>(&DataKey::Escrow(EscrowKey::Data(id)))
+            {
+                let expiry = escrow.expiry_timestamp;
+                let key = DataKey::EscrowExt(EscrowExtKey::ExpiryWarningAnnounced(id));
+                let announced_expiry: Option<u64> = env.storage().instance().get(&key);
+                if expiry != 0
+                    && expiry > now
+                    && expiry <= horizon
+                    && escrow.status == EscrowStatus::Locked
+                    && announced_expiry != Some(expiry)
+                {
+                    env.storage().instance().set(&key, &expiry);
+                    EscrowExpiringSoon {
+                        escrow_id: id,
+                        customer: escrow.customer,
+                        merchant: escrow.merchant,
+                        expiry_timestamp: expiry,
+                    }
+                    .publish(&env);
+                    announced.push_back(id);
+                }
+            }
+            id += 1;
+        }
+        Ok(announced)
     }
 
     fn effective_sub_account_fee_bps(sub: &EscrowSubAccount, parent_fee_bps: i128) -> i128 {

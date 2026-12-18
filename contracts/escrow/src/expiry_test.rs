@@ -313,3 +313,54 @@ fn test_extend_expiry_disabled_config_fails() {
     let result = client.try_extend_escrow_expiry(&customer, &escrow_id, &4000_u64);
     assert!(result.is_err());
 }
+
+// Issue #979: expiry warnings are announced once per expiry and re-armed by extension.
+#[test]
+fn test_announce_expiring_escrows_once_per_expiry() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, customer, merchant, token) = setup(&env);
+
+    env.ledger().set_timestamp(1000);
+    let escrow_id = client.create_escrow(
+        &customer, &merchant, &500_i128, &token, &2000_u64, &0_u64, &3000_u64, &true,
+    );
+
+    // Outside the window (expiry 3000 > now + 100): nothing announced.
+    assert_eq!(client.announce_expiring_escrows(&100_u64, &10_u32).len(), 0);
+
+    // Inside the window: announced once.
+    let first = client.announce_expiring_escrows(&2500_u64, &10_u32);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first.get(0).unwrap(), escrow_id);
+
+    // Same expiry again: not re-announced.
+    assert_eq!(client.announce_expiring_escrows(&2500_u64, &10_u32).len(), 0);
+
+    // Extending the expiry re-arms the warning for the new deadline.
+    client.extend_escrow_expiry(&customer, &escrow_id, &4000_u64);
+    assert_eq!(client.announce_expiring_escrows(&2500_u64, &10_u32).len(), 0);
+    env.ledger().set_timestamp(1600);
+    let rearmed = client.announce_expiring_escrows(&2500_u64, &10_u32);
+    assert_eq!(rearmed.len(), 1);
+    assert_eq!(rearmed.get(0).unwrap(), escrow_id);
+    assert_eq!(client.announce_expiring_escrows(&2500_u64, &10_u32).len(), 0);
+}
+
+#[test]
+fn test_announce_expiring_escrows_respects_limit() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, customer, merchant, token) = setup(&env);
+
+    env.ledger().set_timestamp(1000);
+    for _ in 0..3 {
+        client.create_escrow(
+            &customer, &merchant, &100_i128, &token, &2000_u64, &0_u64, &3000_u64, &true,
+        );
+    }
+
+    assert_eq!(client.announce_expiring_escrows(&2500_u64, &2_u32).len(), 2);
+    assert_eq!(client.announce_expiring_escrows(&2500_u64, &2_u32).len(), 1);
+    assert_eq!(client.announce_expiring_escrows(&2500_u64, &2_u32).len(), 0);
+}

@@ -1227,6 +1227,34 @@ When `EscrowRenewalConfig` has been set by an admin, the following additional ch
 
 ---
 
+### Expiry Warnings (issue #979)
+
+`announce_expiring_escrows(within_seconds, limit) -> Vec<u64>` lets any keeper announce escrows that are about to expire, so customers and merchants can act before auto-refund.
+
+#### Parameters
+
+- `within_seconds` - Window after the ledger timestamp. Candidates satisfy `now < expiry_timestamp <= now + within_seconds`.
+- `limit` - Maximum number of escrows announced by this call. Values above `50` are capped to `50`. A `limit` of `0` announces nothing.
+
+#### Behaviour
+
+- Only escrows in `Locked` status with a non-zero `expiry_timestamp` are considered.
+- Each escrow is announced at most once per expiry. The announced expiry is recorded under `EscrowExt::ExpiryWarningAnnounced(escrow_id)`, and an escrow is skipped while that value equals its current `expiry_timestamp`.
+- `extend_escrow_expiry` changes `expiry_timestamp`, so the escrow is announced again for its new deadline if it falls inside a later window.
+- Iteration walks escrow IDs from `1` to the escrow counter and stops after `limit` announcements.
+
+#### Errors
+
+No function-specific errors. Returns `BasicError::ContractPaused` (`103`) when the contract is paused.
+
+#### Events
+
+| Event | Topic | Payload fields | Fires when |
+| :---- | :---- | :------------- | :--------- |
+| `EscrowExpiringSoon` | `escrow_expiring_soon` | `escrow_id`, `customer`, `merchant`, `expiry_timestamp` | An escrow is announced by `announce_expiring_escrows` |
+
+---
+
 ### Renewal Storage and Lifecycle
 
 Renewal history is stored per escrow using two keys:
@@ -1285,6 +1313,7 @@ Renewal records persist for the lifetime of the contract's instance storage (see
 | `expire_escrow` | `(keeper: Address, escrow_id: u64) -> Result<(), Error>` | None (any caller) | `Ok(())` |
 | `set_renewal_config` | `(admin: Address, config: EscrowRenewalConfig) -> Result<(), Error>` | Multisig admin | `Ok(())` |
 | `extend_escrow_expiry` | `(caller: Address, escrow_id: u64, new_expiry_timestamp: u64) -> Result<(), Error>` | Customer or merchant | `Ok(())` |
+| `announce_expiring_escrows` | `(within_seconds: u64, limit: u32) -> Result<Vec<u64>, Error>` | None (any caller) | IDs of escrows announced |
 
 ---
 
