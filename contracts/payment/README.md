@@ -132,7 +132,7 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 | `PaymentError::RequestExpired` | `238` | `create_payment_request`: `expires_at` is non-zero and not in the future. `pay_payment_request`: the request has expired |
 | `PaymentError::RequestCustomerMismatch` | `239` | `pay_payment_request`: the request is restricted to a different customer |
 | `SubscriptionError::MerchantPaused` | `317` | The merchant is paused |
-| `FeatureError::OpenRequestLimitReached` | `548` | `create_payment_request`: the merchant already has `get_max_open_requests()` open requests for this customer |
+| `FeatureExtError::OpenRequestLimitReached` | `550` | `create_payment_request`: the merchant already has `get_max_open_requests()` open requests for this customer |
 
 `pay_payment_request` can also return any error `create_payment` returns (for example `AddressFlagged`, `RateLimitExceeded`, `SpendLimitExceeded`).
 
@@ -773,7 +773,7 @@ Example: a 30-day subscription at 10 per seat, 5 seats (`amount = 50`), with pro
 | `SubscriptionError::NotActive` | `301` | The subscription is not `Active` (paused, in dunning, cancelled, …) |
 | `SubscriptionError::MerchantPaused` | `317` | A prorated charge is due but the merchant is paused |
 | `SubscriptionError::InvalidQuantity` | `328` | `new_quantity` is `0` |
-| `SubscriptionError::SeatsOutOfBounds` | `331` | `new_quantity` is below `min_seats` or above `max_seats` (#902) |
+| `SubscriptionError::SeatsOutOfBounds` | `335` | `new_quantity` is below `min_seats` or above `max_seats` (#902) |
 | `FeatureError::SpendLimitExceeded` | `527` | The prorated charge would exceed the customer's spend limit |
 
 Emits `SubscriptionQuantityChanged { subscription_id, old_quantity, new_quantity, unit_amount, new_amount, proration_amount }`. `proration_amount` is positive when charged, negative when credited, and `0` when nothing was prorated.
@@ -1413,8 +1413,8 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | --- | --- | --- |
 | `BasicError::Unauthorized` | `100` | `set_rolling_reserve`: caller is not a multisig admin |
 | `BasicError::MultiSigNotInitialized` | `111` | `set_rolling_reserve`: the contract has no multisig config |
-| `FeatureError::InvalidRollingReserve` | `548` | `set_rolling_reserve`: `bps > 10_000`, or `bps > 0` with `hold_seconds == 0` |
-| `FeatureError::NoReleasableReserve` | `549` | `release_rolling_reserve`: no held slice has reached its release time |
+| `FeatureExtError::InvalidRollingReserve` | `551` | `set_rolling_reserve`: `bps > 10_000`, or `bps > 0` with `hold_seconds == 0` |
+| `FeatureExtError::NoReleasableReserve` | `552` | `release_rolling_reserve`: no held slice has reached its release time |
 
 `release_rolling_reserve` also fails with `ContractPaused` / `FunctionPaused` while the contract or the function is paused.
 

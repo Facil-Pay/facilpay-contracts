@@ -168,7 +168,7 @@ By default, only the total-refunded cap limits how many requests a payment can h
 
 | Error | Code | When |
 | --- | --- | --- |
-| `CoreError::OpenRefundRequestExists` | `87` | `request_refund`: the rule is on and the payment already has an open request |
+| `CoreError::OpenRefundRequestExists` | `91` | `request_refund`: the rule is on and the payment already has an open request |
 | `CoreError::FunctionPaused` / `ContractPaused` | `18` / `17` | The contract or `set_single_open_request` is paused |
 
 | Event | Fields | Emitted |
@@ -990,7 +990,8 @@ Emits `RefundMessagePosted { refund_id, message_id, sender, posted_at }` from `p
 - `set_voucher_min_purchase()` — Admin sets (or clears) the minimum purchase amount required to redeem a merchant's vouchers.
 - `get_voucher_min_purchase()` — Gets the minimum purchase amount configured for a merchant's vouchers.
 - `extend_voucher_expiry()` — Issuing merchant moves an unredeemed voucher's expiry later.
-- `revoke_voucher()` — Issuing merchant revokes a voucher's remaining balance (admin co-approval above a threshold).
+- `merchant_revoke_voucher()` — Issuing merchant revokes a voucher's remaining balance (admin co-approval above a threshold).
+- `revoke_voucher()` — Admin revokes a voucher and releases its remaining balance from the merchant's outstanding liability.
 - `approve_voucher_revocation()` — Admin co-approves revoking a voucher above the revocation threshold.
 - `set_voucher_revoke_threshold()` / `get_voucher_revoke_threshold()` — Admin sets / reads the remaining balance above which revocation needs co-approval.
 - `is_voucher_revoked()` — Whether a voucher has been revoked.
@@ -1033,7 +1034,7 @@ The merchant's `set_vouchers_transferable` setting is snapshotted onto each vouc
 | `ExtError::VoucherNotFound` | `52` | No voucher with this ID |
 | `ExtError::VoucherExpired` | `53` | Ledger time is past the voucher's `expires_at` |
 | `ExtError::VoucherAlreadyRedeemed` | `54` | The voucher has been redeemed |
-| `CoreError::VoucherRevoked` | `89` | The voucher was revoked by the admin |
+| `CoreError::VoucherRevoked` | `93` | The voucher was revoked by its merchant or the admin |
 | `ExtError::VoucherNotTransferable` | `75` | The voucher was issued while its merchant had transfers disabled |
 | `ExtError::InvalidVoucherRecipient` | `76` | `new_owner` is the current owner |
 
@@ -1061,7 +1062,7 @@ Expiry covers the remaining balance. After `expires_at`, neither function can re
 | `ExtError::VoucherNotFound` | `52` | No voucher with this ID |
 | `ExtError::VoucherExpired` | `53` | Ledger time is past the voucher's `expires_at` |
 | `ExtError::VoucherAlreadyRedeemed` | `54` | The voucher's balance is already `0` |
-| `CoreError::VoucherRevoked` | `89` | The voucher was revoked by the admin |
+| `CoreError::VoucherRevoked` | `93` | The voucher was revoked by its merchant or the admin |
 | `ExtError::VoucherInsufficientBalance` | `77` | `amount` is greater than the remaining balance |
 
 Emits `VoucherAmountRedeemed` from `redeem_voucher_amount`. `redeem_voucher_amount` can be paused on its own with `pause_function("redeem_voucher_amount")`.
@@ -1082,7 +1083,7 @@ Each voucher expires `expiry_seconds` after the ledger time of the call. Promoti
 | --- | --- | --- |
 | `CoreError::InvalidAmount` | `1` | An amount is zero or negative, or the batch total overflows `i128` |
 | `ExtError::InsufficientRefundReserve` | `67` | The merchant's reserve for `token` is less than the batch total, or the merchant has no reserve in `token` |
-| `CoreError::VoucherLiabilityCapExceeded` | `88` | The batch total would push the merchant's outstanding voucher liability for `token` above its cap |
+| `CoreError::VoucherLiabilityCapExceeded` | `92` | The batch total would push the merchant's outstanding voucher liability for `token` above its cap |
 | `ExtError::InvalidVoucherRecipient` | `76` | A recipient is the merchant itself |
 | `ExtError::EmptyPromotionalBatch` | `80` | `recipients` is empty |
 | `ExtError::PromotionalBatchTooLarge` | `81` | `recipients` has more than `MAX_PROMOTIONAL_BATCH` entries |
@@ -1103,8 +1104,8 @@ Lets the merchant that issued a voucher give the customer more time to use it. O
 | Error | Code | When |
 | --- | --- | --- |
 | `CoreError::Unauthorized` | `3` | `merchant` did not issue the voucher |
-| `CoreError::VoucherRevoked` | `87` | The voucher was revoked |
-| `CoreError::InvalidVoucherExpiry` | `88` | `new_expires_at` is not later than the current `expires_at` |
+| `CoreError::VoucherRevoked` | `93` | The voucher was revoked |
+| `CoreError::InvalidVoucherExpiry` | `97` | `new_expires_at` is not later than the current `expires_at` |
 | `ExtError::VoucherNotFound` | `52` | No voucher with this ID |
 | `ExtError::VoucherAlreadyRedeemed` | `54` | The voucher has been fully redeemed |
 
@@ -1116,30 +1117,34 @@ Lets the merchant that issued a voucher give the customer more time to use it. O
 
 | Function | Parameters | Returns |
 | --- | --- | --- |
-| `revoke_voucher` | `merchant: Address` (must authorize), `voucher_id: u64`, `reason_hash: BytesN<32>` | `Result<i128, Error>` (the revoked amount) |
+| `merchant_revoke_voucher` | `merchant: Address` (must authorize), `voucher_id: u64`, `reason_hash: BytesN<32>` | `Result<i128, Error>` (the revoked amount) |
+| `revoke_voucher` | `admin: Address` (must authorize), `voucher_id: u64` | `Result<i128, Error>` (the amount released from the outstanding liability) |
 | `approve_voucher_revocation` | `admin: Address` (must authorize), `voucher_id: u64` | `Result<(), Error>` |
 | `set_voucher_revoke_threshold` | `admin: Address` (must authorize), `threshold: i128` | `Result<(), Error>` |
 | `get_voucher_revoke_threshold` | — | `i128` |
 | `is_voucher_revoked` | `voucher_id: u64` | `bool` |
 
-`revoke_voucher` pulls back a voucher that was issued by mistake or obtained by fraud. Only the issuing merchant can revoke it, and `reason_hash` records the hash of the off-chain reason. Only the remaining balance is revoked: if 400 of a 1000 voucher was already redeemed, the revocation covers the other 600, and the call returns that amount. After revocation the voucher is marked `redeemed`, its balance is `0`, and redeeming, transferring or extending it fails with `VoucherRevoked`.
+`merchant_revoke_voucher` pulls back a voucher that was issued by mistake or obtained by fraud. Only the issuing merchant can revoke it, and `reason_hash` records the hash of the off-chain reason. Only the remaining balance is revoked: if 400 of a 1000 voucher was already redeemed, the revocation covers the other 600, and the call returns that amount. After revocation the voucher is marked `redeemed`, its balance is `0`, and redeeming, transferring or extending it fails with `VoucherRevoked`. The remaining balance is also released from the merchant's outstanding voucher liability (`get_voucher_liability`).
 
 Promotional vouchers (`refund_id == 0`) are funded from the merchant's refund reserve, so their remaining balance is credited back to the merchant's reserve for the voucher's token. Refund vouchers were not funded from a reserve, so nothing is credited; the tokens stay with the contract.
 
-The admin can set a co-approval threshold with `set_voucher_revoke_threshold`. When the threshold is non-zero and the voucher's remaining balance is above it, the admin must first call `approve_voucher_revocation(admin, voucher_id)`; otherwise `revoke_voucher` fails with `VoucherRevocationNeedsApproval`. The default threshold is `0`, which means no revocation needs co-approval. `revoke_voucher` can be paused on its own with `pause_function("revoke_voucher")`.
+The admin can set a co-approval threshold with `set_voucher_revoke_threshold`. When the threshold is non-zero and the voucher's remaining balance is above it, the admin must first call `approve_voucher_revocation(admin, voucher_id)`; otherwise `merchant_revoke_voucher` fails with `VoucherRevocationNeedsApproval`. The default threshold is `0`, which means no revocation needs co-approval. `merchant_revoke_voucher` can be paused on its own with `pause_function("merchant_revoke_voucher")`.
+
+The admin can also revoke any voucher directly with `revoke_voucher(admin, voucher_id)`, with no threshold or reason hash. It works on expired vouchers too, releases the remaining balance from the merchant's outstanding liability, and returns the released amount. It does not credit the merchant's refund reserve.
 
 | Error | Code | When |
 | --- | --- | --- |
 | `CoreError::InvalidAmount` | `1` | `set_voucher_revoke_threshold` was given a negative threshold |
 | `CoreError::Unauthorized` | `3` | `merchant` did not issue the voucher, or the caller is not the contract admin (admin functions) |
-| `CoreError::VoucherRevoked` | `87` | The voucher was already revoked |
-| `CoreError::VoucherRevocationNeedsApproval` | `89` | The remaining balance is above the threshold and the admin has not co-approved |
+| `CoreError::VoucherRevoked` | `93` | The voucher was already revoked |
+| `CoreError::VoucherRevocationNeedsApproval` | `98` | The remaining balance is above the threshold and the admin has not co-approved |
 | `ExtError::VoucherNotFound` | `52` | No voucher with this ID |
 | `ExtError::VoucherAlreadyRedeemed` | `54` | The voucher has been fully redeemed, so there is nothing to revoke |
 
 | Event | Fields | Emitted |
 | --- | --- | --- |
-| `VoucherRevoked` | `voucher_id`, `merchant`, `customer`, `revoked_amount`, `returned_to_reserve`, `reason_hash` | On every successful revocation |
+| `MerchantVoucherRevoked` | `voucher_id`, `merchant`, `customer`, `revoked_amount`, `returned_to_reserve`, `reason_hash` | On every successful `merchant_revoke_voucher` |
+| `VoucherRevoked` | `voucher_id`, `revoked_by`, `released_amount` | On every successful admin `revoke_voucher` |
 | `VoucherRevocationApproved` | `voucher_id`, `admin` | When the admin co-approves a revocation |
 | `VoucherRevokeThresholdSet` | `threshold`, `admin` | When the admin sets the threshold |
 
@@ -1242,8 +1247,8 @@ The same logic applies in every code path that processes a refund: `process_refu
 | `CoreError::InvalidAmount` | `1` | `amount` ≤ 0 for deposit/withdraw, or `min_amount` < 0 for `set_min_refund_reserve` |
 | `ExtError::InsufficientRefundReserve` | `67` | Withdrawal or refund payout exceeds the current balance |
 | `ExtError::ReserveBelowMinimum` | `68` | Withdrawal would leave the balance below the admin-set minimum |
-| `CoreError::ThirdPartyReserveLocked` | `87` | Withdrawal would dip into unreleased third-party contributions |
-| `CoreError::ContributionExceeded` | `88` | `release_reserve_contribution` amount exceeds the funder's outstanding contribution |
+| `CoreError::ThirdPartyReserveLocked` | `99` | Withdrawal would dip into unreleased third-party contributions |
+| `CoreError::ContributionExceeded` | `100` | `release_reserve_contribution` amount exceeds the funder's outstanding contribution |
 
 #### Third-party deposits (Issue #920)
 
@@ -1257,8 +1262,8 @@ Platforms and parent merchants can fund a merchant's reserve on its behalf. Plat
 | `get_locked_refund_reserve` | `merchant: Address`, `token: Address` | `i128` — `min(unreleased third-party total, balance)` | — |
 
 - **Depositing for a merchant** transfers `amount` of `token` from `funder` (not the merchant) into the contract, adds it to the merchant's reserve, and adds it to `funder`'s contribution. `amount` must be positive (`InvalidAmount`, 1). Honours the global pause and the `deposit_refund_reserve_for` function pause. A first third-party deposit opts the merchant into the reserve for that token, exactly like `deposit_refund_reserve`.
-- **Withdrawal lock.** `withdraw_refund_reserve` fails with `ThirdPartyReserveLocked` (87) if the balance left behind would fall below `get_locked_refund_reserve`. Only the merchant's own deposits (and released contributions) are withdrawable.
-- **Releasing.** `release_reserve_contribution` reduces the funder's contribution and the locked total by `amount`, making that much withdrawable by the merchant. Fails with `Unauthorized` (3) for non-admins, `InvalidAmount` (1) for `amount <= 0`, and `ContributionExceeded` (88) if `amount` is more than the funder's outstanding contribution.
+- **Withdrawal lock.** `withdraw_refund_reserve` fails with `ThirdPartyReserveLocked` (99) if the balance left behind would fall below `get_locked_refund_reserve`. Only the merchant's own deposits (and released contributions) are withdrawable.
+- **Releasing.** `release_reserve_contribution` reduces the funder's contribution and the locked total by `amount`, making that much withdrawable by the merchant. Fails with `Unauthorized` (3) for non-admins, `InvalidAmount` (1) for `amount <= 0`, and `ContributionExceeded` (100) if `amount` is more than the funder's outstanding contribution.
 - **Refunds and the lock.** Payouts draw the whole reserve, including locked funds. The locked amount is capped at the current balance, so once refunds have consumed the reserve below the locked total the merchant has nothing withdrawable until the reserve is topped up or the admin releases contributions.
 - **Low-reserve alert.** Third-party deposits go through the same balance update as merchant deposits, so a top-up that lifts the reserve back to or above its warning level re-arms `RefundReserveLow`; the next drop below fires it again.
 
@@ -1371,7 +1376,8 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `VouchersMerged` | `vouchers_merged` | `customer`, `merchant`, `token`, `source_voucher_ids`, `merged_voucher_id`, `amount`, `expires_at` | `merge_vouchers()` combines vouchers into one |
 | `VoucherLiabilityCapSet` | `voucher_liability_cap_set` | `merchant`, `token`, `cap` | `set_voucher_liability_cap()` sets a merchant's liability cap |
 | `VoucherLiabilityCapCleared` | `voucher_liability_cap_cleared` | `merchant`, `token` | `clear_voucher_liability_cap()` removes the cap |
-| `VoucherRevoked` | `voucher_revoked` | `voucher_id`, `revoked_by`, `released_amount` | `revoke_voucher()` revokes a voucher |
+| `VoucherRevoked` | `voucher_revoked` | `voucher_id`, `revoked_by`, `released_amount` | `revoke_voucher()` (admin) revokes a voucher |
+| `MerchantVoucherRevoked` | `merchant_voucher_revoked` | `voucher_id`, `merchant`, `customer`, `revoked_amount`, `returned_to_reserve`, `reason_hash` | `merchant_revoke_voucher()` revokes a voucher |
 | `ExpiredVoucherReleased` | `expired_voucher_released` | `voucher_id`, `merchant`, `token`, `released_amount` | `expire_voucher()` releases an expired voucher from the liability |
 
 ### Auto-Refund Trigger Events

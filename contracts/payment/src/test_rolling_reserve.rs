@@ -8,7 +8,7 @@ use soroban_sdk::{
 };
 
 use crate::{
-    BasicError, Currency, Error, FeatureError, FinalityConfig, PaymentContract,
+    BasicError, Currency, Error, FeatureExtError, FinalityConfig, PaymentContract,
     PaymentContractClient, RollingReserveConfig,
 };
 
@@ -121,7 +121,7 @@ fn set_rolling_reserve_stores_config_and_emits_event() {
 #[test]
 fn set_rolling_reserve_validates_input_and_caller() {
     let s = setup();
-    let invalid = Err(Ok(Error::Feature(FeatureError::InvalidRollingReserve)));
+    let invalid = Err(Ok(Error::FeatureExt(FeatureExtError::InvalidRollingReserve)));
     assert_eq!(
         s.client
             .try_set_rolling_reserve(&s.admin, &s.merchant, &10_001, &HOLD),
@@ -171,12 +171,12 @@ fn slice_is_released_only_after_hold() {
 
     assert_eq!(
         release_err(&s),
-        Some(Error::Feature(FeatureError::NoReleasableReserve))
+        Some(Error::FeatureExt(FeatureExtError::NoReleasableReserve))
     );
     advance(&s, HOLD - 1);
     assert_eq!(
         release_err(&s),
-        Some(Error::Feature(FeatureError::NoReleasableReserve))
+        Some(Error::FeatureExt(FeatureExtError::NoReleasableReserve))
     );
 
     advance(&s, 1);
@@ -189,7 +189,7 @@ fn slice_is_released_only_after_hold() {
     // Nothing left to release.
     assert_eq!(
         release_err(&s),
-        Some(Error::Feature(FeatureError::NoReleasableReserve))
+        Some(Error::FeatureExt(FeatureExtError::NoReleasableReserve))
     );
 }
 
@@ -233,7 +233,7 @@ fn disabling_reserve_does_not_release_held_funds_early() {
     );
     assert_eq!(
         release_err(&s),
-        Some(Error::Feature(FeatureError::NoReleasableReserve))
+        Some(Error::FeatureExt(FeatureExtError::NoReleasableReserve))
     );
 
     // New settlements are no longer withheld.
@@ -263,7 +263,7 @@ fn shortening_hold_does_not_release_older_slices_early() {
     advance(&s, 10);
     assert_eq!(
         release_err(&s),
-        Some(Error::Feature(FeatureError::NoReleasableReserve))
+        Some(Error::FeatureExt(FeatureExtError::NoReleasableReserve))
     );
 
     advance(&s, HOLD);

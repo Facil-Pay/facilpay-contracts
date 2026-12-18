@@ -77,6 +77,7 @@ fn merchant_counter_offer_is_recorded_without_changing_the_request() {
             refund_id,
             merchant: s.merchant.clone(),
             amount: 600,
+            voucher_bps: 0,
             offered_at: 1_000,
             expires_at: 1_000 + OFFER_TTL,
         })

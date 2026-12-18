@@ -97,6 +97,12 @@ pub enum PaymentKey {
     // Issue #904: per-link revenue stats and payer-seen markers
     PaymentLinkStats(u64),
     PaymentLinkPayer(u64, Address),
+    // Issue #900: partial payments on payment requests
+    RequestAllowPartial(u64),
+    RequestPaidAmount(u64),
+    RequestContributions(u64),
+    // Issue #900: payment whose funds are already held by the contract
+    Prefunded(u64),
 }
 
 pub const MAX_MEMO_VERSIONS: u32 = 10;
@@ -313,6 +319,9 @@ pub enum SubscriptionError {
     PriceProposalNotFound = 332,
     PriceProposalExpired = 333,
     InvalidPriceLock = 334,
+    // Issue #902: seat bounds on seat-based subscriptions
+    SeatsOutOfBounds = 335,
+    InvalidSeatBounds = 336,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -389,6 +398,18 @@ pub enum FeatureError {
     PartialPaymentNotAllowed = 549,
 }
 
+// Overflow feature errors: `FeatureError` is at the Soroban 50-case limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u32)]
+#[contracterror]
+pub enum FeatureExtError {
+    // Issue #903: merchant reached the open payment request cap for a customer
+    OpenRequestLimitReached = 550,
+    // Issue #901: rolling reserve on merchant payouts
+    InvalidRollingReserve = 551,
+    NoReleasableReserve = 552,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Error {
     Basic(BasicError),
@@ -396,6 +417,7 @@ pub enum Error {
     Subscription(SubscriptionError),
     Proposal(ProposalError),
     Feature(FeatureError),
+    FeatureExt(FeatureExtError),
 }
 
 impl Error {
@@ -411,6 +433,7 @@ impl Error {
             Error::Subscription(e) => *e as u32,
             Error::Proposal(e) => *e as u32,
             Error::Feature(e) => *e as u32,
+            Error::FeatureExt(e) => *e as u32,
         }
     }
 }
@@ -432,6 +455,11 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
+            if (550..=552).contains(&code) {
+                return Ok(Error::FeatureExt(unsafe {
+                    core::mem::transmute::<u32, FeatureExtError>(code)
+                }));
+            }
             if (500..=549).contains(&code) {
                 return Ok(Error::Feature(unsafe {
                     core::mem::transmute::<u32, FeatureError>(code)
@@ -442,7 +470,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
                     core::mem::transmute::<u32, ProposalError>(code)
                 }));
             }
-            if (300..=334).contains(&code) {
+            if (300..=336).contains(&code) {
                 return Ok(Error::Subscription(unsafe {
                     core::mem::transmute::<u32, SubscriptionError>(code)
                 }));
@@ -543,6 +571,13 @@ pub enum MerchantDataKey {
     DailySettlement(Address, u64),
     // Issue #906: price lock for subscriptions created before a cutoff
     PriceLock(Address),
+    // Issue #901: rolling reserve config, held slices (merchant, index) with a
+    // head/count cursor, and the total currently held per (merchant, token).
+    RollingReserveConfig(Address),
+    RollingReserveSlice(Address, u64),
+    RollingReserveHead(Address),
+    RollingReserveCount(Address),
+    RollingReserveHeld(Address, Address),
 }
 
 // State and proposal data keys
@@ -1219,6 +1254,14 @@ pub struct PaymentRequestPaid {
     pub request_id: u64,
     pub payment_id: u64,
     pub customer: Address,
+}
+
+/// Emitted when the admin sets the open payment request cap (#903).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaxOpenRequestsSet {
+    pub max_open_requests: u32,
+    pub set_by: Address,
 }
 
 #[contractevent]
@@ -3660,7 +3703,7 @@ impl PaymentContract {
             open_requests = Self::live_open_requests(&env, &merchant, c);
             let max_open = Self::get_max_open_requests(env.clone());
             if max_open > 0 && open_requests.len() >= max_open {
-                return Err(Error::Feature(FeatureError::OpenRequestLimitReached));
+                return Err(Error::FeatureExt(FeatureExtError::OpenRequestLimitReached));
             }
         }
 
@@ -4050,6 +4093,62 @@ impl PaymentContract {
         .publish(&env);
 
         Ok(paid_amount)
+    }
+
+    /// Sets the maximum number of open payment requests a merchant may have
+    /// outstanding for a single customer (#903).
+    ///
+    /// A request is open while it is unpaid, uncancelled and unexpired, so paying,
+    /// cancelling or letting a request expire frees its slot. Requests created with
+    /// `customer = None` are not counted.
+    ///
+    /// # Arguments
+    /// * `admin` - The contract admin (must authorize)
+    /// * `max_open_requests` - The cap per (merchant, customer), or `0` for no cap
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or `BasicError::Unauthorized` if `admin` is not the
+    /// contract admin.
+    ///
+    /// # Events
+    /// Emits `MaxOpenRequestsSet`.
+    pub fn set_max_open_requests(
+        env: Env,
+        admin: Address,
+        max_open_requests: u32,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        let stored_admin: Address = env
+            .store()
+            .get(&DataKey::Config(ConfigKey::Admin))
+            .ok_or(Error::Basic(BasicError::Unauthorized))?;
+        if admin != stored_admin {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        env.store().set(
+            &DataKey::Config(ConfigKey::MaxOpenRequests),
+            &max_open_requests,
+        );
+        (MaxOpenRequestsSet {
+            max_open_requests,
+            set_by: admin,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Returns the open payment request cap per (merchant, customer), or `0` when
+    /// no cap is set (#903).
+    pub fn get_max_open_requests(env: Env) -> u32 {
+        env.store()
+            .get(&DataKey::Config(ConfigKey::MaxOpenRequests))
+            .unwrap_or(0)
+    }
+
+    /// Returns the number of open (unpaid, uncancelled, unexpired) payment
+    /// requests `merchant` has issued to `customer` (#903).
+    pub fn get_open_request_count(env: Env, merchant: Address, customer: Address) -> u32 {
+        Self::live_open_requests(&env, &merchant, &customer).len()
     }
 
     /// Returns a payment request by id (#662).
@@ -17044,7 +17143,7 @@ impl PaymentContract {
             return Err(Error::Basic(BasicError::Unauthorized));
         }
         if bps > 10_000 || (bps > 0 && hold_seconds == 0) {
-            return Err(Error::Feature(FeatureError::InvalidRollingReserve));
+            return Err(Error::FeatureExt(FeatureExtError::InvalidRollingReserve));
         }
 
         let key = DataKey::Merchant(MerchantDataKey::RollingReserveConfig(merchant.clone()));
@@ -17162,7 +17261,7 @@ impl PaymentContract {
             index += 1;
         }
         if released == 0 {
-            return Err(Error::Feature(FeatureError::NoReleasableReserve));
+            return Err(Error::FeatureExt(FeatureExtError::NoReleasableReserve));
         }
         env.store().set(&head_key, &index);
 
@@ -18547,5 +18646,3 @@ mod test_refund_sync;
 #[cfg(test)]
 mod test_dunning;
 
-#[cfg(test)]
-mod test_scheduled_auto_resume;

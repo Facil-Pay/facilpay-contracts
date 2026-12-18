@@ -126,6 +126,12 @@ pub enum ArbitrationKey {
     ArbitratorBondConfig,
     ArbitratorBond(Address),
     SlashedBondTreasury(Address),
+    // Arbitrator open case count for load balancing
+    ArbitratorOpenCaseCount(Address),
+    // Admin-set maximum active cases per arbitrator
+    MaxActiveCases,
+    // Arbitration case evidence deadline config
+    EvidenceDeadlineConfig,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -236,6 +242,16 @@ pub enum VoucherKey {
     RevokeApprovalThreshold,
     // Issue #912: present (true) once the admin co-approved a voucher's revocation.
     RevocationApproved(u64),
+    // Issue #914: present while a voucher's remaining balance is counted in its
+    // (merchant, token) outstanding liability. Vouchers issued before liability
+    // tracking existed never carry it, so releasing them is a no-op.
+    LiabilityTracked(u64),
+    // Issue #914: outstanding (unredeemed, unexpired) voucher value per (merchant, token).
+    OutstandingLiability(Address, Address),
+    // Issue #914: admin-set cap on outstanding voucher value per (merchant, token).
+    LiabilityCap(Address, Address),
+    // Issue #910: id of the voucher a consumed source voucher was merged into.
+    MergedInto(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -325,6 +341,23 @@ pub enum CoreError {
     ArbitratorNotBonded = 88,
     ArbitratorHasOpenCases = 89,
     ArbitratorBondAlreadyPosted = 90,
+    // Issue #915: another request for the payment is still open
+    OpenRefundRequestExists = 91,
+    // Issue #914: outstanding voucher liability cap
+    VoucherLiabilityCapExceeded = 92,
+    // Issues #912/#914: the voucher was revoked
+    VoucherRevoked = 93,
+    VoucherNotExpired = 94,
+    // Issue #910: voucher merging
+    InvalidVoucherMerge = 95,
+    VoucherMergeMismatch = 96,
+    // Issue #911: new voucher expiry is not later than the current one
+    InvalidVoucherExpiry = 97,
+    // Issue #912: revocation above the threshold needs admin co-approval
+    VoucherRevocationNeedsApproval = 98,
+    // Issue #920: third-party refund reserve contributions
+    ThirdPartyReserveLocked = 99,
+    ContributionExceeded = 100,
 }
 
 #[contracterror]
@@ -402,13 +435,6 @@ pub enum ExtError {
     ProcessingDeadlineNotConfigured = 83,
     // Refund sync to payment contract
     RefundAlreadySynced = 84,
-    // Arbitrator case load
-    ArbitratorAtCapacity = 87,
-    // Evidence deadline
-    EvidenceDeadlinePassed = 88,
-    EvidenceDeadlineNotReached = 89,
-    // Appeal withdrawal
-    AppealNotPending = 90,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -865,10 +891,10 @@ pub struct VoucherExpiryExtended {
     pub new_expires_at: u64,
 }
 
-// Issue #912: voucher revocation
+// Issue #912: merchant voucher revocation
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VoucherRevoked {
+pub struct MerchantVoucherRevoked {
     pub voucher_id: u64,
     pub merchant: Address,
     pub customer: Address,
@@ -1761,6 +1787,13 @@ pub enum RefundExtKey {
     MerchantVoucherMinPurchase(Address),
     // Per-merchant trust-score refund boost configuration.
     TrustBoostConfig(Address),
+    // Issue #920: outstanding third-party contribution per (merchant, token, funder)
+    // and the locked total across all funders per (merchant, token).
+    ReserveFunderContribution(Address, Address, Address),
+    ReserveThirdPartyTotal(Address, Address),
+    // Issue #915: present (true) while a merchant allows only one open refund
+    // request per payment.
+    SingleOpenRequest(Address),
 }
 
 // Issue #807: emitted when a merchant sets a category refund percentage cap.
@@ -2078,7 +2111,7 @@ pub struct MaxActiveCasesSet {
 /// Event emitted when an arbitrator's open case count changes
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ArbitratorOpenCaseCountUpdated {
+pub struct ArbitratorCaseCountUpdated {
     pub arbitrator: Address,
     pub case_count: u32,
 }
@@ -2104,7 +2137,7 @@ pub struct EvidenceDeadlineConfigUpdated {
 /// Event emitted when evidence is rejected due to deadline
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EvidenceRejectedDueToDeadline {
+pub struct EvidenceRejectedLate {
     pub case_id: u64,
     pub submitter: Address,
     pub submitted_at: u64,
@@ -4129,6 +4162,8 @@ impl RefundContract {
             fee_pool: fee_amount,
             timeout_at: now + timeout_secs,
             default_favor_customer: true,
+            evidence_deadline: 0,
+            evidence_waived: false,
         };
 
         env.storage()
@@ -7810,6 +7845,7 @@ impl RefundContract {
             appeal_deadline: None,
             // Issue #199: TTL expiry
             expires_at: ttl_expires_at,
+            voucher_bps: 0,
         };
 
         env.storage()
@@ -11785,6 +11821,7 @@ impl RefundContract {
                 refund_id,
                 merchant: merchant.clone(),
                 amount,
+                voucher_bps: 0,
                 offered_at: now,
                 expires_at,
             },
@@ -11859,6 +11896,8 @@ impl RefundContract {
             customer,
             requested_amount,
             accepted_amount: offer.amount,
+            voucher_amount: 0,
+            token_amount: offer.amount,
         }
         .publish(&env);
 
@@ -12663,13 +12702,13 @@ impl RefundContract {
     /// Returns `VoucherAlreadyRedeemed` if the voucher has been fully redeemed.
     /// Returns `VoucherRevocationNeedsApproval` if the remaining balance is
     /// above the threshold and the admin has not co-approved.
-    pub fn revoke_voucher(
+    pub fn merchant_revoke_voucher(
         env: Env,
         merchant: Address,
         voucher_id: u64,
         reason_hash: BytesN<32>,
     ) -> Result<i128, Error> {
-        Self::require_not_paused(&env, "revoke_voucher")?;
+        Self::require_not_paused(&env, "merchant_revoke_voucher")?;
         merchant.require_auth();
 
         let mut voucher: RefundVoucher = env
@@ -12713,6 +12752,7 @@ impl RefundContract {
             Self::set_refund_reserve(&env, &merchant, &token, new_balance);
         }
 
+        Self::release_voucher_liability(&env, &voucher, remaining, true);
         voucher.redeemed = true;
         env.storage()
             .instance()
@@ -12725,7 +12765,7 @@ impl RefundContract {
             .instance()
             .set(&VoucherKey::Revoked(voucher_id), &true);
 
-        VoucherRevoked {
+        MerchantVoucherRevoked {
             voucher_id,
             merchant,
             customer: voucher.customer,
@@ -12738,7 +12778,7 @@ impl RefundContract {
         Ok(remaining)
     }
 
-    /// Whether a voucher has been revoked.
+    /// Whether a voucher has been revoked, by its merchant or by the admin.
     pub fn is_voucher_revoked(env: Env, voucher_id: u64) -> bool {
         env.storage()
             .instance()
@@ -13065,13 +13105,6 @@ impl RefundContract {
         }
         .publish(&env);
         Ok(released_amount)
-    }
-
-    /// Whether an admin has revoked the voucher.
-    pub fn is_voucher_revoked(env: Env, voucher_id: u64) -> bool {
-        env.storage()
-            .instance()
-            .has(&VoucherKey::Revoked(voucher_id))
     }
 
     /// Release an expired voucher's remaining balance from its merchant's

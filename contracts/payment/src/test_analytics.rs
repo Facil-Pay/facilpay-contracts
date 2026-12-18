@@ -154,14 +154,25 @@ fn test_total_refunds_tracked_in_analytics() {
     let (env, client, admin) = setup();
     let customer = Address::generate(&env);
     let merchant = Address::generate(&env);
-    let token = Address::generate(&env);
+    // complete_payment moves real funds, so use a token contract and fund the
+    // customer with an allowance for the payment contract.
+    let token = env
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    soroban_sdk::token::StellarAssetClient::new(&env, &token).mint(&customer, &1_500);
+    soroban_sdk::token::Client::new(&env, &token).approve(
+        &customer,
+        &client.address,
+        &1_500,
+        &100_000,
+    );
 
     env.ledger().set_timestamp(3600);
-    
-    // Create and complete two payments
+
+    // Create two payments; complete only the second. `refund_payment` only
+    // refunds Pending payments, so the first one stays pending.
     let payment_id1 = make_payment(&client, &env, &customer, &merchant, &token, 1000);
-    client.complete_payment(&admin, &payment_id1);
-    
+
     let payment_id2 = make_payment(&client, &env, &customer, &merchant, &token, 500);
     client.complete_payment(&admin, &payment_id2);
 
