@@ -416,6 +416,10 @@ pub enum FeatureExtError {
     // Issue #901: rolling reserve on merchant payouts
     InvalidRollingReserve = 551,
     NoReleasableReserve = 552,
+    // Issue #969: scheduled payment series
+    InvalidSeriesCount = 553,
+    SeriesNotFound = 554,
+    SeriesAlreadyCancelled = 555,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -607,6 +611,9 @@ pub enum StateDataKey {
     PartialPaymentRecord(u64, u32), // payment_id, installment_number
     SettlementFinalized(u64),
     ScheduledPaymentCounter,
+    // Issue #969: scheduled payment series
+    PaymentSeries(u64),
+    PaymentSeriesCounter,
     // Issue #775: index of subscriptions by `next_payment_at` so keepers can
     // query due subscriptions without scanning every one.
     SubscriptionDueIndex,
@@ -667,7 +674,9 @@ impl DataKey {
             ),
             DataKey::State(k) => matches!(
                 k,
-                StateDataKey::PauseHistoryCount | StateDataKey::ScheduledPaymentCounter
+                StateDataKey::PauseHistoryCount
+                    | StateDataKey::ScheduledPaymentCounter
+                    | StateDataKey::PaymentSeriesCounter
             ),
         }
     }
@@ -1242,6 +1251,26 @@ pub struct PaymentCreated {
     pub payer: Address,
     pub merchant: Address,
     pub amount: i128,
+}
+
+// Issue #969: scheduled payment series
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentSeriesScheduled {
+    pub series_id: u64,
+    pub customer: Address,
+    pub merchant: Address,
+    pub amount: i128,
+    pub count: u32,
+    pub first_payment_id: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentSeriesCancelled {
+    pub series_id: u64,
+    pub cancelled_count: u32,
+    pub refunded_amount: i128,
 }
 
 // Issue #662: merchant-initiated payment requests
@@ -2284,6 +2313,25 @@ pub struct ScheduledPayment {
     pub scheduled_at: u64,
     pub executed: bool,
     pub cancelled: bool,
+    /// The series this payment belongs to (#969), or `None` for a standalone payment.
+    pub series_id: Option<u64>,
+}
+
+// Issue #969: a fixed run of scheduled payments created in one call. Its payments
+// use consecutive IDs starting at `first_payment_id`.
+#[derive(Clone)]
+#[contracttype]
+pub struct PaymentSeries {
+    pub series_id: u64,
+    pub customer: Address,
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub first_at: u64,
+    pub interval: u64,
+    pub count: u32,
+    pub first_payment_id: u64,
+    pub cancelled: bool,
 }
 
 #[derive(Clone)]
@@ -3026,6 +3074,8 @@ pub const MAX_MANDATE_MEMO_SIZE: u32 = 256;
 const DEFAULT_MAX_RETRIES: u64 = 3;
 const SECONDS_PER_DAY: u64 = 86400;
 const MAX_TRIAL_DURATION: u64 = 90 * SECONDS_PER_DAY; // 90 days max trial
+/// Maximum number of payments in one scheduled payment series (#969).
+pub const MAX_SERIES_COUNT: u32 = 24;
 
 // Fee tier volume thresholds (raw token units)
 const PREMIUM_VOLUME_THRESHOLD: i128 = 10_000;
@@ -4677,6 +4727,7 @@ impl PaymentContract {
             scheduled_at,
             executed: false,
             cancelled: false,
+            series_id: None,
         };
         env.store().set(
             &DataKey::State(StateDataKey::ScheduledPayment(payment_id)),
@@ -4697,6 +4748,216 @@ impl PaymentContract {
         .publish(&env);
 
         Ok(payment_id)
+    }
+
+    /// Schedules a fixed series of `count` payments, one every `interval` seconds, starting
+    /// at `first_at` (#969). All `count * amount` tokens are escrowed now.
+    ///
+    /// # Arguments
+    /// * `customer` - The customer scheduling the series (must authorize)
+    /// * `merchant` - The merchant who will receive each payment
+    /// * `token` - The token address for the payments
+    /// * `amount` - The amount of each payment in base token units
+    /// * `first_at` - The ledger timestamp of the first payment
+    /// * `interval` - Seconds between consecutive payments
+    /// * `count` - Number of payments, `1..=MAX_SERIES_COUNT`
+    ///
+    /// # Returns
+    /// `Ok(series_id)` on success. Each payment records it in `ScheduledPayment::series_id`.
+    pub fn schedule_payment_series(
+        env: Env,
+        customer: Address,
+        merchant: Address,
+        token: Address,
+        amount: i128,
+        first_at: u64,
+        interval: u64,
+        count: u32,
+    ) -> Result<u64, Error> {
+        Self::require_not_paused(&env, "schedule_payment_series")?;
+        Self::require_registered_merchant(&env, &merchant)?;
+        customer.require_auth();
+        if amount <= 0 {
+            return Err(Error::Basic(BasicError::InvalidAmount));
+        }
+        if count == 0 || count > MAX_SERIES_COUNT {
+            return Err(Error::FeatureExt(FeatureExtError::InvalidSeriesCount));
+        }
+        if interval == 0 {
+            return Err(Error::Basic(BasicError::InvalidInterval));
+        }
+        if first_at <= env.ledger().timestamp() {
+            return Err(Error::Payment(PaymentError::InvalidScheduleTime));
+        }
+        // Every scheduled time lies between `first_at` and `last_at`, so checking the last
+        // one once makes the per-payment arithmetic below safe.
+        (count as u64 - 1)
+            .checked_mul(interval)
+            .and_then(|span| first_at.checked_add(span))
+            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+        let total = amount
+            .checked_mul(count as i128)
+            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+
+        let token_client = token::Client::new(&env, &token);
+        let contract_address = env.current_contract_address();
+        token_client.transfer_from(&contract_address, &customer, &contract_address, &total);
+
+        let last_series_id: u64 = env
+            .store()
+            .get(&DataKey::State(StateDataKey::PaymentSeriesCounter))
+            .unwrap_or(0);
+        let series_id = last_series_id + 1;
+        let counter: u64 = env
+            .store()
+            .get(&DataKey::State(StateDataKey::ScheduledPaymentCounter))
+            .unwrap_or(0);
+        let first_payment_id = counter + 1;
+        for offset in 0..count {
+            let payment_id = first_payment_id + offset as u64;
+            let scheduled = ScheduledPayment {
+                payment_id,
+                customer: customer.clone(),
+                merchant: merchant.clone(),
+                token: token.clone(),
+                amount,
+                scheduled_at: first_at + offset as u64 * interval,
+                executed: false,
+                cancelled: false,
+                series_id: Some(series_id),
+            };
+            env.store().set(
+                &DataKey::State(StateDataKey::ScheduledPayment(payment_id)),
+                &scheduled,
+            );
+            (PaymentCreated {
+                payment_id,
+                payer: customer.clone(),
+                customer: customer.clone(),
+                merchant: merchant.clone(),
+                amount,
+            })
+            .publish(&env);
+        }
+        let last_payment_id = first_payment_id + count as u64 - 1;
+        env.store().set(
+            &DataKey::State(StateDataKey::ScheduledPaymentCounter),
+            &last_payment_id,
+        );
+
+        let series = PaymentSeries {
+            series_id,
+            customer: customer.clone(),
+            merchant: merchant.clone(),
+            token,
+            amount,
+            first_at,
+            interval,
+            count,
+            first_payment_id,
+            cancelled: false,
+        };
+        env.store().set(
+            &DataKey::State(StateDataKey::PaymentSeries(series_id)),
+            &series,
+        );
+        env.store().set(
+            &DataKey::State(StateDataKey::PaymentSeriesCounter),
+            &series_id,
+        );
+
+        (PaymentSeriesScheduled {
+            series_id,
+            customer,
+            merchant,
+            amount,
+            count,
+            first_payment_id,
+        })
+        .publish(&env);
+
+        Ok(series_id)
+    }
+
+    /// Cancels every not-yet-executed payment in a series and refunds the escrowed tokens (#969).
+    /// Payments that were already executed or cancelled individually are left as they are.
+    ///
+    /// # Arguments
+    /// * `caller` - The customer who scheduled the series, or an admin (must authorize)
+    /// * `series_id` - The series to cancel
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or an error if the series is not found, has already been
+    /// cancelled, the caller is unauthorized, or the contract is paused.
+    pub fn cancel_payment_series(env: Env, caller: Address, series_id: u64) -> Result<(), Error> {
+        Self::require_not_paused(&env, "cancel_payment_series")?;
+        caller.require_auth();
+        let mut series: PaymentSeries = env
+            .store()
+            .get(&DataKey::State(StateDataKey::PaymentSeries(series_id)))
+            .ok_or(Error::FeatureExt(FeatureExtError::SeriesNotFound))?;
+        if series.cancelled {
+            return Err(Error::FeatureExt(FeatureExtError::SeriesAlreadyCancelled));
+        }
+        if caller != series.customer {
+            let stored_admin: Address = env
+                .store()
+                .get(&DataKey::Config(ConfigKey::Admin))
+                .ok_or(Error::Basic(BasicError::Unauthorized))?;
+            if caller != stored_admin {
+                return Err(Error::Basic(BasicError::Unauthorized));
+            }
+        }
+
+        let mut refunded_amount: i128 = 0;
+        let mut cancelled_count: u32 = 0;
+        for offset in 0..series.count {
+            let payment_id = series.first_payment_id + offset as u64;
+            let key = DataKey::State(StateDataKey::ScheduledPayment(payment_id));
+            let mut scheduled: ScheduledPayment = env
+                .store()
+                .get(&key)
+                .ok_or(Error::Payment(PaymentError::NotFound))?;
+            if scheduled.executed || scheduled.cancelled {
+                continue;
+            }
+            scheduled.cancelled = true;
+            env.store().set(&key, &scheduled);
+            refunded_amount += scheduled.amount;
+            cancelled_count += 1;
+        }
+        series.cancelled = true;
+        env.store().set(
+            &DataKey::State(StateDataKey::PaymentSeries(series_id)),
+            &series,
+        );
+
+        if refunded_amount > 0 {
+            let token_client = token::Client::new(&env, &series.token);
+            let contract_address = env.current_contract_address();
+            token_client.transfer(&contract_address, &series.customer, &refunded_amount);
+        }
+
+        (PaymentSeriesCancelled {
+            series_id,
+            cancelled_count,
+            refunded_amount,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Retrieves the record of a scheduled payment series (#969).
+    ///
+    /// The payments in the series are `ScheduledPayment`s with IDs
+    /// `first_payment_id .. first_payment_id + count`, retrievable with `get_scheduled_payment`.
+    ///
+    /// # Returns
+    /// `Ok(PaymentSeries)` on success, or `FeatureExtError::SeriesNotFound` if not found.
+    pub fn get_payment_series(env: Env, series_id: u64) -> Result<PaymentSeries, Error> {
+        env.store()
+            .get(&DataKey::State(StateDataKey::PaymentSeries(series_id)))
+            .ok_or(Error::FeatureExt(FeatureExtError::SeriesNotFound))
     }
 
     /// Executes a previously scheduled payment once its scheduled time has passed.
@@ -18914,6 +19175,9 @@ mod test_seat_bounds;
 
 #[cfg(test)]
 mod test_scheduled_quantity;
+
+#[cfg(test)]
+mod test_payment_series;
 
 #[cfg(test)]
 mod test_merchant_registry;

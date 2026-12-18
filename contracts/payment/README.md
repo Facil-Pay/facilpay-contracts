@@ -42,7 +42,7 @@ Instance storage is a single ledger entry that is loaded in full on every call a
 
 | Tier | Keys |
 | --- | --- |
-| Instance | All `ConfigKey` values (admin, multi-sig config, fee config, pause state, allowed tokens, schema version, …); global counters (`PaymentKey::Counter`, `RequestCounter`, `NotificationHookCounter`, `LargePaymentCounter`, `AccumulatedFees`, `SubscriptionKey::Counter` / `MeteredCounter` / `GroupCounter`, `FeatureKey::PaymentChannelCounter` / `SweepCounter`, `StateDataKey::PauseHistoryCount` / `ScheduledPaymentCounter`); platform `PaymentAnalytics`; `SweepRecipient`; per-currency `ConversionRate` / `OracleRateConfig`; per-level `VerificationTierLimit`; per-event-type `HooksByEventCount` |
+| Instance | All `ConfigKey` values (admin, multi-sig config, fee config, pause state, allowed tokens, schema version, …); global counters (`PaymentKey::Counter`, `RequestCounter`, `NotificationHookCounter`, `LargePaymentCounter`, `AccumulatedFees`, `SubscriptionKey::Counter` / `MeteredCounter` / `GroupCounter`, `FeatureKey::PaymentChannelCounter` / `SweepCounter`, `StateDataKey::PauseHistoryCount` / `ScheduledPaymentCounter` / `PaymentSeriesCounter`); platform `PaymentAnalytics`; `SweepRecipient`; per-currency `ConversionRate` / `OracleRateConfig`; per-level `VerificationTierLimit`; per-event-type `HooksByEventCount` |
 | Persistent | Every other key: payment, subscription, request, channel, split, proposal and schedule records; all per-customer and per-merchant data and indexes; tags, invoices and `InvoiceCounter` |
 
 `DataKey::is_instance()` in [src/lib.rs](src/lib.rs) is the single source of truth. All contract code goes through the `env.store()` accessor, which routes each key to its tier, so call sites never name the storage type.
@@ -379,6 +379,44 @@ for their own books, so the contract keeps a settlement bucket per `(merchant, d
 | `execute_scheduled_payment(payment_id)`                             | Anyone can trigger this after the scheduled timestamp to complete the transfer.        |
 | `cancel_scheduled_payment(caller, payment_id)`                      | Customer or admin cancels a scheduled payment and reclaims the escrowed tokens.        |
 | `get_scheduled_payment(payment_id)`                                 | Retrieve the `ScheduledPayment` record.                                                |
+
+#### Scheduled Payment Series (Issue #969)
+
+A fixed run of future payments, such as six monthly rent payments, is set up in one call instead of one `schedule_payment` per payment.
+
+| Function | Description |
+| --- | --- |
+| `schedule_payment_series(customer, merchant, token, amount, first_at, interval, count)` | Customer (must authorize) escrows `amount * count` tokens and schedules `count` payments. Returns the `series_id`. |
+| `cancel_payment_series(caller, series_id)` | Customer or admin (must authorize) cancels every payment in the series that has not executed and refunds their escrow. |
+| `get_payment_series(series_id)` | Retrieve the `PaymentSeries` record. |
+
+| Parameter | Type | Rule |
+| --- | --- | --- |
+| `amount` | `i128` | `> 0`, per payment |
+| `first_at` | `u64` | Ledger timestamp of the first payment; must be in the future |
+| `interval` | `u64` | Seconds between payments; `> 0` |
+| `count` | `u32` | `1..=MAX_SERIES_COUNT` (24) |
+
+How it works:
+
+- **Payment IDs.** The payments take consecutive IDs starting at the record's `first_payment_id`. Each one is a normal `ScheduledPayment` (`get_scheduled_payment`), with `series_id` set to the series. A standalone `schedule_payment` has `series_id = None`.
+- **Execution.** Each payment is executed on its own with `execute_scheduled_payment` once due.
+- **Cancellation.** `cancel_payment_series` marks every payment that is neither executed nor cancelled as cancelled and refunds the total in one transfer. Payments already executed or cancelled individually are left alone. Cancelling a series twice fails.
+
+Example: `schedule_payment_series(customer, merchant, token, 100, t, 2_592_000, 6)` escrows `600` now and schedules six payments of `100`, roughly 30 days apart, starting at `t`.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::InvalidAmount` | `121` | `amount` is not positive |
+| `BasicError::InvalidInterval` | `124` | `interval` is `0` |
+| `BasicError::Unauthorized` | `100` | Cancelling by someone other than the customer or admin |
+| `PaymentError::InvalidScheduleTime` | `223` | `first_at` is not in the future |
+| `PaymentError::BillingOverflow` | `221` | `amount * count` or the last payment time overflows |
+| `FeatureExtError::InvalidSeriesCount` | `553` | `count` is `0` or above `MAX_SERIES_COUNT` |
+| `FeatureExtError::SeriesNotFound` | `554` | No series with this ID |
+| `FeatureExtError::SeriesAlreadyCancelled` | `555` | The series was already cancelled |
+
+Emits `PaymentCreated` for each scheduled payment, then `PaymentSeriesScheduled { series_id, customer, merchant, amount, count, first_payment_id }`. `cancel_payment_series` emits `PaymentSeriesCancelled { series_id, cancelled_count, refunded_amount }`.
 
 ### Installment (Partial) Payments
 
