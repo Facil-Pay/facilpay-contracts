@@ -166,6 +166,8 @@ pub enum FeatureKey {
     RouteOptions(Address, Address),
     PendingChannelSettlement(u64),
     SubscriptionLastAnnouncedCycle(u64),
+    // Issue #962: platform fee rate (bps) for a merchant category
+    CategoryFeeBps(u32),
 }
 
 #[derive(Clone)]
@@ -582,6 +584,12 @@ pub enum MerchantDataKey {
     RollingReserveHead(Address),
     RollingReserveCount(Address),
     RollingReserveHeld(Address, Address),
+    // Issue #962: merchant fee category, and a paginated index of merchants per
+    // category (position of each merchant inside its category list).
+    Category(Address),
+    CategoryCount(u32),
+    CategoryMerchant(u32, u64),
+    CategoryPosition(Address),
 }
 
 // State and proposal data keys
@@ -1937,6 +1945,14 @@ pub struct PaymentHookInvocationFailed {
 pub struct MerchantDefaultExpirySet {
     pub merchant: Address,
     pub seconds: u64,
+}
+
+// Issue #962: merchant fee category assignment event
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantCategorySet {
+    pub merchant: Address,
+    pub category: u32,
 }
 
 // Issue #674: payment lifecycle event types for hooks
@@ -12000,10 +12016,16 @@ impl PaymentContract {
             Some(c) => c,
         };
 
+        // Issue #962: a merchant in a category with a configured rate pays that
+        // rate instead of the platform base rate.
+        let base_bps = PaymentContract::get_merchant_category(env.clone(), merchant.clone())
+            .and_then(|category| PaymentContract::get_category_fee_bps(env.clone(), category))
+            .unwrap_or(config.fee_bps);
+
         // Get merchant's tier discount
         let record = PaymentContract::get_or_default_merchant_fee_record(&env, merchant.clone());
         let tier_discount = PaymentContract::get_tier_discount_bps(&record.fee_tier);
-        let tier_adjusted_bps = config.fee_bps - (config.fee_bps * tier_discount) / 10000;
+        let tier_adjusted_bps = base_bps - (base_bps * tier_discount) / 10000;
 
         // Get waiver discount
         let waiver = PaymentContract::get_fee_waiver(env.clone(), merchant);
@@ -13845,6 +13867,117 @@ impl PaymentContract {
             .get(&DataKey::Merchant(MerchantDataKey::Profile(merchant)))
     }
 
+    /// Assigns a fee category to a registered merchant (#962).
+    ///
+    /// A merchant in a category with a rate set by `set_category_fee_bps` pays
+    /// that rate instead of the platform base rate. Setting the category a
+    /// merchant already has does nothing.
+    ///
+    /// # Arguments
+    /// * `admin` - A multisig admin (must authorize)
+    /// * `merchant` - The registered merchant to categorise
+    /// * `category` - The category identifier
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or `Unauthorized` / `MerchantNotRegistered`.
+    pub fn set_merchant_category(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+        category: u32,
+    ) -> Result<(), Error> {
+        Self::require_registry_admin(&env, &admin)?;
+        let profile_key = DataKey::Merchant(MerchantDataKey::Profile(merchant.clone()));
+        if !env.store().has(&profile_key) {
+            return Err(Error::Payment(PaymentError::MerchantNotRegistered));
+        }
+
+        let category_key = DataKey::Merchant(MerchantDataKey::Category(merchant.clone()));
+        let previous: Option<u32> = env.store().get(&category_key);
+        if previous == Some(category) {
+            return Ok(());
+        }
+        if let Some(old) = previous {
+            Self::remove_from_category_index(&env, &merchant, old);
+        }
+        Self::add_to_category_index(&env, &merchant, category);
+        env.store().set(&category_key, &category);
+
+        (MerchantCategorySet { merchant, category }).publish(&env);
+        Ok(())
+    }
+
+    /// Returns the fee category of `merchant`, or `None` if it has none (#962).
+    pub fn get_merchant_category(env: Env, merchant: Address) -> Option<u32> {
+        env.store().get(&DataKey::Merchant(MerchantDataKey::Category(merchant)))
+    }
+
+    /// Returns a page of the merchants assigned to `category` (#962).
+    ///
+    /// Order within a category is not guaranteed: a merchant moved out of a
+    /// category is replaced by the category's last merchant.
+    ///
+    /// # Arguments
+    /// * `category` - The category identifier
+    /// * `offset` - The number of merchants to skip (for pagination)
+    /// * `limit` - Maximum number of merchants to return
+    ///
+    /// # Returns
+    /// A `Vec<Address>` containing the requested page; empty past the end.
+    pub fn get_merchants_by_category(
+        env: Env,
+        category: u32,
+        offset: u64,
+        limit: u64,
+    ) -> Vec<Address> {
+        let total: u64 = env
+            .store()
+            .get(&DataKey::Merchant(MerchantDataKey::CategoryCount(category)))
+            .unwrap_or(0);
+        let end = offset.saturating_add(limit).min(total);
+
+        let mut merchants = Vec::new(&env);
+        for i in offset..end {
+            let key = DataKey::Merchant(MerchantDataKey::CategoryMerchant(category, i));
+            if let Some(merchant) = env.store().get::<Address>(&key) {
+                merchants.push_back(merchant);
+            }
+        }
+        merchants
+    }
+
+    /// Sets the platform fee rate, in basis points, for a merchant category (#962).
+    ///
+    /// Applies to merchants assigned to `category` via `set_merchant_category`
+    /// in place of the base rate from `set_fee_config`. Tier discounts and fee
+    /// waivers still apply on top. `0` is a valid rate (no platform fee).
+    ///
+    /// # Arguments
+    /// * `admin` - A multisig admin (must authorize)
+    /// * `category` - The category identifier
+    /// * `fee_bps` - The fee rate in basis points, at most 10000
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or `Unauthorized` / `InvalidBps`.
+    pub fn set_category_fee_bps(
+        env: Env,
+        admin: Address,
+        category: u32,
+        fee_bps: u32,
+    ) -> Result<(), Error> {
+        Self::require_registry_admin(&env, &admin)?;
+        if fee_bps > 10000 {
+            return Err(Error::Basic(BasicError::InvalidBps));
+        }
+        env.store().set(&DataKey::Feature(FeatureKey::CategoryFeeBps(category)), &fee_bps);
+        Ok(())
+    }
+
+    /// Returns the fee rate set for a merchant category, or `None` if unset (#962).
+    pub fn get_category_fee_bps(env: Env, category: u32) -> Option<u32> {
+        env.store().get(&DataKey::Feature(FeatureKey::CategoryFeeBps(category)))
+    }
+
     /// Turns enforcement of the merchant registry on or off (#669).
     ///
     /// When on, payments, payment requests, scheduled payments, subscriptions,
@@ -14242,6 +14375,51 @@ impl PaymentContract {
                 }
             }
         }
+    }
+
+    /// Appends `merchant` to the index of `category` (#962).
+    fn add_to_category_index(env: &Env, merchant: &Address, category: u32) {
+        let count_key = DataKey::Merchant(MerchantDataKey::CategoryCount(category));
+        let position: u64 = env.store().get(&count_key).unwrap_or(0);
+        env.store().set(
+            &DataKey::Merchant(MerchantDataKey::CategoryMerchant(category, position)),
+            merchant,
+        );
+        env.store().set(
+            &DataKey::Merchant(MerchantDataKey::CategoryPosition(merchant.clone())),
+            &position,
+        );
+        env.store().set(&count_key, &(position + 1));
+    }
+
+    /// Removes `merchant` from the index of `category` (#962). The category's
+    /// last merchant takes its slot so the indices stay contiguous.
+    fn remove_from_category_index(env: &Env, merchant: &Address, category: u32) {
+        let position_key = DataKey::Merchant(MerchantDataKey::CategoryPosition(merchant.clone()));
+        let Some(position) = env.store().get::<u64>(&position_key) else {
+            return;
+        };
+        let count_key = DataKey::Merchant(MerchantDataKey::CategoryCount(category));
+        let last_index = env.store().get::<u64>(&count_key).unwrap_or(0).saturating_sub(1);
+
+        if position != last_index {
+            let last_key =
+                DataKey::Merchant(MerchantDataKey::CategoryMerchant(category, last_index));
+            if let Some(last) = env.store().get::<Address>(&last_key) {
+                env.store().set(
+                    &DataKey::Merchant(MerchantDataKey::CategoryMerchant(category, position)),
+                    &last,
+                );
+                env.store().set(
+                    &DataKey::Merchant(MerchantDataKey::CategoryPosition(last)),
+                    &position,
+                );
+            }
+        }
+        let last_slot = DataKey::Merchant(MerchantDataKey::CategoryMerchant(category, last_index));
+        env.store().remove(&last_slot);
+        env.store().remove(&position_key);
+        env.store().set(&count_key, &last_index);
     }
 
     fn require_registry_admin(env: &Env, admin: &Address) -> Result<(), Error> {
@@ -18724,6 +18902,9 @@ mod test_seat_bounds;
 
 #[cfg(test)]
 mod test_merchant_registry;
+
+#[cfg(test)]
+mod test_merchant_category;
 
 #[cfg(test)]
 mod test_mandates;

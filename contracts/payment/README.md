@@ -1355,6 +1355,30 @@ Merchants can onboard with an on-chain profile, and admins can deactivate them. 
 
 Emits `MerchantRegistered`, `MerchantProfileUpdated`, `MerchantDeactivated`, `MerchantReactivated` and `RequireRegisteredMerchantsSet` (see [Merchant Registry Events](#merchant-registry-events)).
 
+### Merchant Categories and Category Fee Rates (Issue #962)
+
+Admins can assign a registered merchant a numeric category (for example a high-risk group such as travel or digital goods) and set a platform fee rate per category. A merchant in a category with a rate pays that rate instead of the base rate from `set_fee_config`. Tier discounts and fee waivers still apply on top.
+
+| Function | Parameters | Returns | Must authorize |
+| --- | --- | --- | --- |
+| `set_merchant_category` | `admin: Address`, `merchant: Address`, `category: u32` | `Result<(), Error>` | `admin` (multi-sig admin) |
+| `get_merchant_category` | `merchant: Address` | `Option<u32>` (`None` if unset) | — |
+| `set_category_fee_bps` | `admin: Address`, `category: u32`, `fee_bps: u32` | `Result<(), Error>` | `admin` (multi-sig admin) |
+| `get_category_fee_bps` | `category: u32` | `Option<u32>` (`None` if unset) | — |
+| `get_merchants_by_category` | `category: u32`, `offset: u64`, `limit: u64` | `Vec<Address>` (one page, empty past the end) | — |
+
+- **Assigning.** Setting a merchant's category replaces any previous one and emits `MerchantCategorySet`. Setting the category it already has does nothing and emits nothing.
+- **Rates.** `fee_bps` is at most `10000`; `0` is a valid rate (no platform fee for that category). A merchant whose category has no rate, or who has no category, pays the base rate.- **Listing.** `get_merchants_by_category` pages through the merchants of one category. Order is not guaranteed: when a merchant leaves a category, the category's last merchant takes its place.
+- **Scope.** The category rate is used by `get_effective_fee_bps`. `get_effective_fee_for_payment` still uses the base rate.
+- **Storage.** The category is kept beside the merchant profile rather than inside `MerchantProfile`, so profiles stored before this feature keep decoding unchanged.
+
+**Errors:**
+- `BasicError::Unauthorized` (100) — the caller is not a multi-sig admin.
+- `PaymentError::MerchantNotRegistered` (241) — `set_merchant_category`: the merchant has no profile.
+- `BasicError::InvalidBps` (125) — `set_category_fee_bps`: `fee_bps` exceeds `10000`.
+
+**Events:** `set_merchant_category` emits `MerchantCategorySet` (`merchant`, `category`).
+
 ### Payout Schedules
 
 | Function                                                 | Description                                                          |
@@ -1455,7 +1479,7 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | `grant_fee_waiver(admin, merchant, config)`         | Grant a merchant a temporary or permanent fee waiver.                              |
 | `revoke_fee_waiver(admin, merchant)`                | Revoke a merchant's fee waiver.                                                    |
 | `get_fee_waiver(merchant)`                          | Return a merchant's `FeeWaiver` record if one exists.                              |
-| `get_effective_fee_bps(merchant)`                   | Return the effective fee in basis points for a merchant after applying any waiver. |
+| `get_effective_fee_bps(merchant)`                   | Return the effective fee in basis points for a merchant after applying any category rate (#962), tier discount and waiver. |
 | `configure_fee_rebate(admin, config)`               | Configure volume-based fee rebate thresholds.                                      |
 | `get_rebate_accrual(merchant)`                      | Return a merchant's accrued rebate balance.                                        |
 | `claim_fee_rebate(merchant)`                        | Merchant claims their accrued fee rebate.                                          |
@@ -1764,6 +1788,7 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `PaymentCancelled`            | `PaymentCancelled`            | `payment_id`, `cancelled_by`, `timestamp`                 | `cancel_payment()` succeeds                                                           |
 | `PaymentExpired`              | `PaymentExpired`              | `payment_id`, `customer`, `payer`, `refunded_amount`, `expired_at` | `expire_payment()` called after expiration window passes                  |
 | `MerchantDefaultExpirySet`    | `MerchantDefaultExpirySet`    | `merchant`, `seconds`                                     | `set_default_payment_expiry()` updates or clears a merchant's default expiry duration |
+| `MerchantCategorySet`         | `MerchantCategorySet`         | `merchant`, `category`                                    | `set_merchant_category()` assigns a merchant's fee category (not emitted for a no-op) |
 | `PaymentHookRegistered`       | `PaymentHookRegistered`       | `hook_id`, `subscriber`, `event_count`                    | `register_payment_hook()` succeeds                                                    |
 | `PaymentHookDeregistered`     | `PaymentHookDeregistered`     | `hook_id`, `subscriber`                                   | `deregister_payment_hook()` deactivates a hook                                        |
 | `PaymentHookInvocationFailed` | `PaymentHookInvocationFailed` | `hook_id`, `subscriber`, `event_type`, `payment_id`       | A subscriber contract panicked or returned an error during hook invocation            |
@@ -1917,6 +1942,7 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | Event                           | Topic Name                      | Payload Fields                      | Fires When                                                      |
 | ------------------------------- | ------------------------------- | ----------------------------------- | --------------------------------------------------------------- |
 | `MerchantRegistered`            | `merchant_registered`           | `merchant`, `name`, `metadata_hash` | `register_merchant()` creates an active profile                 |
+| `MerchantCategorySet`           | `merchant_category_set`         | `merchant`, `category`              | `set_merchant_category()` assigns a merchant's fee category     |
 | `MerchantProfileUpdated`        | `merchant_profile_updated`      | `merchant`, `name`, `metadata_hash` | `update_merchant_profile()` changes the name or metadata hash   |
 | `MerchantDeactivated`           | `merchant_deactivated`          | `merchant`, `admin`                 | `deactivate_merchant()` marks the merchant inactive             |
 | `MerchantReactivated`           | `merchant_reactivated`          | `merchant`, `admin`                 | `reactivate_merchant()` marks the merchant active again         |
