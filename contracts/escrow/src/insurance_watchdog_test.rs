@@ -324,6 +324,70 @@ fn test_approve_claim_validation() {
     assert_eq!(pool.total_claims_paid, 0);
 }
 
+// ── Claim window ─────────────────────────────────────────────────────────────
+
+const CLAIM_WINDOW: u64 = 3_600;
+
+#[test]
+fn test_claim_window_defaults_to_no_deadline() {
+    let s = setup();
+    s.client
+        .set_insurance_config(&s.admin, &insurance_config(0, 10_000, true));
+    let escrow_id = create_escrow(&s, AMOUNT);
+    assert_eq!(s.client.get_insurance_claim_deadline(&escrow_id), None);
+
+    resolve_for_customer(&s, escrow_id);
+    assert_eq!(s.client.get_insurance_claim_deadline(&escrow_id), None);
+
+    set_time(&s, START + INACTIVITY * 365);
+    assert_eq!(s.client.file_insurance_claim(&s.admin, &escrow_id, &1), 1);
+}
+
+#[test]
+fn test_claim_window_runs_from_close_time() {
+    let s = setup();
+    s.client
+        .set_insurance_config(&s.admin, &insurance_config(0, 10_000, true));
+
+    let stranger = Address::generate(&s.env);
+    assert_eq!(
+        s.client
+            .try_set_insurance_claim_window(&stranger, &CLAIM_WINDOW),
+        Err(Ok(Error::Basic(BasicError::Unauthorized)))
+    );
+    s.client.set_insurance_claim_window(&s.admin, &CLAIM_WINDOW);
+
+    let escrow_id = create_escrow(&s, AMOUNT);
+    let closed_at = START + 100;
+    set_time(&s, closed_at);
+    resolve_for_customer(&s, escrow_id);
+
+    let deadline = closed_at + CLAIM_WINDOW;
+    assert_eq!(s.client.get_insurance_claim_deadline(&escrow_id), Some(deadline));
+
+    // The deadline is inclusive.
+    set_time(&s, deadline);
+    assert_eq!(s.client.file_insurance_claim(&s.admin, &escrow_id, &1), 1);
+
+    set_time(&s, deadline + 1);
+    assert_eq!(
+        s.client.try_file_insurance_claim(&s.admin, &escrow_id, &1),
+        Err(Ok(Error::Basic(BasicError::ClaimWindowClosed)))
+    );
+}
+
+#[test]
+fn test_claim_deadline_is_none_until_escrow_closes() {
+    let s = setup();
+    s.client
+        .set_insurance_config(&s.admin, &insurance_config(0, 10_000, true));
+    s.client.set_insurance_claim_window(&s.admin, &CLAIM_WINDOW);
+    let escrow_id = create_escrow(&s, AMOUNT);
+
+    assert_eq!(s.client.get_insurance_claim_deadline(&escrow_id), None);
+    assert_eq!(s.client.get_insurance_claim_deadline(&999), None);
+}
+
 // ── Watchdog auto-release ────────────────────────────────────────────────────
 
 #[test]

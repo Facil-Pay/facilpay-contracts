@@ -25,7 +25,7 @@ pub struct ThirdPartyResolver {
 - `ThirdPartyResolverRemoved` - Emitted when resolver is removed
 
 ### Functions Added
-1. `assign_third_party_resolver(env, caller, escrow_id, resolver)` - Assigns a resolver
+1. `assign_third_party_resolver(env, caller, escrow_id, resolver, resolve_by)` - Assigns a resolver with a deadline; after `resolve_by`, anyone can call `revert_to_admin_resolution(env, escrow_id)`
 2. `remove_third_party_resolver(env, caller, escrow_id)` - Removes the resolver
 3. `get_third_party_resolver(env, escrow_id)` - Returns resolver info
 
@@ -202,7 +202,7 @@ Error range updated: `(300..=328)` in error conversion
 ### Third-Party Resolver
 ```rust
 // Assign resolver
-escrow_contract.assign_third_party_resolver(&env, &customer, escrow_id, &resolver);
+escrow_contract.assign_third_party_resolver(&env, &customer, escrow_id, &resolver, &resolve_by);
 
 // Resolver can now resolve disputes
 escrow_contract.resolve_dispute(&env, &resolver, escrow_id, true);

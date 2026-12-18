@@ -272,6 +272,16 @@ let max_coverage = (escrow.amount * config.max_coverage_bps) / 10000;
 
 The submitted `amount` must be less than or equal to `max_coverage`; otherwise the function reverts with `Error::Basic(BasicError::Unauthorized)`.
 
+### Claim window
+
+The claim window is a separate per-contract setting, stored under `ConfigKey::InsuranceClaimWindow`, rather than a field on `InsuranceConfig`. Keeping it separate means existing `InsuranceConfig` values remain readable and, when no window has been set, claims have no deadline.
+
+| Parameter | Type | Unit | Meaning |
+| :----- | :--- | :--- | :------- |
+| `claim_window_seconds` | `u64` | seconds | How long after an escrow is closed (resolved or cancelled) claims may still be filed. `0` removes the deadline. |
+
+The close time is recorded for each escrow when it moves to `Resolved` or `Cancelled`. Escrows closed before this was recorded fall back to `last_activity_at`. A claim filed after `closed_at + claim_window_seconds` reverts with `Error::Basic(BasicError::ClaimWindowClosed)`. The deadline itself is still valid.
+
 ### Function reference
 
 | Function | Signature | Auth | Requirements | Errors |
@@ -279,7 +289,9 @@ The submitted `amount` must be less than or equal to `max_coverage`; otherwise t
 | `set_insurance_config` | `set_insurance_config(env: Env, admin: Address, config: InsuranceConfig) -> Result<(), Error>` | `admin.require_auth()` | Caller must be in the multisig admin set; contract must not be paused | `Error::Basic(BasicError::Unauthorized)` when the signer is not an admin; `Error::Basic(BasicError::ContractPaused)` when paused |
 | `get_insurance_pool` | `get_insurance_pool(env: Env, token: Address) -> InsurancePool` | None | Reads the pool for a token; returns a zeroed default if no pool exists | None (`panic` only if storage is structurally invalid) |
 | `opt_into_insurance` | `opt_into_insurance(env: Env, escrow_id: u64) -> Result<(), Error>` | None | `InsuranceConfig` must exist and `enabled` must be `true`; the escrow must be in `EscrowStatus::Locked` | `Error::Basic(BasicError::Unauthorized)` when insurance is disabled or config is missing; `Error::Escrow(EscrowError::InvalidStatus)` when the escrow is not `Locked` |
-| `file_insurance_claim` | `file_insurance_claim(env: Env, admin: Address, escrow_id: u64, amount: i128) -> Result<u64, Error>` | `admin.require_auth()` | Caller must be in the multisig admin set; escrow status must be `Resolved` or `Cancelled`; `amount <= max_coverage` | `Error::Basic(BasicError::Unauthorized)` for non-admins, missing config, or over-coverage claims; `Error::Escrow(EscrowError::InvalidStatus)` when the escrow is neither `Resolved` nor `Cancelled` |
+| `set_insurance_claim_window` | `set_insurance_claim_window(env: Env, admin: Address, claim_window_seconds: u64) -> Result<(), Error>` | `admin.require_auth()` | Caller must be in the multisig admin set; contract must not be paused | `Error::Basic(BasicError::Unauthorized)` when the signer is not an admin; `Error::Basic(BasicError::ContractPaused)` when paused |
+| `get_insurance_claim_deadline` | `get_insurance_claim_deadline(env: Env, escrow_id: u64) -> Option<u64>` | None | Returns `closed_at + claim_window_seconds` as a ledger timestamp. Returns `None` when no window is set, the escrow does not exist, or the escrow is not `Resolved` or `Cancelled` | None (`None` is returned instead of an error) |
+| `file_insurance_claim` | `file_insurance_claim(env: Env, admin: Address, escrow_id: u64, amount: i128) -> Result<u64, Error>` | `admin.require_auth()` | Caller must be in the multisig admin set; escrow status must be `Resolved` or `Cancelled`; the claim window, if set, must not have closed; `amount <= max_coverage` | `Error::Basic(BasicError::Unauthorized)` for non-admins, missing config, or over-coverage claims; `Error::Escrow(EscrowError::InvalidStatus)` when the escrow is neither `Resolved` nor `Cancelled`; `Error::Basic(BasicError::ClaimWindowClosed)` when the claim is filed after the deadline |
 | `approve_claim` | `approve_claim(env: Env, admin: Address, claim_id: u64) -> Result<(), Error>` | `admin.require_auth()` | Claim must exist and not already be approved; pool must hold enough balance | `Error::Escrow(EscrowError::NotFound)` if the claim does not exist; `Error::Escrow(EscrowError::AlreadyProcessed)` if already approved; `Error::Escrow(EscrowError::InvalidStatus)` if the pool balance is insufficient |
 
 ### Insurance lifecycle
@@ -289,6 +301,15 @@ The submitted `amount` must be less than or equal to `max_coverage`; otherwise t
 3. After the escrow is resolved or cancelled, an admin can file a claim with `file_insurance_claim` and a claim amount up to the configured `max_coverage_bps` share.
 4. An admin can then approve the claim with `approve_claim`, which transfers funds from the insurance pool to the original customer (`claim.claimant`) and marks the claim as paid.
 5. Pool balances change in two directions: premium collection increases `balance` and `total_premiums_collected`, while approved payouts reduce `balance` and increase `total_claims_paid`.
+6. If a claim window is set with `set_insurance_claim_window`, claims must be filed within `claim_window_seconds` of the escrow closing. `get_insurance_claim_deadline` returns the cutoff.
+
+### Events
+
+| Event | Topic | Fields | When |
+| :---- | :---- | :----- | :--- |
+| `InsuranceClaimWindowUpdated` | `insurance_claim_window_updated` | `claim_window_seconds`, `admin` | `set_insurance_claim_window` succeeds |
+
+Other insurance functions emit no events.
 
 ---
 
@@ -744,7 +765,22 @@ Returns the full `ClawbackRequest` record including `escrow_id`, `initiated_by`,
 
 ## Recurring Escrows (Templates)
 
-`create_escrow_from_template(customer, template_id) -> escrow_id` creates one escrow from a reusable `EscrowTemplate` (`template_id, owner, token, amount, release_delay_seconds, description, created_at, active`, set up via `create_template` and turned off via `deactivate_template`). Retainer-style agreements that need a fresh escrow every period build on top of this with a recurring schedule.
+`create_escrow_from_template(customer, template_id) -> escrow_id` creates one escrow from a reusable `EscrowTemplate` (`template_id, owner, token, amount, release_delay_seconds, description, created_at, active, version`, set up via `create_template` and turned off via `deactivate_template`). Retainer-style agreements that need a fresh escrow every period build on top of this with a recurring schedule.
+
+### Updating a template
+
+```
+update_template(owner, template_id, amount, release_delay_seconds, description) -> ()
+```
+
+- `owner` must authorize and must be the template's `owner`.
+- Replaces `amount`, `release_delay_seconds` and `description`, and increments `version` (a new template starts at `version = 1`). `template_id`, `owner`, `token`, `created_at` and `active` are unchanged.
+- Escrows already created from the template keep the values they were created with. Recurring schedules read the template on every trigger, so they use the new values from their next trigger onwards.
+- `EscrowError::TemplateNotFound` — no template with this id.
+- `BasicError::Unauthorized` — `owner` is not the template owner.
+- `EscrowError::TemplateInactive` — the template was deactivated (deactivated templates cannot be updated).
+- `EscrowError::InvalidTemplateParams` (`349`) — `amount` is not positive.
+- Emits `TemplateUpdated { template_id, owner, version }` (topic `template_updated`).
 
 ### Creating a schedule
 
@@ -755,7 +791,7 @@ create_recurring_escrow_schedule(customer, template_id, interval, count) -> sche
 - `customer` must authorize; they fund every escrow the schedule goes on to create.
 - `template_id` must reference an existing, active template (`EscrowError::TemplateNotFound` / `TemplateInactive` otherwise).
 - `interval` (seconds between escrows) and `count` (total number of escrows the schedule will create) must both be non-zero (`EscrowError::InvalidRecurringScheduleParams` otherwise).
-- Stores a `RecurringEscrowSchedule { schedule_id, customer, template_id, interval, total_count, created_count: 0, next_due_at, active: true }` with `next_due_at = now + interval` — the schedule governs escrows *after* this call, it does not create one itself.
+- Stores a `RecurringEscrowSchedule { schedule_id, customer, template_id, interval, total_count, created_count: 0, next_due_at, active: true, paused_at: None }` with `next_due_at = now + interval` — the schedule governs escrows *after* this call, it does not create one itself.
 - Emits `RecurringEscrowScheduleCreated { schedule_id, customer, template_id, next_due_at }` (topic `recurring_escrow_created`).
 
 ### Triggering the next escrow
@@ -768,6 +804,7 @@ Permissionless — anyone may call this once the next escrow is due; the custome
 
 - `EscrowError::RecurringScheduleNotFound` — no schedule with this id.
 - `EscrowError::RecurringScheduleInactive` — the schedule was cancelled via `cancel_recurring_escrow_schedule`.
+- `EscrowError::RecurringSchedulePaused` (`350`) — the schedule is paused via `pause_recurring_escrow_schedule`; resume it first.
 - `EscrowError::RecurringScheduleComplete` — `created_count` already reached `total_count`.
 - `EscrowError::TemplateNotFound` / `TemplateInactive` — the underlying template has since been removed or deactivated. This is re-checked fresh on every call rather than cached on the schedule (returning an error rolls back any storage writes made during the call, so a flag can't be persisted on this path) — since there is no way to reactivate a template once deactivated, re-checking it has the same effect: the schedule is permanently stopped from here on.
 - `ActionError::NotReady` — called before `next_due_at`.
@@ -783,6 +820,32 @@ cancel_recurring_escrow_schedule(customer, schedule_id) -> ()
 - `EscrowError::RecurringScheduleNotFound` if the schedule does not exist.
 - Marks the schedule inactive; a subsequent `trigger_next_recurring_escrow` call fails with `RecurringScheduleInactive`. Calling it again on an already-inactive schedule succeeds as a no-op.
 - Emits `RecurringEscrowScheduleCancelled { schedule_id }` (topic `recurring_escrow_cancelled`).
+
+### Pausing a schedule
+
+```
+pause_recurring_escrow_schedule(customer, schedule_id) -> ()
+```
+
+- `customer` must authorize and must match the schedule's `customer` (`BasicError::Unauthorized` otherwise).
+- `EscrowError::RecurringScheduleNotFound` if the schedule does not exist.
+- `EscrowError::RecurringScheduleInactive` if the schedule was cancelled.
+- `EscrowError::RecurringSchedulePaused` (`350`) if the schedule is already paused.
+- Sets `paused_at` to the current ledger timestamp. While paused, `trigger_next_recurring_escrow` fails with `RecurringSchedulePaused`.
+- Emits `RecurringEscrowSchedulePaused { schedule_id, paused_at }` (topic `recurring_escrow_paused`).
+
+### Resuming a schedule
+
+```
+resume_recurring_escrow_schedule(customer, schedule_id) -> ()
+```
+
+- `customer` must authorize and must match the schedule's `customer` (`BasicError::Unauthorized` otherwise).
+- `EscrowError::RecurringScheduleNotFound` if the schedule does not exist.
+- `EscrowError::RecurringScheduleInactive` if the schedule was cancelled.
+- `EscrowError::RecurringScheduleNotPaused` (`351`) if the schedule is not paused.
+- Moves `next_due_at` forward by the paused duration (`now - paused_at`), clears `paused_at`, so the remaining time until the next escrow is unchanged by the pause.
+- Emits `RecurringEscrowScheduleResumed { schedule_id, paused_duration, next_due_at }` (topic `recurring_escrow_resumed`).
 
 ### Querying a schedule
 
@@ -1680,6 +1743,35 @@ The merchant can record on-chain that they accept an escrow. Acceptance is one-w
 | `336` | `MilestoneAmendmentAlreadyExists` | `propose_milestone_amendment` | An amendment is already stored for this milestone |
 | `337` | `MilestoneAmendmentNotFound` | `accept_milestone_amendment`, `reject_milestone_amendment` | No amendment for this milestone |
 | `338` | `MilestoneAmendmentAlreadyAccepted` | `accept_milestone_amendment` | The amendment was already accepted |
+
+### `ActionError` codes 352–354 (issue #980)
+
+| Code | Variant | Returned by | Meaning |
+| --- | --- | --- | --- |
+| `352` | `ResolverDeadlineNotPassed` | `revert_to_admin_resolution` | The resolver's `resolve_by` has not yet passed (`now <= resolve_by`) |
+| `353` | `ResolverNotAssigned` | `revert_to_admin_resolution` | The escrow has no third-party resolver to revert from |
+| `354` | `InvalidResolverDeadline` | `assign_third_party_resolver` | `resolve_by` is not later than the current ledger timestamp |
+
+## Third-Party Dispute Resolvers: Deadline (issue #980)
+
+An assigned third-party resolver has until `resolve_by` (a ledger timestamp) to resolve a dispute. While a resolver is assigned, only that resolver can call `resolve_dispute` or `resolve_dispute_split`. Once `resolve_by` has passed, anyone can call `revert_to_admin_resolution` to remove the resolver, which restores admin resolution.
+
+### Functions
+
+| Function | Parameters | Returns | Auth |
+| --- | --- | --- | --- |
+| `assign_third_party_resolver` | `caller: Address`, `escrow_id: u64`, `resolver: Address`, `resolve_by: u64` | `Result<(), Error>` | `caller` (customer or merchant) |
+| `revert_to_admin_resolution` | `escrow_id: u64` | `Result<(), Error>` | None; callable by anyone |
+
+- `assign_third_party_resolver` stores `resolve_by` on the resolver record. It must be later than the current ledger timestamp (`ActionError::InvalidResolverDeadline` otherwise).
+- `revert_to_admin_resolution` requires the escrow to be `Disputed` (`ActionError::NotDisputed`), a resolver to be assigned (`ActionError::ResolverNotAssigned`), and `now > resolve_by` (`ActionError::ResolverDeadlineNotPassed` otherwise). It removes the resolver and emits `ResolverDeadlineMissed`. The escrow stays `Disputed`, so an admin can then call `resolve_dispute`.
+- Both functions return `EscrowError::NotFound` (`200`) for an unknown `escrow_id`. Both fail with `BasicError::ContractPaused` (`103`) while the contract is paused.
+
+### Events
+
+| Event | Topic | Payload fields | Fires when |
+| --- | --- | --- | --- |
+| `ResolverDeadlineMissed` | `resolver_deadline_missed` | `escrow_id`, `resolver`, `resolve_by` | `revert_to_admin_resolution` succeeds |
 
 ---
 
