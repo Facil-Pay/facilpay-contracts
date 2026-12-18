@@ -57,6 +57,8 @@ pub enum ConfigKey {
     RecurringPaymentBatchLimit,
     // Issue #903: cap on open payment requests per (merchant, customer)
     MaxOpenRequests,
+    // Issue #958: the single scheduled platform fee promotion
+    FeePromotion,
 }
 
 #[derive(Clone)]
@@ -115,6 +117,10 @@ pub const MAX_STATUS_HISTORY: u32 = 10;
 /// Rolling window, in seconds, over which a merchant's skip cap is counted (#666).
 pub const SKIP_WINDOW_SECONDS: u64 = 365 * 86400;
 
+/// Length, in seconds, of the 30-day month used to normalise subscription
+/// intervals in `get_customer_subscription_spend` (#964).
+pub const SPEND_MONTH_SECONDS: u64 = 30 * 86400;
+
 #[derive(Clone)]
 #[contracttype]
 pub enum SubscriptionKey {
@@ -162,6 +168,8 @@ pub enum FeatureKey {
     RouteOptions(Address, Address),
     PendingChannelSettlement(u64),
     SubscriptionLastAnnouncedCycle(u64),
+    // Issue #962: platform fee rate (bps) for a merchant category
+    CategoryFeeBps(u32),
 }
 
 #[derive(Clone)]
@@ -408,6 +416,10 @@ pub enum FeatureExtError {
     // Issue #901: rolling reserve on merchant payouts
     InvalidRollingReserve = 551,
     NoReleasableReserve = 552,
+    // Issue #958: fee promotion window ends before it starts or has already ended
+    InvalidFeePromotion = 553,
+    // Issue #958: no scheduled fee promotion to cancel
+    FeePromotionNotFound = 554,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -455,7 +467,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (550..=552).contains(&code) {
+            if (550..=554).contains(&code) {
                 return Ok(Error::FeatureExt(unsafe {
                     core::mem::transmute::<u32, FeatureExtError>(code)
                 }));
@@ -578,6 +590,12 @@ pub enum MerchantDataKey {
     RollingReserveHead(Address),
     RollingReserveCount(Address),
     RollingReserveHeld(Address, Address),
+    // Issue #962: merchant fee category, and a paginated index of merchants per
+    // category (position of each merchant inside its category list).
+    Category(Address),
+    CategoryCount(u32),
+    CategoryMerchant(u32, u64),
+    CategoryPosition(Address),
 }
 
 // State and proposal data keys
@@ -1935,6 +1953,14 @@ pub struct MerchantDefaultExpirySet {
     pub seconds: u64,
 }
 
+// Issue #962: merchant fee category assignment event
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantCategorySet {
+    pub merchant: Address,
+    pub category: u32,
+}
+
 // Issue #674: payment lifecycle event types for hooks
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
@@ -2414,6 +2440,16 @@ pub struct FeeConfig {
     pub active: bool,
 }
 
+/// A time-bound platform fee rate (#958). Applies while
+/// `starts_at <= now < ends_at`.
+#[derive(Clone)]
+#[contracttype]
+pub struct FeePromotion {
+    pub fee_bps: u32,
+    pub starts_at: u64,
+    pub ends_at: u64,
+}
+
 #[derive(Clone)]
 #[contracttype]
 pub struct MerchantFeeRecord {
@@ -2568,6 +2604,22 @@ pub struct ConditionalPaymentCreated {
 pub struct FeeConfigUpdated {
     pub fee_bps: u32,
     pub treasury: Address,
+}
+
+// Issue #958: time-bound platform fee promotions
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeePromotionScheduled {
+    pub fee_bps: u32,
+    pub starts_at: u64,
+    pub ends_at: u64,
+    pub scheduled_by: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeePromotionCancelled {
+    pub cancelled_by: Address,
 }
 
 #[contractevent]
@@ -10161,6 +10213,87 @@ impl PaymentContract {
         result
     }
 
+    /// Spend summary over a customer's subscriptions billed in `token` (#964).
+    ///
+    /// Only `Active` subscriptions are counted; paused, cancelled, expired,
+    /// in-dunning and suspended subscriptions are excluded. Returns
+    /// `(active_count, monthly_equivalent, next_30_days_due)`:
+    /// - `active_count` – number of matching active subscriptions.
+    /// - `monthly_equivalent` – sum of `amount` normalised to a 30-day month,
+    ///   i.e. `amount * SPEND_MONTH_SECONDS / interval` per subscription.
+    /// - `next_30_days_due` – sum of charges billed within the next 30 days,
+    ///   including overdue cycles. Cycles that are not charged (inside a free
+    ///   trial, or at/after `ends_at`) are not counted.
+    ///
+    /// Read-only: no authorisation required, no errors, no events.
+    pub fn get_customer_subscription_spend(
+        env: Env,
+        customer: Address,
+        token: Address,
+    ) -> (u32, i128, i128) {
+        let total: u64 = env
+            .store()
+            .get(&DataKey::Customer(CustomerDataKey::SubscriptionCount(
+                customer.clone(),
+            )))
+            .unwrap_or(0);
+        let window_end = env.ledger().timestamp().saturating_add(SPEND_MONTH_SECONDS);
+
+        let mut active_count: u32 = 0;
+        let mut monthly_equivalent: i128 = 0;
+        let mut next_30_days_due: i128 = 0;
+
+        for i in 0..total {
+            if let Some(sub_id) =
+                env.store()
+                    .get::<u64>(&DataKey::Customer(CustomerDataKey::Subscriptions(
+                        customer.clone(),
+                        i,
+                    )))
+            {
+                if let Some(sub) = env
+                    .store()
+                    .get::<Subscription>(&DataKey::Subscription(SubscriptionKey::Data(sub_id)))
+                {
+                    if sub.status != SubscriptionStatus::Active
+                        || sub.token != token
+                        || sub.interval == 0
+                    {
+                        continue;
+                    }
+
+                    active_count = active_count.saturating_add(1);
+                    monthly_equivalent = monthly_equivalent.saturating_add(
+                        sub.amount.saturating_mul(SPEND_MONTH_SECONDS as i128)
+                            / sub.interval as i128,
+                    );
+
+                    // First cycle that is actually billed: cycles that fall inside
+                    // a free trial are skipped without a charge.
+                    let mut first = sub.next_payment_at;
+                    if sub.trial_data.ends_at > first {
+                        let skipped = (sub.trial_data.ends_at - first - 1) / sub.interval + 1;
+                        first = first.saturating_add(skipped.saturating_mul(sub.interval));
+                    }
+
+                    // No charge at or after `ends_at` (0 = no hard end).
+                    let mut limit = window_end;
+                    if sub.ends_at > 0 {
+                        limit = limit.min(sub.ends_at - 1);
+                    }
+
+                    if first <= limit {
+                        let cycles = ((limit - first) / sub.interval + 1) as i128;
+                        next_30_days_due = next_30_days_due
+                            .saturating_add(sub.amount.saturating_mul(cycles));
+                    }
+                }
+            }
+        }
+
+        (active_count, monthly_equivalent, next_30_days_due)
+    }
+
     /// Paginated list of subscriptions for a merchant.
     pub fn get_subscriptions_by_merchant(
         env: Env,
@@ -11278,6 +11411,77 @@ impl PaymentContract {
             .ok_or(Error::Feature(FeatureError::FeeConfigNotFound))
     }
 
+    /// Schedules a time-bound platform fee promotion (#958).
+    ///
+    /// While `starts_at <= now < ends_at`, `get_effective_fee_bps` uses `fee_bps`
+    /// in place of the base rate. A lower category rate (#962) still wins, and
+    /// waivers and tier discounts still apply on top. Scheduling replaces any
+    /// promotion already scheduled.
+    ///
+    /// # Arguments
+    /// * `admin` - A multisig admin (must authorize)
+    /// * `fee_bps` - The promotional fee rate in basis points, at most 10000
+    /// * `starts_at` - Ledger timestamp at which the promotion starts (inclusive)
+    /// * `ends_at` - Ledger timestamp at which the promotion ends (exclusive)
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or `Unauthorized` / `InvalidBps` / `InvalidFeePromotion`.
+    pub fn schedule_fee_promotion(
+        env: Env,
+        admin: Address,
+        fee_bps: u32,
+        starts_at: u64,
+        ends_at: u64,
+    ) -> Result<(), Error> {
+        Self::require_registry_admin(&env, &admin)?;
+        if fee_bps > 10000 {
+            return Err(Error::Basic(BasicError::InvalidBps));
+        }
+        if starts_at >= ends_at || ends_at <= env.ledger().timestamp() {
+            return Err(Error::FeatureExt(FeatureExtError::InvalidFeePromotion));
+        }
+        let promotion = FeePromotion {
+            fee_bps,
+            starts_at,
+            ends_at,
+        };
+        env.store().set(&DataKey::Config(ConfigKey::FeePromotion), &promotion);
+        (FeePromotionScheduled {
+            fee_bps,
+            starts_at,
+            ends_at,
+            scheduled_by: admin,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancels the scheduled fee promotion, including one currently in its window (#958).
+    ///
+    /// # Arguments
+    /// * `admin` - A multisig admin (must authorize)
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or `Unauthorized` / `FeePromotionNotFound`.
+    pub fn cancel_fee_promotion(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_registry_admin(&env, &admin)?;
+        let key = DataKey::Config(ConfigKey::FeePromotion);
+        if !env.store().has(&key) {
+            return Err(Error::FeatureExt(FeatureExtError::FeePromotionNotFound));
+        }
+        env.store().remove(&key);
+        (FeePromotionCancelled {
+            cancelled_by: admin,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Returns the scheduled fee promotion, if any (#958).
+    pub fn get_fee_promotion(env: Env) -> Option<FeePromotion> {
+        env.store().get(&DataKey::Config(ConfigKey::FeePromotion))
+    }
+
     /// Admin sets the maximum forward chain depth.
     ///
     /// # Arguments
@@ -11915,10 +12119,29 @@ impl PaymentContract {
             Some(c) => c,
         };
 
+        // Issue #962: a merchant in a category with a configured rate pays that
+        // rate instead of the platform base rate.
+        let category_bps = PaymentContract::get_merchant_category(env.clone(), merchant.clone())
+            .and_then(|category| PaymentContract::get_category_fee_bps(env.clone(), category));
+
+        // Issue #958: inside a promotion window the promotional rate replaces the
+        // base rate, but a lower category rate still takes precedence.
+        let now = env.ledger().timestamp();
+        let promotion: Option<FeePromotion> =
+            env.store().get(&DataKey::Config(ConfigKey::FeePromotion));
+        let promotion = promotion.filter(|p| p.starts_at <= now && now < p.ends_at);
+
+        let base_bps = match (promotion, category_bps) {
+            (Some(p), Some(category)) => p.fee_bps.min(category),
+            (Some(p), None) => p.fee_bps,
+            (None, Some(category)) => category,
+            (None, None) => config.fee_bps,
+        };
+
         // Get merchant's tier discount
         let record = PaymentContract::get_or_default_merchant_fee_record(&env, merchant.clone());
         let tier_discount = PaymentContract::get_tier_discount_bps(&record.fee_tier);
-        let tier_adjusted_bps = config.fee_bps - (config.fee_bps * tier_discount) / 10000;
+        let tier_adjusted_bps = base_bps - (base_bps * tier_discount) / 10000;
 
         // Get waiver discount
         let waiver = PaymentContract::get_fee_waiver(env.clone(), merchant);
@@ -13760,6 +13983,117 @@ impl PaymentContract {
             .get(&DataKey::Merchant(MerchantDataKey::Profile(merchant)))
     }
 
+    /// Assigns a fee category to a registered merchant (#962).
+    ///
+    /// A merchant in a category with a rate set by `set_category_fee_bps` pays
+    /// that rate instead of the platform base rate. Setting the category a
+    /// merchant already has does nothing.
+    ///
+    /// # Arguments
+    /// * `admin` - A multisig admin (must authorize)
+    /// * `merchant` - The registered merchant to categorise
+    /// * `category` - The category identifier
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or `Unauthorized` / `MerchantNotRegistered`.
+    pub fn set_merchant_category(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+        category: u32,
+    ) -> Result<(), Error> {
+        Self::require_registry_admin(&env, &admin)?;
+        let profile_key = DataKey::Merchant(MerchantDataKey::Profile(merchant.clone()));
+        if !env.store().has(&profile_key) {
+            return Err(Error::Payment(PaymentError::MerchantNotRegistered));
+        }
+
+        let category_key = DataKey::Merchant(MerchantDataKey::Category(merchant.clone()));
+        let previous: Option<u32> = env.store().get(&category_key);
+        if previous == Some(category) {
+            return Ok(());
+        }
+        if let Some(old) = previous {
+            Self::remove_from_category_index(&env, &merchant, old);
+        }
+        Self::add_to_category_index(&env, &merchant, category);
+        env.store().set(&category_key, &category);
+
+        (MerchantCategorySet { merchant, category }).publish(&env);
+        Ok(())
+    }
+
+    /// Returns the fee category of `merchant`, or `None` if it has none (#962).
+    pub fn get_merchant_category(env: Env, merchant: Address) -> Option<u32> {
+        env.store().get(&DataKey::Merchant(MerchantDataKey::Category(merchant)))
+    }
+
+    /// Returns a page of the merchants assigned to `category` (#962).
+    ///
+    /// Order within a category is not guaranteed: a merchant moved out of a
+    /// category is replaced by the category's last merchant.
+    ///
+    /// # Arguments
+    /// * `category` - The category identifier
+    /// * `offset` - The number of merchants to skip (for pagination)
+    /// * `limit` - Maximum number of merchants to return
+    ///
+    /// # Returns
+    /// A `Vec<Address>` containing the requested page; empty past the end.
+    pub fn get_merchants_by_category(
+        env: Env,
+        category: u32,
+        offset: u64,
+        limit: u64,
+    ) -> Vec<Address> {
+        let total: u64 = env
+            .store()
+            .get(&DataKey::Merchant(MerchantDataKey::CategoryCount(category)))
+            .unwrap_or(0);
+        let end = offset.saturating_add(limit).min(total);
+
+        let mut merchants = Vec::new(&env);
+        for i in offset..end {
+            let key = DataKey::Merchant(MerchantDataKey::CategoryMerchant(category, i));
+            if let Some(merchant) = env.store().get::<Address>(&key) {
+                merchants.push_back(merchant);
+            }
+        }
+        merchants
+    }
+
+    /// Sets the platform fee rate, in basis points, for a merchant category (#962).
+    ///
+    /// Applies to merchants assigned to `category` via `set_merchant_category`
+    /// in place of the base rate from `set_fee_config`. Tier discounts and fee
+    /// waivers still apply on top. `0` is a valid rate (no platform fee).
+    ///
+    /// # Arguments
+    /// * `admin` - A multisig admin (must authorize)
+    /// * `category` - The category identifier
+    /// * `fee_bps` - The fee rate in basis points, at most 10000
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or `Unauthorized` / `InvalidBps`.
+    pub fn set_category_fee_bps(
+        env: Env,
+        admin: Address,
+        category: u32,
+        fee_bps: u32,
+    ) -> Result<(), Error> {
+        Self::require_registry_admin(&env, &admin)?;
+        if fee_bps > 10000 {
+            return Err(Error::Basic(BasicError::InvalidBps));
+        }
+        env.store().set(&DataKey::Feature(FeatureKey::CategoryFeeBps(category)), &fee_bps);
+        Ok(())
+    }
+
+    /// Returns the fee rate set for a merchant category, or `None` if unset (#962).
+    pub fn get_category_fee_bps(env: Env, category: u32) -> Option<u32> {
+        env.store().get(&DataKey::Feature(FeatureKey::CategoryFeeBps(category)))
+    }
+
     /// Turns enforcement of the merchant registry on or off (#669).
     ///
     /// When on, payments, payment requests, scheduled payments, subscriptions,
@@ -14157,6 +14491,51 @@ impl PaymentContract {
                 }
             }
         }
+    }
+
+    /// Appends `merchant` to the index of `category` (#962).
+    fn add_to_category_index(env: &Env, merchant: &Address, category: u32) {
+        let count_key = DataKey::Merchant(MerchantDataKey::CategoryCount(category));
+        let position: u64 = env.store().get(&count_key).unwrap_or(0);
+        env.store().set(
+            &DataKey::Merchant(MerchantDataKey::CategoryMerchant(category, position)),
+            merchant,
+        );
+        env.store().set(
+            &DataKey::Merchant(MerchantDataKey::CategoryPosition(merchant.clone())),
+            &position,
+        );
+        env.store().set(&count_key, &(position + 1));
+    }
+
+    /// Removes `merchant` from the index of `category` (#962). The category's
+    /// last merchant takes its slot so the indices stay contiguous.
+    fn remove_from_category_index(env: &Env, merchant: &Address, category: u32) {
+        let position_key = DataKey::Merchant(MerchantDataKey::CategoryPosition(merchant.clone()));
+        let Some(position) = env.store().get::<u64>(&position_key) else {
+            return;
+        };
+        let count_key = DataKey::Merchant(MerchantDataKey::CategoryCount(category));
+        let last_index = env.store().get::<u64>(&count_key).unwrap_or(0).saturating_sub(1);
+
+        if position != last_index {
+            let last_key =
+                DataKey::Merchant(MerchantDataKey::CategoryMerchant(category, last_index));
+            if let Some(last) = env.store().get::<Address>(&last_key) {
+                env.store().set(
+                    &DataKey::Merchant(MerchantDataKey::CategoryMerchant(category, position)),
+                    &last,
+                );
+                env.store().set(
+                    &DataKey::Merchant(MerchantDataKey::CategoryPosition(last)),
+                    &position,
+                );
+            }
+        }
+        let last_slot = DataKey::Merchant(MerchantDataKey::CategoryMerchant(category, last_index));
+        env.store().remove(&last_slot);
+        env.store().remove(&position_key);
+        env.store().set(&count_key, &last_index);
     }
 
     fn require_registry_admin(env: &Env, admin: &Address) -> Result<(), Error> {
@@ -15022,41 +15401,9 @@ impl PaymentContract {
         if sub.customer != customer {
             return Err(Error::Basic(BasicError::Unauthorized));
         }
-        if new_quantity == 0 {
-            return Err(Error::Subscription(SubscriptionError::InvalidQuantity));
-        }
-        if sub.status != SubscriptionStatus::Active {
-            return Err(Error::Subscription(SubscriptionError::NotActive));
-        }
-        // Issue #902: enforce merchant-set seat bounds.
-        if let Some(bounds) = Self::get_subscription_seat_bounds(env.clone(), subscription_id) {
-            let below = bounds.min_seats.is_some_and(|min| new_quantity < min);
-            let above = bounds.max_seats.is_some_and(|max| new_quantity > max);
-            if below || above {
-                return Err(Error::Subscription(SubscriptionError::SeatsOutOfBounds));
-            }
-        }
-
-        let mut seats = Self::load_subscription_seats(&env, &sub);
+        let (mut seats, new_amount, proration_amount) =
+            Self::compute_quantity_change(&env, &sub, new_quantity)?;
         let old_quantity = seats.quantity;
-        let new_amount = seats
-            .unit_amount
-            .checked_mul(new_quantity as i128)
-            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
-
-        let now = env.ledger().timestamp();
-        let in_trial = sub.trial_data.ends_at > 0 && now < sub.trial_data.ends_at;
-        let prorate = sub.pause_data.proration_enabled && !in_trial && sub.next_payment_at > now;
-        let proration_amount = if prorate {
-            // Same formula as resume_subscription: diff * remaining / interval
-            let remaining_time = (sub.next_payment_at - now).min(sub.interval);
-            let diff = (new_amount - sub.amount)
-                .checked_mul(remaining_time as i128)
-                .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
-            diff / sub.interval as i128
-        } else {
-            0
-        };
 
         if proration_amount > 0 {
             let merchant_paused: bool = env
@@ -15119,6 +15466,96 @@ impl PaymentContract {
         .publish(&env);
 
         Ok(())
+    }
+
+    /// Quote the charge or credit for a seat change without applying it.
+    ///
+    /// Runs the same validation and proration as `update_subscription_quantity`,
+    /// so the quote equals what that call would charge or credit in the same
+    /// ledger. Returns `(charge, credit)`: `charge` is pulled from the customer
+    /// now and `credit` is added to the seat credit; at most one is non-zero.
+    /// Read-only: changes no state and emits no events.
+    ///
+    /// # Errors
+    /// Returns `NotFound`, `InvalidQuantity`, `NotActive`, `SeatsOutOfBounds` or
+    /// `BillingOverflow` as `update_subscription_quantity` would. Returns
+    /// `MerchantPaused` or `SpendLimitExceeded` if the prorated charge would be
+    /// refused.
+    pub fn quote_quantity_change(
+        env: Env,
+        subscription_id: u64,
+        new_quantity: u32,
+    ) -> Result<(i128, i128), Error> {
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+
+        let (_, _, proration_amount) = Self::compute_quantity_change(&env, &sub, new_quantity)?;
+        if proration_amount > 0 {
+            let merchant_paused: bool = env
+                .store()
+                .get(&DataKey::Merchant(MerchantDataKey::MerchantPaused(
+                    sub.merchant.clone(),
+                )))
+                .unwrap_or(false);
+            if merchant_paused {
+                return Err(Error::Subscription(SubscriptionError::MerchantPaused));
+            }
+            if !Self::check_spend_allowance(env.clone(), sub.customer.clone(), proration_amount) {
+                return Err(Error::Feature(FeatureError::SpendLimitExceeded));
+            }
+            Ok((proration_amount, 0))
+        } else {
+            Ok((0, -proration_amount))
+        }
+    }
+
+    /// Validate a seat change and compute its amounts without touching state.
+    /// Shared by `update_subscription_quantity` and `quote_quantity_change`.
+    /// Returns `(current seats, new amount, proration amount)`.
+    fn compute_quantity_change(
+        env: &Env,
+        sub: &Subscription,
+        new_quantity: u32,
+    ) -> Result<(SubscriptionSeats, i128, i128), Error> {
+        if new_quantity == 0 {
+            return Err(Error::Subscription(SubscriptionError::InvalidQuantity));
+        }
+        if sub.status != SubscriptionStatus::Active {
+            return Err(Error::Subscription(SubscriptionError::NotActive));
+        }
+        // Issue #902: enforce merchant-set seat bounds.
+        if let Some(bounds) = Self::get_subscription_seat_bounds(env.clone(), sub.id) {
+            let below = bounds.min_seats.is_some_and(|min| new_quantity < min);
+            let above = bounds.max_seats.is_some_and(|max| new_quantity > max);
+            if below || above {
+                return Err(Error::Subscription(SubscriptionError::SeatsOutOfBounds));
+            }
+        }
+
+        let seats = Self::load_subscription_seats(env, sub);
+        let new_amount = seats
+            .unit_amount
+            .checked_mul(new_quantity as i128)
+            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+
+        let now = env.ledger().timestamp();
+        let in_trial = sub.trial_data.ends_at > 0 && now < sub.trial_data.ends_at;
+        let prorate = sub.pause_data.proration_enabled && !in_trial && sub.next_payment_at > now;
+        let proration_amount = if prorate {
+            // Same formula as resume_subscription: diff * remaining / interval
+            let remaining_time = (sub.next_payment_at - now).min(sub.interval);
+            let diff = (new_amount - sub.amount)
+                .checked_mul(remaining_time as i128)
+                .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+            diff / sub.interval as i128
+        } else {
+            0
+        };
+        Ok((seats, new_amount, proration_amount))
     }
 
     /// Set or update the min/max seat bounds on a seat-based subscription (#902).
@@ -18599,6 +19036,9 @@ mod test_subscription_groups;
 mod test_subscriptions_due;
 
 #[cfg(test)]
+mod test_subscription_spend;
+
+#[cfg(test)]
 mod test_finality_delay;
 
 #[cfg(test)]
@@ -18635,7 +19075,16 @@ mod test_partial_payment_request;
 mod test_seat_bounds;
 
 #[cfg(test)]
+mod test_quantity_quote;
+
+#[cfg(test)]
 mod test_merchant_registry;
+
+#[cfg(test)]
+mod test_merchant_category;
+
+#[cfg(test)]
+mod test_fee_promotion;
 
 #[cfg(test)]
 mod test_mandates;

@@ -589,6 +589,20 @@ Lets a keeper find subscriptions due for billing without scanning every subscrip
 - **Errors:** none — returns an empty `Vec` if nothing matches.
 - **Events:** none.
 
+**`get_customer_subscription_spend(customer, token) -> (u32, i128, i128)`** — **(Issue #964)**
+
+Returns a customer's subscription spend summary for one token, so a customer can see what they pay per period without iterating every subscription. Returns `(active_count, monthly_equivalent, next_30_days_due)`.
+
+- **`customer`** — the customer whose subscriptions are summarised.
+- **`token`** — only subscriptions billed in this token are counted. Amounts in different tokens are never summed.
+- **`active_count`** — number of `Active` subscriptions.
+- **`monthly_equivalent`** — sum of each subscription's `amount` normalised to a 30-day month: `amount * 2_592_000 / interval` (`interval` in seconds). For example, 1200 per 365 days gives 98 per month (rounded down).
+- **`next_30_days_due`** — sum of the charges billed within the next 30 days, including overdue cycles. A weekly subscription can contribute several charges. Cycles that are not charged are excluded: those inside a free trial and those at or after `ends_at`.
+- **Status filter:** only `SubscriptionStatus::Active` is counted. `Paused`, `Cancelled`, `Expired`, `InDunning` and `Suspended` subscriptions are excluded from all three values.
+- No authorization required; read-only.
+- **Errors:** none — an unknown customer or token returns `(0, 0, 0)`.
+- **Events:** none.
+
 #### Cancellation Reasons & Churn Analytics (Issue #770)
 
 Merchants can finally see *why* customers leave. `cancel_subscription_with_reason` records a
@@ -746,6 +760,7 @@ A subscription bills `unit_amount * quantity` per cycle, so merchants can bill p
 | `get_subscription_seat_credit(subscription_id)` | Returns the unused proration credit (`0` if none) that will be deducted from the next recurring charges. |
 | `set_subscription_seat_bounds(merchant, subscription_id, min_seats, max_seats)` | **(Issue #902)** Merchant (must authorize) sets or updates optional seat bounds. See [Seat Bounds](#seat-bounds-issue-902). |
 | `get_subscription_seat_bounds(subscription_id)` | **(Issue #902)** Returns `Option<SeatBounds { min_seats: Option<u32>, max_seats: Option<u32> }>`; `None` if unbounded. |
+| `quote_quantity_change(subscription_id, new_quantity)` | **(Issue #957)** Read-only preview. Returns `Result<(i128 charge, i128 credit), Error>` for a seat change. See [Proration Preview](#proration-preview-issue-957). |
 
 | Parameter | Type | Rule |
 | --- | --- | --- |
@@ -777,6 +792,22 @@ Example: a 30-day subscription at 10 per seat, 5 seats (`amount = 50`), with pro
 | `FeatureError::SpendLimitExceeded` | `527` | The prorated charge would exceed the customer's spend limit |
 
 Emits `SubscriptionQuantityChanged { subscription_id, old_quantity, new_quantity, unit_amount, new_amount, proration_amount }`. `proration_amount` is positive when charged, negative when credited, and `0` when nothing was prorated.
+
+#### Proration Preview (Issue #957)
+
+`quote_quantity_change(subscription_id, new_quantity) -> Result<(i128, i128), Error>` shows what `update_subscription_quantity` would charge or credit, before the customer commits.
+
+| Parameter | Type | Rule |
+| --- | --- | --- |
+| `subscription_id` | `u64` | An existing, `Active` subscription |
+| `new_quantity` | `u32` | `>= 1`, within any seat bounds set by `set_subscription_seat_bounds` |
+
+- **Return value.** `(charge, credit)`. `charge` is the amount `update_subscription_quantity` would pull from the customer now; `credit` is the amount it would add to the seat credit. At most one is non-zero, and both are `0` when proration is disabled, the subscription is in trial, or the next billing date has passed.
+- **Same logic.** The quote runs the same validation and proration as `update_subscription_quantity`, so it equals the amount actually charged or credited when the change is applied in the same ledger.
+- **Read-only.** It requires no authorization, changes no state, and emits no events. It does not reserve the spend limit, so a later change may still fail if the limit is used up in the meantime.
+- **Errors.** `SubscriptionError::NotFound` (`300`), `NotActive` (`301`), `InvalidQuantity` (`328`), `SeatsOutOfBounds` (`335`) and `PaymentError::BillingOverflow` (`221`) as for `update_subscription_quantity`. A charge that would be refused returns `SubscriptionError::MerchantPaused` (`317`) or `FeatureError::SpendLimitExceeded` (`527`).
+
+Example: with the subscription from the example above (5 seats, `amount = 50`, 10 days left in a 30-day cycle), `quote_quantity_change(id, 8)` returns `(10, 0)`, and `quote_quantity_change(id, 2)` from 8 seats returns `(0, 20)`.
 
 #### Price Lock for Existing Subscribers (Issue #906)
 
@@ -1341,6 +1372,59 @@ Merchants can onboard with an on-chain profile, and admins can deactivate them. 
 
 Emits `MerchantRegistered`, `MerchantProfileUpdated`, `MerchantDeactivated`, `MerchantReactivated` and `RequireRegisteredMerchantsSet` (see [Merchant Registry Events](#merchant-registry-events)).
 
+### Merchant Categories and Category Fee Rates (Issue #962)
+
+Admins can assign a registered merchant a numeric category (for example a high-risk group such as travel or digital goods) and set a platform fee rate per category. A merchant in a category with a rate pays that rate instead of the base rate from `set_fee_config`. Tier discounts and fee waivers still apply on top.
+
+| Function | Parameters | Returns | Must authorize |
+| --- | --- | --- | --- |
+| `set_merchant_category` | `admin: Address`, `merchant: Address`, `category: u32` | `Result<(), Error>` | `admin` (multi-sig admin) |
+| `get_merchant_category` | `merchant: Address` | `Option<u32>` (`None` if unset) | — |
+| `set_category_fee_bps` | `admin: Address`, `category: u32`, `fee_bps: u32` | `Result<(), Error>` | `admin` (multi-sig admin) |
+| `get_category_fee_bps` | `category: u32` | `Option<u32>` (`None` if unset) | — |
+| `get_merchants_by_category` | `category: u32`, `offset: u64`, `limit: u64` | `Vec<Address>` (one page, empty past the end) | — |
+
+- **Assigning.** Setting a merchant's category replaces any previous one and emits `MerchantCategorySet`. Setting the category it already has does nothing and emits nothing.
+- **Rates.** `fee_bps` is at most `10000`; `0` is a valid rate (no platform fee for that category). A merchant whose category has no rate, or who has no category, pays the base rate.- **Listing.** `get_merchants_by_category` pages through the merchants of one category. Order is not guaranteed: when a merchant leaves a category, the category's last merchant takes its place.
+- **Scope.** The category rate is used by `get_effective_fee_bps`. `get_effective_fee_for_payment` still uses the base rate.
+- **Storage.** The category is kept beside the merchant profile rather than inside `MerchantProfile`, so profiles stored before this feature keep decoding unchanged.
+
+**Errors:**
+- `BasicError::Unauthorized` (100) — the caller is not a multi-sig admin.
+- `PaymentError::MerchantNotRegistered` (241) — `set_merchant_category`: the merchant has no profile.
+- `BasicError::InvalidBps` (125) — `set_category_fee_bps`: `fee_bps` exceeds `10000`.
+
+**Events:** `set_merchant_category` emits `MerchantCategorySet` (`merchant`, `category`).
+
+### Platform Fee Promotions (Issue #958)
+
+Admins can schedule a time-bound platform fee rate, for example a launch promotion at 0.5% for a month, without changing the base rate from `set_fee_config` and without a later manual revert.
+
+| Function | Parameters | Returns | Must authorize |
+| --- | --- | --- | --- |
+| `schedule_fee_promotion` | `admin: Address`, `fee_bps: u32`, `starts_at: u64`, `ends_at: u64` | `Result<(), Error>` | `admin` (multi-sig admin) |
+| `cancel_fee_promotion` | `admin: Address` | `Result<(), Error>` | `admin` (multi-sig admin) |
+| `get_fee_promotion` | — | `Option<FeePromotion>` (`None` if none is scheduled) | — |
+
+- **Window.** The promotion applies while `starts_at <= ledger timestamp < ends_at`. Outside the window the base rate applies again automatically.
+- **Rates.** `fee_bps` is at most `10000`. Inside the window `get_effective_fee_bps` uses the promotional rate in place of the base rate. If the merchant has a category rate (#962) that is lower, the category rate is used. Tier discounts and fee waivers still apply on top.
+- **Scheduling.** Only one promotion exists at a time. Scheduling replaces any promotion already scheduled.
+- **Cancelling.** `cancel_fee_promotion` removes the scheduled promotion, including one currently in its window.
+- **Scope.** As with category rates, the promotion is used by `get_effective_fee_bps`. `get_effective_fee_for_payment` still uses the base rate.
+
+**Errors:**
+- `BasicError::Unauthorized` (100) — the caller is not a multi-sig admin.
+- `BasicError::InvalidBps` (125) — `schedule_fee_promotion`: `fee_bps` exceeds `10000`.
+- `FeatureExtError::InvalidFeePromotion` (553) — `schedule_fee_promotion`: `starts_at >= ends_at`, or `ends_at` is not in the future.
+- `FeatureExtError::FeePromotionNotFound` (554) — `cancel_fee_promotion`: no promotion is scheduled.
+
+**Events:**
+
+| Event | Topic Name | Payload Fields | Fires When |
+| --- | --- | --- | --- |
+| `FeePromotionScheduled` | `FeePromotionScheduled` | `fee_bps`, `starts_at`, `ends_at`, `scheduled_by` | `schedule_fee_promotion()` stores a promotion |
+| `FeePromotionCancelled` | `FeePromotionCancelled` | `cancelled_by` | `cancel_fee_promotion()` removes the promotion |
+
 ### Payout Schedules
 
 | Function                                                 | Description                                                          |
@@ -1441,7 +1525,10 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | `grant_fee_waiver(admin, merchant, config)`         | Grant a merchant a temporary or permanent fee waiver.                              |
 | `revoke_fee_waiver(admin, merchant)`                | Revoke a merchant's fee waiver.                                                    |
 | `get_fee_waiver(merchant)`                          | Return a merchant's `FeeWaiver` record if one exists.                              |
-| `get_effective_fee_bps(merchant)`                   | Return the effective fee in basis points for a merchant after applying any waiver. |
+| `get_effective_fee_bps(merchant)`                   | Return the effective fee in basis points for a merchant after applying any scheduled promotion (#958), category rate (#962), tier discount and waiver. |
+| `schedule_fee_promotion(admin, fee_bps, starts_at, ends_at)` | Schedule a time-bound platform fee rate (#958).                          |
+| `cancel_fee_promotion(admin)`                       | Cancel the scheduled fee promotion (#958).                                         |
+| `get_fee_promotion()`                               | Return the scheduled fee promotion, if any (#958).                                 |
 | `configure_fee_rebate(admin, config)`               | Configure volume-based fee rebate thresholds.                                      |
 | `get_rebate_accrual(merchant)`                      | Return a merchant's accrued rebate balance.                                        |
 | `claim_fee_rebate(merchant)`                        | Merchant claims their accrued fee rebate.                                          |
@@ -1750,6 +1837,7 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `PaymentCancelled`            | `PaymentCancelled`            | `payment_id`, `cancelled_by`, `timestamp`                 | `cancel_payment()` succeeds                                                           |
 | `PaymentExpired`              | `PaymentExpired`              | `payment_id`, `customer`, `payer`, `refunded_amount`, `expired_at` | `expire_payment()` called after expiration window passes                  |
 | `MerchantDefaultExpirySet`    | `MerchantDefaultExpirySet`    | `merchant`, `seconds`                                     | `set_default_payment_expiry()` updates or clears a merchant's default expiry duration |
+| `MerchantCategorySet`         | `MerchantCategorySet`         | `merchant`, `category`                                    | `set_merchant_category()` assigns a merchant's fee category (not emitted for a no-op) |
 | `PaymentHookRegistered`       | `PaymentHookRegistered`       | `hook_id`, `subscriber`, `event_count`                    | `register_payment_hook()` succeeds                                                    |
 | `PaymentHookDeregistered`     | `PaymentHookDeregistered`     | `hook_id`, `subscriber`                                   | `deregister_payment_hook()` deactivates a hook                                        |
 | `PaymentHookInvocationFailed` | `PaymentHookInvocationFailed` | `hook_id`, `subscriber`, `event_type`, `payment_id`       | A subscriber contract panicked or returned an error during hook invocation            |
@@ -1855,6 +1943,8 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `FeeWaiverRevoked`     | `FeeWaiverRevoked`     | `merchant`, `revoked_by`                                            | `revoke_fee_waiver()` removes waiver                          |
 | `FeeWaiverExpired`     | `FeeWaiverExpired`     | `merchant`                                                          | Fee waiver validity period expires                            |
 | `FeeConfigUpdated`     | `FeeConfigUpdated`     | `fee_bps`, `treasury`                                               | `set_fee_config()` updates fee structure                      |
+| `FeePromotionScheduled` | `FeePromotionScheduled` | `fee_bps`, `starts_at`, `ends_at`, `scheduled_by`                  | `schedule_fee_promotion()` stores a promotion                 |
+| `FeePromotionCancelled` | `FeePromotionCancelled` | `cancelled_by`                                                     | `cancel_fee_promotion()` removes the promotion                |
 | `RiskFeeApplied`       | `RiskFeeApplied`       | `payment_id`, `base_fee_bps`, `risk_surcharge_bps`, `total_fee_bps` | `create_payment()` applies dynamic risk surcharge             |
 
 ### Fraud & Rate Limit Events
@@ -1903,6 +1993,7 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | Event                           | Topic Name                      | Payload Fields                      | Fires When                                                      |
 | ------------------------------- | ------------------------------- | ----------------------------------- | --------------------------------------------------------------- |
 | `MerchantRegistered`            | `merchant_registered`           | `merchant`, `name`, `metadata_hash` | `register_merchant()` creates an active profile                 |
+| `MerchantCategorySet`           | `merchant_category_set`         | `merchant`, `category`              | `set_merchant_category()` assigns a merchant's fee category     |
 | `MerchantProfileUpdated`        | `merchant_profile_updated`      | `merchant`, `name`, `metadata_hash` | `update_merchant_profile()` changes the name or metadata hash   |
 | `MerchantDeactivated`           | `merchant_deactivated`          | `merchant`, `admin`                 | `deactivate_merchant()` marks the merchant inactive             |
 | `MerchantReactivated`           | `merchant_reactivated`          | `merchant`, `admin`                 | `reactivate_merchant()` marks the merchant active again         |
