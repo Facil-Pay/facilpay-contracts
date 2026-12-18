@@ -1480,7 +1480,9 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | `grant_fee_waiver(admin, merchant, config)`         | Grant a merchant a temporary or permanent fee waiver.                              |
 | `revoke_fee_waiver(admin, merchant)`                | Revoke a merchant's fee waiver.                                                    |
 | `get_fee_waiver(merchant)`                          | Return a merchant's `FeeWaiver` record if one exists.                              |
-| `get_effective_fee_bps(merchant)`                   | Return the effective fee in basis points for a merchant after applying any waiver. |
+| `set_merchant_fee_override(admin, merchant, fee_bps, expires_at)` | Set a negotiated fee rate that replaces the merchant's tier rate until `expires_at`. |
+| `get_merchant_fee_override(merchant)`              | Return the merchant's active `MerchantFeeOverride`, or `None` if unset or expired. |
+| `get_effective_fee_bps(merchant)`                   | Return the effective fee in basis points for a merchant after applying any active fee override (otherwise the tier discount) and any waiver. |
 | `configure_fee_rebate(admin, config)`               | Configure volume-based fee rebate thresholds.                                      |
 | `get_rebate_accrual(merchant)`                      | Return a merchant's accrued rebate balance.                                        |
 | `claim_fee_rebate(merchant)`                        | Merchant claims their accrued fee rebate.                                          |
@@ -1491,6 +1493,20 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | `set_risk_fee_config(admin, config)`                | Configure risk-score-based fee surcharges.                                         |
 | `get_effective_fee_for_payment(payment_id)`         | Return the effective fee that would apply to a specific payment.                   |
 | `calculate_risk_score(customer, merchant, amount)`  | Compute a fraud-risk score for a potential payment.                                |
+
+#### Merchant Fee Override
+
+`set_merchant_fee_override(admin, merchant, fee_bps, expires_at)` sets a negotiated fee rate for an enterprise merchant. While active, `fee_bps` replaces the tier-derived rate (the platform rate after tier discount) in `get_effective_fee_bps`; fee waivers still apply on top. The override is active while the ledger timestamp is at or before `expires_at`; afterwards the merchant falls back to their tier rate. Setting a new override replaces the existing one.
+
+- `fee_bps` must be between `1` and `10000` (`BasicError::InvalidBps`).
+- `expires_at` must be later than the current ledger timestamp (`FeatureExtError::InvalidFeeOverrideExpiry`).
+- Only multisig admins may call it (`BasicError::Unauthorized`).
+
+| Error | Code | When |
+| --- | --- | --- |
+| `FeatureExtError::InvalidFeeOverrideExpiry` | `555` | `set_merchant_fee_override`: `expires_at` is not in the future |
+
+Emits `MerchantFeeOverrideSet` (`merchant`, `fee_bps`, `expires_at`) from `set_merchant_fee_override()`.
 
 #### Fee Rebate
 
@@ -1893,6 +1909,7 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `FeeWaiverGranted`     | `FeeWaiverGranted`     | `merchant`, `waiver_bps`, `valid_until`                             | `grant_fee_waiver()` creates waiver record                    |
 | `FeeWaiverRevoked`     | `FeeWaiverRevoked`     | `merchant`, `revoked_by`                                            | `revoke_fee_waiver()` removes waiver                          |
 | `FeeWaiverExpired`     | `FeeWaiverExpired`     | `merchant`                                                          | Fee waiver validity period expires                            |
+| `MerchantFeeOverrideSet` | `MerchantFeeOverrideSet` | `merchant`, `fee_bps`, `expires_at`                           | `set_merchant_fee_override()` sets a negotiated fee rate      |
 | `FeeConfigUpdated`     | `FeeConfigUpdated`     | `fee_bps`, `treasury`                                               | `set_fee_config()` updates fee structure                      |
 | `RiskFeeApplied`       | `RiskFeeApplied`       | `payment_id`, `base_fee_bps`, `risk_surcharge_bps`, `total_fee_bps` | `create_payment()` applies dynamic risk surcharge             |
 

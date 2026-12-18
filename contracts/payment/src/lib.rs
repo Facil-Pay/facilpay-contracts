@@ -413,6 +413,8 @@ pub enum FeatureExtError {
     // Issue #961: referral commissions on payments
     ReferralProgramNotFound = 553,
     InvalidReferrer = 554,
+    // Issue #960: negotiated fee override must expire in the future
+    InvalidFeeOverrideExpiry = 555,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -460,7 +462,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (550..=554).contains(&code) {
+            if (550..=555).contains(&code) {
                 return Ok(Error::FeatureExt(unsafe {
                     core::mem::transmute::<u32, FeatureExtError>(code)
                 }));
@@ -586,6 +588,8 @@ pub enum MerchantDataKey {
     // Issue #961: referral programme config, and the first referral per (merchant, customer)
     ReferralProgram(Address),
     CustomerReferral(Address, Address),
+    // Issue #960: negotiated per-merchant fee rate override
+    FeeOverride(Address),
 }
 
 // State and proposal data keys
@@ -2469,6 +2473,16 @@ pub struct FeeWaiver {
     pub granted_by: Address,
 }
 
+/// Negotiated fee rate that replaces a merchant's tier-derived rate until `expires_at`.
+#[derive(Clone)]
+#[contracttype]
+pub struct MerchantFeeOverride {
+    pub merchant: Address,
+    pub fee_bps: u32,
+    pub expires_at: u64,
+    pub set_by: Address,
+}
+
 #[derive(Clone)]
 #[contracttype]
 pub struct FeeRebateConfig {
@@ -2579,6 +2593,14 @@ pub struct FeeWaiverRevoked {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FeeWaiverExpired {
     pub merchant: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantFeeOverrideSet {
+    pub merchant: Address,
+    pub fee_bps: u32,
+    pub expires_at: u64,
 }
 
 #[contractevent]
@@ -12118,7 +12140,90 @@ impl PaymentContract {
         }
     }
 
-    /// Computes the effective fee rate for a merchant after applying tier discount and waiver.
+    /// Sets a negotiated fee rate for a merchant, replacing any existing override.
+    ///
+    /// While active, the override's `fee_bps` replaces the tier-derived rate in
+    /// `get_effective_fee_bps`; fee waivers still apply on top. Once `expires_at`
+    /// has passed, the merchant falls back to their tier rate.
+    ///
+    /// # Arguments
+    /// * `admin` - The admin authorizing this operation (must be a multisig admin).
+    /// * `merchant` - The merchant to set the negotiated rate for.
+    /// * `fee_bps` - The negotiated fee in basis points (1..=10000).
+    /// * `expires_at` - Ledger timestamp after which the override no longer applies.
+    ///
+    /// # Returns
+    /// `Ok(())` on success. Returns `InvalidBps` if `fee_bps` is out of range,
+    /// `InvalidFeeOverrideExpiry` if `expires_at` is not in the future, or an error
+    /// if the caller is not an admin.
+    pub fn set_merchant_fee_override(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+        fee_bps: u32,
+        expires_at: u64,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+
+        let config: MultiSigConfig = env
+            .store()
+            .get(&DataKey::Config(ConfigKey::MultiSigConfig))
+            .ok_or(Error::Basic(BasicError::MultiSigNotInitialized))?;
+
+        if !config.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        Self::validate_bps(fee_bps)?;
+
+        if expires_at <= env.ledger().timestamp() {
+            return Err(Error::FeatureExt(FeatureExtError::InvalidFeeOverrideExpiry));
+        }
+
+        let override_record = MerchantFeeOverride {
+            merchant: merchant.clone(),
+            fee_bps,
+            expires_at,
+            set_by: admin,
+        };
+        env.store().set(
+            &DataKey::Merchant(MerchantDataKey::FeeOverride(merchant.clone())),
+            &override_record,
+        );
+
+        (MerchantFeeOverrideSet {
+            merchant,
+            fee_bps,
+            expires_at,
+        })
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Returns the merchant's negotiated fee override, if it is still active.
+    ///
+    /// Read-only: an expired override is reported as `None` but is not removed.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant to query.
+    ///
+    /// # Returns
+    /// `Some(MerchantFeeOverride)` if an override exists and has not expired, `None` otherwise.
+    pub fn get_merchant_fee_override(env: Env, merchant: Address) -> Option<MerchantFeeOverride> {
+        let record: Option<MerchantFeeOverride> = env
+            .store()
+            .get(&DataKey::Merchant(MerchantDataKey::FeeOverride(merchant)));
+        let record = record?;
+        if env.ledger().timestamp() <= record.expires_at {
+            Some(record)
+        } else {
+            None
+        }
+    }
+
+    /// Computes the effective fee rate for a merchant after applying the negotiated
+    /// override (if active) or the tier discount, then any fee waiver.
     ///
     /// Returns 0 if no fee config exists or fees are inactive.
     ///
@@ -12136,17 +12241,26 @@ impl PaymentContract {
             Some(c) => c,
         };
 
-        // Get merchant's tier discount
-        let record = PaymentContract::get_or_default_merchant_fee_record(&env, merchant.clone());
-        let tier_discount = PaymentContract::get_tier_discount_bps(&record.fee_tier);
-        let tier_adjusted_bps = config.fee_bps - (config.fee_bps * tier_discount) / 10000;
+        // A negotiated override replaces the tier-derived rate
+        let active_override =
+            PaymentContract::get_merchant_fee_override(env.clone(), merchant.clone());
+        let base_bps = match active_override {
+            Some(override_record) => override_record.fee_bps,
+            None => {
+                // Get merchant's tier discount
+                let record =
+                    PaymentContract::get_or_default_merchant_fee_record(&env, merchant.clone());
+                let tier_discount = PaymentContract::get_tier_discount_bps(&record.fee_tier);
+                config.fee_bps - (config.fee_bps * tier_discount) / 10000
+            }
+        };
 
         // Get waiver discount
         let waiver = PaymentContract::get_fee_waiver(env.clone(), merchant);
         if let Some(w) = waiver {
-            tier_adjusted_bps - (tier_adjusted_bps * w.waiver_bps) / 10000
+            base_bps - (base_bps * w.waiver_bps) / 10000
         } else {
-            tier_adjusted_bps
+            base_bps
         }
     }
 
@@ -18830,6 +18944,9 @@ mod test_payment_forward;
 
 #[cfg(test)]
 mod test_referral_commission;
+
+#[cfg(test)]
+mod test_merchant_fee_override;
 
 #[cfg(test)]
 mod test_scheduled_payment;
