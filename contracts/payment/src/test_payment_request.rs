@@ -8,8 +8,8 @@ use soroban_sdk::{
 
 use crate::{
     BasicError, Currency, Error, PaymentContract, PaymentContractClient, PaymentError,
-    PaymentRequestCancelled, PaymentRequestCreated, PaymentRequestPaid, PaymentRequestStatus,
-    PaymentStatus, SubscriptionError,
+    PaymentRequestCancelled, PaymentRequestCreated, PaymentRequestExpiringSoon,
+    PaymentRequestPaid, PaymentRequestStatus, PaymentStatus, SubscriptionError,
 };
 
 struct Fixture {
@@ -302,5 +302,120 @@ fn test_pay_payment_request_respects_create_payment_pause() {
     assert_eq!(
         f.client.try_pay_payment_request(&f.customer, &request_id),
         Err(Ok(Error::Basic(BasicError::FunctionPaused)))
+    );
+}
+
+// ── Issue #974: expiry warning events ────────────────────────────────────────
+
+fn expiring_event_count(f: &Fixture) -> usize {
+    let topics = PaymentRequestExpiringSoon {
+        request_id: 0,
+        merchant: f.merchant.clone(),
+        customer: None,
+        expires_at: 0,
+    }
+    .topics(&f.env);
+    f.env
+        .events()
+        .all()
+        .iter()
+        .filter(|(contract, t, _)| *contract == f.client.address && *t == topics)
+        .count()
+}
+
+#[test]
+fn test_announce_expiring_requests_emits_once_per_request() {
+    let f = setup();
+    let request_id = create_request(&f, 2_000, Some(f.customer.clone()));
+
+    f.client.announce_expiring_requests(&1_000, &10);
+    assert_last_event(
+        &f,
+        &PaymentRequestExpiringSoon {
+            request_id,
+            merchant: f.merchant.clone(),
+            customer: Some(f.customer.clone()),
+            expires_at: 2_000,
+        },
+    );
+
+    // A second sweep over the same request must not re-announce it.
+    f.client.announce_expiring_requests(&1_000, &10);
+    f.client.announce_expiring_requests(&1_000, &10);
+    f.client.announce_expiring_requests(&1_000, &10);
+    assert_eq!(expiring_event_count(&f), 1);
+}
+
+#[test]
+fn test_announce_expiring_requests_skips_ineligible_requests() {
+    let f = setup();
+    // Outside the window (expires at 9_000, window ends at 2_000).
+    create_request(&f, 9_000, None);
+    // No expiry.
+    create_request(&f, 0, None);
+    // Cancelled before the window is checked.
+    let cancelled = create_request(&f, 1_500, None);
+    f.client.cancel_payment_request(&f.merchant, &cancelled);
+    // Expires before the sweep runs: already expired, so no warning.
+    create_request(&f, 1_500, None);
+    f.env.ledger().set_timestamp(1_600);
+
+    f.client.announce_expiring_requests(&400, &10);
+    assert_eq!(expiring_event_count(&f), 0);
+}
+
+#[test]
+fn test_announce_expiring_requests_is_bounded_by_limit() {
+    let f = setup();
+    let first = create_request(&f, 1_500, None);
+    let second = create_request(&f, 1_500, None);
+    let third = create_request(&f, 1_500, None);
+
+    f.client.announce_expiring_requests(&1_000, &1);
+    assert_last_event(
+        &f,
+        &PaymentRequestExpiringSoon {
+            request_id: first,
+            merchant: f.merchant.clone(),
+            customer: None,
+            expires_at: 1_500,
+        },
+    );
+    assert_eq!(expiring_event_count(&f), 1);
+
+    f.client.announce_expiring_requests(&1_000, &1);
+    assert_last_event(
+        &f,
+        &PaymentRequestExpiringSoon {
+            request_id: second,
+            merchant: f.merchant.clone(),
+            customer: None,
+            expires_at: 1_500,
+        },
+    );
+
+    f.client.announce_expiring_requests(&1_000, &1);
+    assert_last_event(
+        &f,
+        &PaymentRequestExpiringSoon {
+            request_id: third,
+            merchant: f.merchant.clone(),
+            customer: None,
+            expires_at: 1_500,
+        },
+    );
+
+    // The cursor wraps after the last request, so the next sweep starts again and
+    // finds nothing new, since every request has already been announced.
+    f.client.announce_expiring_requests(&1_000, &1);
+    assert_eq!(expiring_event_count(&f), 3);
+}
+
+#[test]
+fn test_announce_expiring_requests_rejects_zero_limit() {
+    let f = setup();
+    assert_eq!(
+        f.client.try_announce_expiring_requests(&1_000, &0),
+        Err(Ok(Error::Basic(BasicError::InvalidBatchSize)))
     );
 }

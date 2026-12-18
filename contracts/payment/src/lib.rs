@@ -162,6 +162,9 @@ pub enum FeatureKey {
     RouteOptions(Address, Address),
     PendingChannelSettlement(u64),
     SubscriptionLastAnnouncedCycle(u64),
+    // Issue #974: request expiry warnings
+    PaymentRequestExpiryAnnounced(u64),
+    PaymentRequestExpiryCursor,
 }
 
 #[derive(Clone)]
@@ -1297,6 +1300,16 @@ pub struct PaymentRequestPartialRefunded {
     pub request_id: u64,
     pub payer: Address,
     pub amount: i128,
+}
+
+// Issue #974: an open payment request is about to expire (emitted at most once per request)
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentRequestExpiringSoon {
+    pub request_id: u64,
+    pub merchant: Address,
+    pub customer: Option<Address>,
+    pub expires_at: u64,
 }
 
 // Issue #669: merchant registry
@@ -4159,6 +4172,83 @@ impl PaymentContract {
         env.store()
             .get(&DataKey::Payment(PaymentKey::Request(request_id)))
             .ok_or(Error::Payment(PaymentError::RequestNotFound))
+    }
+
+    /// Emits `PaymentRequestExpiringSoon` for open payment requests that expire within
+    /// `within_seconds` from now, so a keeper can warn customers before they lapse (#974).
+    ///
+    /// Each request is announced at most once. Requests are visited in id order from an
+    /// on-chain cursor: each call inspects at most `limit` request ids, then advances the
+    /// cursor, wrapping back to the first id after the last one. Call repeatedly to cover
+    /// all requests.
+    ///
+    /// Requests that are not `Open`, have no expiry (`expires_at == 0`), have already
+    /// expired, or expire after the window are skipped and not marked as announced.
+    ///
+    /// # Arguments
+    /// * `within_seconds` - How far ahead (in seconds from now) to look.
+    /// * `limit` - Maximum number of request ids to inspect in this call.
+    ///
+    /// # Errors
+    /// Returns `InvalidBatchSize` if `limit` is `0`.
+    pub fn announce_expiring_requests(
+        env: Env,
+        within_seconds: u64,
+        limit: u32,
+    ) -> Result<(), Error> {
+        if limit == 0 {
+            return Err(Error::Basic(BasicError::InvalidBatchSize));
+        }
+
+        let now = env.ledger().timestamp();
+        let window_end = now.saturating_add(within_seconds);
+        let last_id: u64 = env
+            .store()
+            .get(&DataKey::Payment(PaymentKey::RequestCounter))
+            .unwrap_or(0);
+        let cursor_key = DataKey::Feature(FeatureKey::PaymentRequestExpiryCursor);
+        let cursor: u64 = env.store().get(&cursor_key).unwrap_or(0);
+        let end = cursor.saturating_add(limit as u64).min(last_id);
+
+        for request_id in (cursor + 1)..=end {
+            let request: PaymentRequest =
+                match env
+                    .store()
+                    .get(&DataKey::Payment(PaymentKey::Request(request_id)))
+                {
+                    Some(r) => r,
+                    None => continue,
+                };
+
+            if request.status != PaymentRequestStatus::Open
+                || request.expires_at == 0
+                || now >= request.expires_at
+                || request.expires_at > window_end
+            {
+                continue;
+            }
+
+            let announced_key =
+                DataKey::Feature(FeatureKey::PaymentRequestExpiryAnnounced(request_id));
+            if env.store().has(&announced_key) {
+                continue;
+            }
+            env.store().set(&announced_key, &true);
+
+            (PaymentRequestExpiringSoon {
+                request_id,
+                merchant: request.merchant,
+                customer: request.customer,
+                expires_at: request.expires_at,
+            })
+            .publish(&env);
+        }
+
+        // Start the next call after `end`, or from the beginning once the last id is reached.
+        let next_cursor = if end >= last_id { 0 } else { end };
+        env.store().set(&cursor_key, &next_cursor);
+
+        Ok(())
     }
 
     /// Creates a reusable payment link with a usage cap.

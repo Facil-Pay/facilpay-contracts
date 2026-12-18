@@ -109,12 +109,18 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 | `set_max_open_requests` | `admin: Address`, `max_open_requests: u32` | `Result<(), Error>` | `admin` (must be the contract admin) |
 | `get_max_open_requests` | — | `u32` — the cap, `0` when none is set | — |
 | `get_open_request_count` | `merchant: Address`, `customer: Address` | `u32` — open requests `merchant` has issued to `customer` | — |
+| `announce_expiring_requests` | `within_seconds: u64`, `limit: u32` | `Result<(), Error>` — emits `PaymentRequestExpiringSoon` (Issue #974) | — (keeper-callable) |
 
 - **Creating.** `amount` must be `> 0`; the token, currency and metadata are validated exactly as in `create_payment`. `expires_at` is an absolute ledger timestamp after which the request can no longer be paid; `0` means it never expires. Pass `customer: Some(address)` to restrict the request to one payer, or `None` to let anyone pay it. Request ids start at `1`.
 - **Paying.** The request must be `Open`, not expired (`now < expires_at`), and — if restricted — paid by the named customer. The contract then runs the same logic as `create_payment(customer, merchant, amount, token, currency, 0, metadata)`: all `create_payment` checks (token allowlist, flagged addresses, rate and spend limits, merchant pause) apply, and the merchant's default payment expiry is used. As with `create_payment`, no tokens move at this point; the customer's approved allowance is drawn when the payment is completed. The request becomes `Paid` and records the `payment_id`, so it can be paid exactly once.
 - **Cancelling.** Only the issuing merchant can cancel, and only while the request is `Open` (an expired but unpaid request can still be cancelled).
 - **Open request cap (Issue #903).** The admin can cap how many open requests a merchant may have outstanding for one customer with `set_max_open_requests(admin, n)`; `0` (the default) means no cap. A request counts as open while it is unpaid, uncancelled and unexpired, so paying it, cancelling it, or letting it pass `expires_at` frees its slot. Only requests restricted to a customer (`customer: Some(address)`) are counted; open requests (`customer: None`) are not. Once the merchant has `n` open requests for the customer, `create_payment_request` fails with `OpenRequestLimitReached`. Lowering the cap does not affect requests that already exist; it only blocks new ones until the count drops below the cap.
 - **Pausing.** `create_payment_request` honours the `create_payment_request` function pause; `pay_payment_request` honours both the `pay_payment_request` and `create_payment` function pauses.
+- **Expiry warnings (Issue #974).** `announce_expiring_requests(within_seconds, limit)` lets an off-chain keeper warn customers before a request lapses. It emits `PaymentRequestExpiringSoon { request_id, merchant, customer, expires_at }` for each `Open` request whose `expires_at` falls within `(now, now + within_seconds]`. Requests with no expiry, already expired, not `Open`, or expiring after the window are skipped and not marked.
+  - Each request is announced at most once; a per-request flag records it.
+  - Bounded iteration: each call inspects at most `limit` request ids, starting after an on-chain cursor. When the cursor reaches the last request id it wraps to the start. Call it repeatedly (for example, on every keeper tick) to cover all requests. A request is only checked when the cursor passes its id, so a request created after the cursor has passed it is checked on the next wrap.
+  - `limit` must be `> 0`. `within_seconds` saturates at `u64::MAX`.
+  - Not pausable, matching `announce_upcoming_renewals`.
 
 `PaymentRequest` fields: `id`, `merchant`, `customer: Option<Address>`, `amount`, `token`, `currency`, `expires_at`, `metadata`, `status` (`PaymentRequestStatus::Open | Paid | Cancelled`), `created_at`, `payment_id: Option<u64>`.
 
@@ -136,7 +142,13 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 
 `pay_payment_request` can also return any error `create_payment` returns (for example `AddressFlagged`, `RateLimitExceeded`, `SpendLimitExceeded`).
 
-Emits `PaymentRequestCreated`, `PaymentRequestPaid` (after the payment's own `PaymentCreated`), `PaymentRequestCancelled`, and `MaxOpenRequestsSet` (`max_open_requests`, `set_by`) from `set_max_open_requests`.
+Emits `PaymentRequestCreated`, `PaymentRequestPaid` (after the payment's own `PaymentCreated`), `PaymentRequestCancelled`, `MaxOpenRequestsSet` (`max_open_requests`, `set_by`) from `set_max_open_requests`, and `PaymentRequestExpiringSoon` from `announce_expiring_requests`.
+
+`announce_expiring_requests` errors:
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::InvalidBatchSize` | `104` | `limit` is `0` |
 
 ### Payment Links
 
