@@ -1349,6 +1349,25 @@ Emits `MerchantRegistered`, `MerchantProfileUpdated`, `MerchantDeactivated`, `Me
 | `get_payout_schedule(merchant)`                          | Return the `PayoutSchedule` for a merchant.                          |
 | `trigger_scheduled_payout(merchant)`                     | Execute a pending scheduled payout for a merchant.                   |
 | `get_accumulated_balance(merchant)`                      | Return a merchant's accumulated but not-yet-paid-out balance.        |
+| `hold_merchant_payouts(admin, merchant, reason_code)`    | Hold all payouts for a merchant under review (Issue #963). Payments are still accepted; settlements accumulate instead of transferring. |
+| `release_merchant_payouts(admin, merchant)`              | Release a payout hold placed by `hold_merchant_payouts` (Issue #963). |
+
+**Payout hold (Issue #963).** `hold_merchant_payouts` is admin-only (a multi-sig admin, like `pause_merchant`) and needs an existing payout schedule, because held funds accumulate in it. While held:
+
+- Settlements are added to `get_accumulated_balance` even when the schedule frequency is `Immediate`. The hold applies to the schedule's token; settlements in other tokens are not held.
+- `trigger_scheduled_payout` returns `PayoutsHeld`.
+- Payment forwarding is deferred, as for non-immediate schedules.
+- `release_rolling_reserve` returns `PayoutsHeld` and leaves reserve slices in place.
+
+`reason_code` is a caller-defined `u32` recording why the hold was placed. It is included in the `MerchantPayoutsHeld` event and is not otherwise interpreted.
+
+| Error | Code | Raised by |
+| --- | --- | --- |
+| `Basic(Unauthorized)` | `100` | `hold_merchant_payouts`, `release_merchant_payouts`: caller is not a multi-sig admin |
+| `Payment(PayoutScheduleNotFound)` | `218` | `hold_merchant_payouts`: the merchant has no payout schedule |
+| `FeatureExt(PayoutsHeld)` | `554` | `trigger_scheduled_payout`, `release_rolling_reserve`: the merchant's payouts are held |
+| `FeatureExt(PayoutsAlreadyHeld)` | `555` | `hold_merchant_payouts`: the merchant's payouts are already held |
+| `FeatureExt(PayoutsNotHeld)` | `556` | `release_merchant_payouts`: the merchant's payouts are not held |
 
 ### Per-Merchant Default Payment Expiry (Issue #672)
 
@@ -1930,6 +1949,13 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `RollingReserveWithheld` | `rolling_reserve_withheld` | `merchant`, `token`, `amount`, `release_at` | A settlement is paid and part of it is withheld |
 | `RollingReserveReleased` | `rolling_reserve_released` | `merchant`, `token`, `amount` | `release_rolling_reserve()` pays out held funds (once per token) |
 
+### Merchant Payout Hold Events
+
+| Event | Topic Name | Payload Fields | Fires When |
+| --- | --- | --- | --- |
+| `MerchantPayoutsHeld` | `merchant_payouts_held` | `merchant`, `admin`, `reason_code` | `hold_merchant_payouts()` places a payout hold |
+| `MerchantPayoutsReleased` | `merchant_payouts_released` | `merchant`, `admin` | `release_merchant_payouts()` lifts a payout hold |
+
 ### Contract Control Events
 
 | Event                   | Topic Name              | Payload Fields                         | Fires When                                             |
@@ -1971,7 +1997,7 @@ Errors are grouped into five ranges:
 | 300–320 | `SubscriptionError` — subscription, dunning, skip-cap and pause-limit violations |
 | 400–406 | `ProposalError` — multi-sig proposal violations                |
 | 500–549 | `FeatureError` — channels, splits, loyalty, escrow, escrow auto-completion, forwarding |
-| 550–553 | `FeatureExtError` — open payment request cap, rolling reserve, loyalty tiers |
+| 550–556 | `FeatureExtError` — open payment request cap, rolling reserve, loyalty tiers, payout holds |
 
 See [`ERRORS.md`](./ERRORS.md) for the full list.
 

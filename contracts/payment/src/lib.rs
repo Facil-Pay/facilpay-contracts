@@ -414,6 +414,10 @@ pub enum FeatureExtError {
     NoReleasableReserve = 552,
     // Issue #971: loyalty tiers must have ascending thresholds and non-zero multipliers
     InvalidLoyaltyTiers = 553,
+    // Issue #963: admin payout hold for merchants under review
+    PayoutsHeld = 554,
+    PayoutsAlreadyHeld = 555,
+    PayoutsNotHeld = 556,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -461,7 +465,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (550..=553).contains(&code) {
+            if (550..=556).contains(&code) {
                 return Ok(Error::FeatureExt(unsafe {
                     core::mem::transmute::<u32, FeatureExtError>(code)
                 }));
@@ -557,6 +561,8 @@ pub enum MerchantDataKey {
     MerchantActiveSubscriptionCount(Address),
     ActiveSubscriptionIndex(u64),
     SkipCap(Address),
+    // Issue #963: admin payout hold; value is the reason code
+    PayoutHold(Address),
     // Issue #680: merchant-level token allowlist for subscriptions
     MerchantAllowedTokens(Address),
     // Issue #681: refund the unused portion when a subscription is cancelled
@@ -1340,6 +1346,22 @@ pub struct MerchantReactivated {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequireRegisteredMerchantsSet {
     pub required: bool,
+    pub admin: Address,
+}
+
+// Issue #963: admin payout hold for merchants under review
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantPayoutsHeld {
+    pub merchant: Address,
+    pub admin: Address,
+    pub reason_code: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantPayoutsReleased {
+    pub merchant: Address,
     pub admin: Address,
 }
 
@@ -4718,14 +4740,18 @@ impl PaymentContract {
         let held = Self::withhold_rolling_reserve(env, &merchant, &token, amount);
         let amount = amount - held;
 
-        // If merchant has a payout schedule for this token and it's not Immediate, accumulate
+        // If merchant has a payout schedule for this token and it's not Immediate (or payouts
+        // are held, #963), accumulate
+        let payouts_held = Self::payouts_held(env, &merchant);
         if let Some(mut schedule) =
             env.store()
                 .get::<PayoutSchedule>(&DataKey::Merchant(MerchantDataKey::PayoutSchedule(
                     merchant.clone(),
                 )))
         {
-            if schedule.token == token && schedule.frequency != PayoutFrequency::Immediate {
+            if schedule.token == token
+                && (payouts_held || schedule.frequency != PayoutFrequency::Immediate)
+            {
                 schedule.accumulated += amount;
                 env.store().set(
                     &DataKey::Merchant(MerchantDataKey::PayoutSchedule(merchant.clone())),
@@ -4864,6 +4890,9 @@ impl PaymentContract {
     /// period has not elapsed, or there is nothing to settle.
     pub fn trigger_scheduled_payout(env: Env, merchant: Address) -> Result<(), Error> {
         merchant.require_auth();
+        if Self::payouts_held(&env, &merchant) {
+            return Err(Error::FeatureExt(FeatureExtError::PayoutsHeld));
+        }
         let mut schedule: PayoutSchedule = env
             .store()
             .get(&DataKey::Merchant(MerchantDataKey::PayoutSchedule(
@@ -4909,6 +4938,94 @@ impl PaymentContract {
             )))
             .map(|s: PayoutSchedule| s.accumulated)
             .unwrap_or(0)
+    }
+
+    /// Holds all payouts for a merchant under review (#963).
+    ///
+    /// Payments are still accepted. While held, settlements accumulate in the
+    /// merchant's payout schedule instead of being transferred (even for an
+    /// `Immediate` schedule), `trigger_scheduled_payout` returns `PayoutsHeld`,
+    /// forwarding is deferred, and `release_rolling_reserve` returns `PayoutsHeld`
+    /// leaving reserve slices in place. Held funds are visible through
+    /// `get_accumulated_balance`.
+    ///
+    /// # Arguments
+    /// * `admin` - A multi-sig admin (must authorize)
+    /// * `merchant` - The merchant whose payouts are held
+    /// * `reason_code` - Caller-defined code recording why the hold was placed
+    ///
+    /// # Errors
+    /// * `Unauthorized` - `admin` is not a multi-sig admin.
+    /// * `PayoutScheduleNotFound` - the merchant has no payout schedule to accumulate into.
+    /// * `PayoutsAlreadyHeld` - the merchant's payouts are already held.
+    ///
+    /// # Events
+    /// Emits `MerchantPayoutsHeld`.
+    pub fn hold_merchant_payouts(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+        reason_code: u32,
+    ) -> Result<(), Error> {
+        Self::require_registry_admin(&env, &admin)?;
+        if !env
+            .store()
+            .has(&DataKey::Merchant(MerchantDataKey::PayoutSchedule(
+                merchant.clone(),
+            )))
+        {
+            return Err(Error::Payment(PaymentError::PayoutScheduleNotFound));
+        }
+        let key = DataKey::Merchant(MerchantDataKey::PayoutHold(merchant.clone()));
+        if env.store().has(&key) {
+            return Err(Error::FeatureExt(FeatureExtError::PayoutsAlreadyHeld));
+        }
+        env.store().set(&key, &reason_code);
+        (MerchantPayoutsHeld {
+            merchant,
+            admin,
+            reason_code,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Releases a payout hold placed by `hold_merchant_payouts` (#963).
+    ///
+    /// Accumulated funds stay in the payout schedule and are paid out by the
+    /// normal payout paths afterwards.
+    ///
+    /// # Arguments
+    /// * `admin` - A multi-sig admin (must authorize)
+    /// * `merchant` - The merchant whose payouts are released
+    ///
+    /// # Errors
+    /// * `Unauthorized` - `admin` is not a multi-sig admin.
+    /// * `PayoutsNotHeld` - the merchant's payouts are not held.
+    ///
+    /// # Events
+    /// Emits `MerchantPayoutsReleased`.
+    pub fn release_merchant_payouts(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+    ) -> Result<(), Error> {
+        Self::require_registry_admin(&env, &admin)?;
+        let key = DataKey::Merchant(MerchantDataKey::PayoutHold(merchant.clone()));
+        if !env.store().has(&key) {
+            return Err(Error::FeatureExt(FeatureExtError::PayoutsNotHeld));
+        }
+        env.store().remove(&key);
+        (MerchantPayoutsReleased { merchant, admin }).publish(&env);
+        Ok(())
+    }
+
+    /// Returns `true` while a merchant's payouts are held (#963).
+    fn payouts_held(env: &Env, merchant: &Address) -> bool {
+        env.store()
+            .has(&DataKey::Merchant(MerchantDataKey::PayoutHold(
+                merchant.clone(),
+            )))
     }
 
     /// Creates the payment record.
@@ -6384,15 +6501,17 @@ impl PaymentContract {
         }
 
         // Forwarding only applies when funds were paid out immediately.
-        let payout_deferred = env
-            .store()
-            .get::<PayoutSchedule>(&DataKey::Merchant(MerchantDataKey::PayoutSchedule(
-                payment.merchant.clone(),
-            )))
-            .map(|schedule: PayoutSchedule| {
-                schedule.token == payment.token && schedule.frequency != PayoutFrequency::Immediate
-            })
-            .unwrap_or(false);
+        let payout_deferred = Self::payouts_held(env, &payment.merchant)
+            || env
+                .store()
+                .get::<PayoutSchedule>(&DataKey::Merchant(MerchantDataKey::PayoutSchedule(
+                    payment.merchant.clone(),
+                )))
+                .map(|schedule: PayoutSchedule| {
+                    schedule.token == payment.token
+                        && schedule.frequency != PayoutFrequency::Immediate
+                })
+                .unwrap_or(false);
 
         // Check if merchant has an active payment forward config
         if !payout_deferred {
@@ -17365,11 +17484,15 @@ impl PaymentContract {
     /// # Errors
     /// * `ContractPaused` / `FunctionPaused` - the contract or function is paused.
     /// * `NoReleasableReserve` - no held slice has reached its release time.
+    /// * `PayoutsHeld` - the merchant's payouts are held (#963); slices stay in place.
     ///
     /// # Events
     /// Emits one `RollingReserveReleased` per token released.
     pub fn release_rolling_reserve(env: Env, merchant: Address) -> Result<u32, Error> {
         Self::require_not_paused(&env, "release_rolling_reserve")?;
+        if Self::payouts_held(&env, &merchant) {
+            return Err(Error::FeatureExt(FeatureExtError::PayoutsHeld));
+        }
         let head_key = DataKey::Merchant(MerchantDataKey::RollingReserveHead(merchant.clone()));
         let head: u64 = env.store().get(&head_key).unwrap_or(0);
         let count: u64 = env
@@ -18778,6 +18901,9 @@ mod test_merchant_registry;
 
 #[cfg(test)]
 mod test_loyalty_tiers;
+
+#[cfg(test)]
+mod test_merchant_payout_hold;
 
 #[cfg(test)]
 mod test_mandates;
