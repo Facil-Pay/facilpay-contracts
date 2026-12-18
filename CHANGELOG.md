@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Merchant payout hold (#963)** — `hold_merchant_payouts(admin, merchant, reason_code)` holds a merchant's payouts while payments are still accepted: settlements accumulate in the payout schedule (visible through `get_accumulated_balance`), `trigger_scheduled_payout` and `release_rolling_reserve` return `PayoutsHeld`. `release_merchant_payouts(admin, merchant)` lifts the hold. Emits `MerchantPayoutsHeld` and `MerchantPayoutsReleased`.
+
 - **Payment rolling reserve (#901)** — `set_rolling_reserve(admin, merchant, bps, hold_seconds)` withholds `bps` of each merchant settlement as a slice that `release_rolling_reserve(merchant)` pays out after `hold_seconds`. Held funds are visible through `get_rolling_reserve_held` and `get_rolling_reserve_slices`. Disabling the reserve (`bps = 0`) never releases held slices early.
 
 - **Merge refund vouchers (#910)** — `merge_vouchers(customer, voucher_ids)` combines same-merchant, same-token, transferable, unexpired vouchers into one voucher with the earliest source expiry. Sources are marked consumed and `get_voucher_merged_into` points to the merged voucher.
