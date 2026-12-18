@@ -280,6 +280,8 @@ pub enum EscrowError {
     ExposureLimitExceeded = 344,
     // Issue #882
     AmountBelowMinimum = 345,
+    // Issue #989: hashlock relayer tip
+    InvalidRelayerTip = 352,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -396,7 +398,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
                     core::mem::transmute::<u32, ActionError>(code)
                 }));
             }
-            if (200..=235).contains(&code) || (339..=345).contains(&code) {
+            if (200..=235).contains(&code) || (339..=345).contains(&code) || code == 352 {
                 return Ok(Error::Escrow(unsafe {
                     core::mem::transmute::<u32, EscrowError>(code)
                 }));
@@ -2068,6 +2070,8 @@ pub struct HashlockEscrow {
     pub escrow_id: u64,
     pub hash: BytesN<32>,
     pub timeout: u64,
+    // Issue #989: fixed tip paid from the escrow amount to whoever submits the claim.
+    pub relayer_tip: i128,
 }
 
 #[contractevent]
@@ -2079,11 +2083,13 @@ pub struct HashlockEscrowCreated {
 }
 
 /// Issue #877: emitted on a successful claim; contains the revealed preimage.
+/// Issue #989: `relayer` is the address that submitted the claim (the tip recipient).
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HashlockEscrowClaimed {
     pub escrow_id: u64,
     pub merchant: Address,
+    pub relayer: Address,
     pub preimage: Bytes,
 }
 
@@ -3883,6 +3889,8 @@ impl EscrowContract {
     ///
     /// `hash` is the expected `sha256(preimage)`. `timeout` is an absolute
     /// ledger timestamp after which the customer can reclaim the funds.
+    /// Issue #989: `relayer_tip` (0 for none) is paid out of `amount` to whoever
+    /// submits the claim; it must satisfy `0 <= relayer_tip <= amount`.
     pub fn create_hashlock_escrow(
         env: Env,
         customer: Address,
@@ -3891,12 +3899,16 @@ impl EscrowContract {
         token: Address,
         hash: BytesN<32>,
         timeout: u64,
+        relayer_tip: i128,
     ) -> Result<u64, Error> {
         Self::bump_instance_ttl(&env);
         customer.require_auth();
         Self::require_not_paused(&env, "create_escrow")?;
         if timeout <= env.ledger().timestamp() {
             return Err(Error::Escrow(EscrowError::EscrowAlreadyExpired));
+        }
+        if relayer_tip < 0 || relayer_tip > amount {
+            return Err(Error::Escrow(EscrowError::InvalidRelayerTip));
         }
 
         let escrow_id = Self::internal_create_escrow(
@@ -3918,6 +3930,7 @@ impl EscrowContract {
                 escrow_id,
                 hash: hash.clone(),
                 timeout,
+                relayer_tip,
             },
         );
         HashlockEscrowCreated {
@@ -3931,14 +3944,16 @@ impl EscrowContract {
 
     /// Issue #877: releases a hashlock escrow to the merchant by revealing the
     /// preimage. A wrong preimage fails with `InvalidPreimage` and moves no funds.
+    /// Issue #989: any `relayer` may submit the valid preimage. The stored merchant
+    /// always receives `amount - relayer_tip`, and the relayer receives the tip.
     pub fn claim_hashlock_escrow(
         env: Env,
-        merchant: Address,
+        relayer: Address,
         escrow_id: u64,
         preimage: Bytes,
     ) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
-        merchant.require_auth();
+        relayer.require_auth();
         Self::require_not_paused(&env, "release_escrow")?;
         let lock: HashlockEscrow = env
             .storage()
@@ -3950,7 +3965,7 @@ impl EscrowContract {
             .instance()
             .get(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
             .ok_or(Error::Escrow(EscrowError::NotFound))?;
-        if escrow.status != EscrowStatus::Locked || escrow.merchant != merchant {
+        if escrow.status != EscrowStatus::Locked {
             return Err(Error::Escrow(EscrowError::InvalidStatus));
         }
         let digest: BytesN<32> = env.crypto().sha256(&preimage).into();
@@ -3967,10 +3982,15 @@ impl EscrowContract {
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
         Self::update_status_index(&env, escrow_id, &old_status, &EscrowStatus::Released);
-        Self::transfer_if_token_contract(&env, &escrow.token, &merchant, escrow.amount)?;
+        let merchant_amount = escrow.amount - lock.relayer_tip;
+        Self::transfer_if_token_contract(&env, &escrow.token, &escrow.merchant, merchant_amount)?;
+        if lock.relayer_tip > 0 {
+            Self::transfer_if_token_contract(&env, &escrow.token, &relayer, lock.relayer_tip)?;
+        }
         HashlockEscrowClaimed {
             escrow_id,
-            merchant,
+            merchant: escrow.merchant.clone(),
+            relayer,
             preimage,
         }
         .publish(&env);

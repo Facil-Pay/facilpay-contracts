@@ -129,7 +129,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `EvidenceSubmitted` | `evidence_submitted` | `escrow_id: u64`<br>`submitter: Address`<br>`ipfs_hash: String` | `append_evidence_entry` (internal, used by `submit_evidence`, `submit_evidence_with_proof`) |
 | `FunctionPausedEvent` | `function_paused_event` | `function_name: String`<br>`paused_by: Address`<br>`reason: String` | `pause_function` |
 | `FunctionUnpausedEvent` | `function_unpaused_event` | `function_name: String`<br>`unpaused_by: Address` | `unpause_function` |
-| `HashlockEscrowClaimed` | `hashlock_escrow_claimed` | `escrow_id: u64`<br>`merchant: Address`<br>`preimage: Bytes` | `claim_hashlock_escrow` |
+| `HashlockEscrowClaimed` | `hashlock_escrow_claimed` | `escrow_id: u64`<br>`merchant: Address`<br>`relayer: Address`<br>`preimage: Bytes` | `claim_hashlock_escrow` |
 | `HashlockEscrowCreated` | `hashlock_escrow_created` | `escrow_id: u64`<br>`hash: BytesN<32>`<br>`timeout: u64` | `create_hashlock_escrow` |
 | `HashlockEscrowRefunded` | `hashlock_escrow_refunded` | `escrow_id: u64`<br>`customer: Address`<br>`amount: i128` | `refund_hashlock_escrow` |
 | `KeeperReward` | `keeper_reward` | `escrow_id: u64`<br>`keeper: Address`<br>`reward_amount: i128`<br>`trigger_type: String` | `expire_escrow`, `trigger_watchdog_release` |
