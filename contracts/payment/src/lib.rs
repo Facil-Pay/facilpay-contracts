@@ -418,6 +418,8 @@ pub enum FeatureExtError {
     PayoutsHeld = 554,
     PayoutsAlreadyHeld = 555,
     PayoutsNotHeld = 556,
+    // Issue #954: minimum payout threshold must not be negative
+    InvalidMinPayoutAmount = 557,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -465,7 +467,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (550..=556).contains(&code) {
+            if (550..=557).contains(&code) {
                 return Ok(Error::FeatureExt(unsafe {
                     core::mem::transmute::<u32, FeatureExtError>(code)
                 }));
@@ -565,6 +567,8 @@ pub enum MerchantDataKey {
     PayoutHold(Address),
     // Issue #956: payout split (merchant, token) -> [(recipient, share_bps)]
     PayoutSplit(Address, Address),
+    // Issue #954: minimum accumulated amount for a scheduled payout (absent = 0)
+    PayoutMinAmount(Address),
     // Issue #680: merchant-level token allowlist for subscriptions
     MerchantAllowedTokens(Address),
     // Issue #681: refund the unused portion when a subscription is cancelled
@@ -1374,6 +1378,16 @@ pub struct PayoutSplitSet {
     pub merchant: Address,
     pub token: Address,
     pub recipient_count: u32,
+}
+
+// Issue #954: scheduled payout skipped because the accumulated balance is below the threshold
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutDeferred {
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub min_payout_amount: i128,
 }
 
 // Reusable payment link events
@@ -4844,16 +4858,25 @@ impl PaymentContract {
     /// * `merchant` - The merchant configuring the payout schedule (must authorize)
     /// * `frequency` - How often payouts should occur (Immediate, Daily, Weekly, Monthly)
     /// * `token` - The SPL token address to accumulate for payouts
+    /// * `min_payout_amount` - Minimum accumulated amount a scheduled payout must reach
+    ///   to transfer; `0` disables the threshold (Issue #954)
     ///
     /// # Returns
     /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// * `InvalidMinPayoutAmount` - `min_payout_amount` is negative.
     pub fn set_payout_schedule(
         env: Env,
         merchant: Address,
         frequency: PayoutFrequency,
         token: Address,
+        min_payout_amount: i128,
     ) -> Result<(), Error> {
         merchant.require_auth();
+        if min_payout_amount < 0 {
+            return Err(Error::FeatureExt(FeatureExtError::InvalidMinPayoutAmount));
+        }
         let now = env.ledger().timestamp();
         let next = match frequency {
             PayoutFrequency::Immediate => now,
@@ -4869,10 +4892,30 @@ impl PaymentContract {
             accumulated: 0,
         };
         env.store().set(
+            &DataKey::Merchant(MerchantDataKey::PayoutMinAmount(merchant.clone())),
+            &min_payout_amount,
+        );
+        env.store().set(
             &DataKey::Merchant(MerchantDataKey::PayoutSchedule(merchant)),
             &schedule,
         );
         Ok(())
+    }
+
+    /// Returns the minimum accumulated amount a scheduled payout must reach (Issue #954).
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant address to query
+    ///
+    /// # Returns
+    /// The threshold in base token units, or 0 if none was set (including schedules
+    /// created before the threshold existed).
+    pub fn get_min_payout_amount(env: Env, merchant: Address) -> i128 {
+        env.store()
+            .get::<i128>(&DataKey::Merchant(MerchantDataKey::PayoutMinAmount(
+                merchant,
+            )))
+            .unwrap_or(0)
     }
 
     /// Retrieves the payout schedule configuration for a merchant.
@@ -4896,7 +4939,10 @@ impl PaymentContract {
     ///
     /// # Returns
     /// `Ok(())` on success, or an error if the payout schedule is not found, the payout
-    /// period has not elapsed, or there is nothing to settle.
+    /// period has not elapsed, or there is nothing to settle. If the accumulated balance
+    /// is below the merchant's minimum payout amount (Issue #954), nothing is transferred,
+    /// `PayoutDeferred` is emitted, the balance carries over and the schedule still rolls
+    /// forward; this returns `Ok(())`.
     pub fn trigger_scheduled_payout(env: Env, merchant: Address) -> Result<(), Error> {
         merchant.require_auth();
         if Self::payouts_held(&env, &merchant) {
@@ -4915,8 +4961,19 @@ impl PaymentContract {
         if schedule.accumulated == 0 {
             return Err(Error::Payment(PaymentError::NothingToSettle));
         }
-        Self::transfer_merchant_payout(&env, &merchant, &schedule.token, schedule.accumulated);
-        schedule.accumulated = 0;
+        let min_payout_amount = Self::get_min_payout_amount(env.clone(), merchant.clone());
+        if schedule.accumulated < min_payout_amount {
+            (PayoutDeferred {
+                merchant: merchant.clone(),
+                token: schedule.token.clone(),
+                amount: schedule.accumulated,
+                min_payout_amount,
+            })
+            .publish(&env);
+        } else {
+            Self::transfer_merchant_payout(&env, &merchant, &schedule.token, schedule.accumulated);
+            schedule.accumulated = 0;
+        }
         let period = match schedule.frequency {
             PayoutFrequency::Immediate => SECONDS_PER_DAY,
             PayoutFrequency::Daily => SECONDS_PER_DAY,
@@ -19008,6 +19065,9 @@ mod test_merchant_payout_hold;
 
 #[cfg(test)]
 mod test_merchant_payout_split;
+
+#[cfg(test)]
+mod test_merchant_payout_threshold;
 
 #[cfg(test)]
 mod test_mandates;

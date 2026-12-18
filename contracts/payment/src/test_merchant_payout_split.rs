@@ -155,7 +155,7 @@ fn more_than_ten_recipients_is_rejected() {
 fn immediate_settlement_is_split_across_recipients() {
     let s = setup();
     s.client
-        .set_payout_schedule(&s.merchant, &PayoutFrequency::Immediate, &s.token);
+        .set_payout_schedule(&s.merchant, &PayoutFrequency::Immediate, &s.token, &0);
     let a = Address::generate(&s.env);
     let b = Address::generate(&s.env);
     s.client.set_payout_split(
@@ -175,7 +175,7 @@ fn immediate_settlement_is_split_across_recipients() {
 fn scheduled_payout_is_split_and_remainder_goes_to_last_recipient() {
     let s = setup();
     s.client
-        .set_payout_schedule(&s.merchant, &PayoutFrequency::Daily, &s.token);
+        .set_payout_schedule(&s.merchant, &PayoutFrequency::Daily, &s.token, &0);
     let a = Address::generate(&s.env);
     let b = Address::generate(&s.env);
     let c = Address::generate(&s.env);
@@ -207,7 +207,7 @@ fn scheduled_payout_is_split_and_remainder_goes_to_last_recipient() {
 fn split_applies_only_to_its_token() {
     let s = setup();
     s.client
-        .set_payout_schedule(&s.merchant, &PayoutFrequency::Immediate, &s.token);
+        .set_payout_schedule(&s.merchant, &PayoutFrequency::Immediate, &s.token, &0);
     let a = Address::generate(&s.env);
     let other_token = s
         .env

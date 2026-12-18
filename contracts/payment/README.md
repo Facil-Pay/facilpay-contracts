@@ -1345,8 +1345,9 @@ Emits `MerchantRegistered`, `MerchantProfileUpdated`, `MerchantDeactivated`, `Me
 
 | Function                                                 | Description                                                          |
 | -------------------------------------------------------- | -------------------------------------------------------------------- |
-| `set_payout_schedule(admin, merchant, token, frequency)` | Configure how frequently accumulated merchant balances are paid out. |
+| `set_payout_schedule(merchant, frequency, token, min_payout_amount)` | Configure how frequently accumulated merchant balances are paid out, and the minimum balance a scheduled payout must reach (Issue #954). |
 | `get_payout_schedule(merchant)`                          | Return the `PayoutSchedule` for a merchant.                          |
+| `get_min_payout_amount(merchant)`                        | Return the minimum payout threshold for a merchant, `0` if none is set (Issue #954). |
 | `trigger_scheduled_payout(merchant)`                     | Execute a pending scheduled payout for a merchant.                   |
 | `get_accumulated_balance(merchant)`                      | Return a merchant's accumulated but not-yet-paid-out balance.        |
 | `hold_merchant_payouts(admin, merchant, reason_code)`    | Hold all payouts for a merchant under review (Issue #963). Payments are still accepted; settlements accumulate instead of transferring. |
@@ -1368,6 +1369,22 @@ Emits `MerchantRegistered`, `MerchantProfileUpdated`, `MerchantDeactivated`, `Me
 | `FeatureExt(PayoutsHeld)` | `554` | `trigger_scheduled_payout`, `release_rolling_reserve`: the merchant's payouts are held |
 | `FeatureExt(PayoutsAlreadyHeld)` | `555` | `hold_merchant_payouts`: the merchant's payouts are already held |
 | `FeatureExt(PayoutsNotHeld)` | `556` | `release_merchant_payouts`: the merchant's payouts are not held |
+
+#### Minimum Payout Threshold (Issue #954)
+
+`set_payout_schedule` takes a `min_payout_amount` (base token units) that stops low-volume merchants from paying transaction fees on tiny scheduled payouts.
+
+- When `trigger_scheduled_payout` runs and the accumulated balance is below the threshold, nothing is transferred. The balance stays in `get_accumulated_balance`, the schedule rolls forward by one period, and the call returns `Ok(())`.
+- A balance equal to the threshold is paid out. A threshold of `0` disables the check, so the existing payout behaviour is unchanged.
+- Schedules created before this feature have no threshold and behave as `0`.
+- `min_payout_amount` must not be negative. Setting a schedule replaces the previous threshold.
+- Immediate settlements and `release_rolling_reserve` are not affected by the threshold.
+
+| Error | Code | Raised by |
+| --- | --- | --- |
+| `FeatureExt(InvalidMinPayoutAmount)` | `557` | `set_payout_schedule`: `min_payout_amount` is negative |
+
+`trigger_scheduled_payout` emits `PayoutDeferred` with the `merchant`, `token`, the deferred `amount` and the `min_payout_amount` when it skips a payout.
 
 #### Payout Splits (Issue #956)
 
@@ -2019,7 +2036,7 @@ Errors are grouped into five ranges:
 | 300–320 | `SubscriptionError` — subscription, dunning, skip-cap and pause-limit violations |
 | 400–406 | `ProposalError` — multi-sig proposal violations                |
 | 500–549 | `FeatureError` — channels, splits, loyalty, escrow, escrow auto-completion, forwarding |
-| 550–556 | `FeatureExtError` — open payment request cap, rolling reserve, loyalty tiers, payout holds |
+| 550–557 | `FeatureExtError` — open payment request cap, rolling reserve, loyalty tiers, payout holds, payout thresholds |
 
 See [`ERRORS.md`](./ERRORS.md) for the full list.
 
