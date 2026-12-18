@@ -38,6 +38,8 @@ pub enum ConfigKey {
     DisputeConfig,
     InsurancePool(Address),
     InsuranceConfig,
+    // Insurance claim window in seconds; absent or 0 means no deadline.
+    InsuranceClaimWindow,
     TimeLockConfig,
     AdminClawbackEscrow(u64),
     SchemaVersion,
@@ -182,6 +184,8 @@ pub enum EscrowExtKey {
     // Issue #884: shared escrow note log (escrow_id, index) and per-escrow count.
     Note(u64, u64),
     NoteCount(u64),
+    // Insurance claim window: ledger timestamp at which an escrow was resolved or cancelled.
+    ClosedAt(u64),
 }
 
 #[derive(Clone)]
@@ -217,6 +221,8 @@ pub enum BasicError {
     InvalidAddress = 113,
     SchemaAlreadyAtTarget = 114,
     MigrationInProgress = 115,
+    // Insurance: claim filed after the claim window closed.
+    ClaimWindowClosed = 116,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -398,7 +404,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
                     core::mem::transmute::<u32, EscrowError>(code)
                 }));
             }
-            if (100..=114).contains(&code) {
+            if (100..=116).contains(&code) {
                 return Ok(Error::Basic(unsafe {
                     core::mem::transmute::<u32, BasicError>(code)
                 }));
@@ -542,6 +548,13 @@ pub struct MerchantExposureLimitUpdated {
 pub struct MinEscrowAmountUpdated {
     pub token: Address,
     pub min_amount: i128,
+    pub admin: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InsuranceClaimWindowUpdated {
+    pub claim_window_seconds: u64,
     pub admin: Address,
 }
 
@@ -3562,6 +3575,7 @@ impl EscrowContract {
 
         let mut updated_escrow = escrow;
         updated_escrow.status = EscrowStatus::Resolved;
+        Self::record_escrow_closed(&env, request.escrow_id);
         env.storage().instance().set(
             &DataKey::Escrow(EscrowKey::Data(request.escrow_id)),
             &updated_escrow,
@@ -3815,6 +3829,7 @@ impl EscrowContract {
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
         Self::update_status_index(&env, escrow_id, &old_status, &EscrowStatus::Cancelled);
+        Self::record_escrow_closed(&env, escrow_id);
         Self::transfer_if_token_contract(&env, &escrow.token, &customer, amount)?;
         HashlockEscrowRefunded {
             escrow_id,
@@ -3891,6 +3906,7 @@ impl EscrowContract {
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
         Self::update_status_index(&env, escrow_id, &old_status, &EscrowStatus::Cancelled);
+        Self::record_escrow_closed(&env, escrow_id);
         Self::transfer_if_token_contract(&env, &escrow.token, &customer, amount)?;
         CancelledWithinCoolingOff {
             escrow_id,
@@ -5300,6 +5316,7 @@ impl EscrowContract {
         }
 
         escrow.status = EscrowStatus::Cancelled;
+        Self::record_escrow_closed(&env, escrow_id);
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::MultiParty(escrow_id)), &escrow);
@@ -5358,6 +5375,7 @@ impl EscrowContract {
         }
 
         escrow.status = EscrowStatus::Cancelled;
+        Self::record_escrow_closed(&env, escrow_id);
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::MultiToken(escrow_id)), &escrow);
@@ -5886,6 +5904,7 @@ impl EscrowContract {
                     return Err(Error::Escrow(EscrowError::ReleaseOnHoldPeriod));
                 }
                 escrow.status = EscrowStatus::Resolved;
+                Self::record_escrow_closed(&env, escrow_id);
             }
             EscrowStatus::Disputed => {
                 return Err(Error::Escrow(EscrowError::InvalidStatus));
@@ -7257,6 +7276,7 @@ impl EscrowContract {
         match &favor {
             AutoResolveFavor::Customer => {
                 escrow.status = EscrowStatus::Resolved;
+                Self::record_escrow_closed(&env, escrow_id);
                 env.storage()
                     .instance()
                     .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
@@ -7283,6 +7303,7 @@ impl EscrowContract {
                 let half = escrow.amount / 2;
                 let remainder = escrow.amount - half;
                 escrow.status = EscrowStatus::Resolved;
+                Self::record_escrow_closed(&env, escrow_id);
                 env.storage()
                     .instance()
                     .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
@@ -7885,6 +7906,7 @@ impl EscrowContract {
         let mut escrow_mut = escrow;
         escrow_mut.status = EscrowStatus::Resolved;
         escrow_mut.last_activity_at = now;
+        Self::record_escrow_closed(&env, escrow_id);
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow_mut);
@@ -10113,6 +10135,7 @@ impl EscrowContract {
 
         // Resolve the dispute by distributing funds according to settlement
         escrow.status = EscrowStatus::Resolved;
+        Self::record_escrow_closed(&env, escrow_id);
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
@@ -12422,6 +12445,87 @@ impl EscrowContract {
             })
     }
 
+    /// Sets the insurance claim window. Claims filed more than this many seconds
+    /// after an escrow closes fail with `BasicError::ClaimWindowClosed`. `0` removes the deadline.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `admin` - Address of the signer or participant.
+    /// * `claim_window_seconds` - Window length in seconds, measured from the close time.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `Err(Error)` when the operation cannot be completed.
+    pub fn set_insurance_claim_window(
+        env: Env,
+        admin: Address,
+        claim_window_seconds: u64,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "set_insurance_claim_window")?;
+        let multisig = Self::get_multisig_config(env.clone());
+        if !multisig.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::InsuranceClaimWindow),
+            &claim_window_seconds,
+        );
+        InsuranceClaimWindowUpdated {
+            claim_window_seconds,
+            admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Returns the timestamp after which claims on an escrow are rejected.
+    ///
+    /// Returns `None` when no claim window is configured, the escrow does not exist,
+    /// or the escrow is not yet `Resolved` or `Cancelled`. For escrows closed before
+    /// close times were recorded, `last_activity_at` is used as the close time.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `escrow_id` - Identifier for the requested object.
+    ///
+    /// # Returns
+    /// The claim deadline as a ledger timestamp, or `None`.
+    pub fn get_insurance_claim_deadline(env: Env, escrow_id: u64) -> Option<u64> {
+        let window: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::InsuranceClaimWindow))
+            .unwrap_or(0);
+        if window == 0 {
+            return None;
+        }
+        let escrow: Escrow = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::Data(escrow_id)))?;
+        if escrow.status != EscrowStatus::Resolved && escrow.status != EscrowStatus::Cancelled {
+            return None;
+        }
+        let closed_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::EscrowExt(EscrowExtKey::ClosedAt(escrow_id)))
+            .unwrap_or(escrow.last_activity_at);
+        Some(closed_at.saturating_add(window))
+    }
+
+    /// Records the ledger time at which an escrow was resolved or cancelled.
+    fn record_escrow_closed(env: &Env, escrow_id: u64) {
+        env.storage().instance().set(
+            &DataKey::EscrowExt(EscrowExtKey::ClosedAt(escrow_id)),
+            &env.ledger().timestamp(),
+        );
+    }
+
     /// Executes opt into insurance.
     ///
     /// # Arguments
@@ -12501,6 +12605,11 @@ impl EscrowContract {
         let escrow = Self::get_escrow(&env, escrow_id);
         if escrow.status != EscrowStatus::Resolved && escrow.status != EscrowStatus::Cancelled {
             return Err(Error::Escrow(EscrowError::InvalidStatus));
+        }
+        if let Some(deadline) = Self::get_insurance_claim_deadline(env.clone(), escrow_id) {
+            if env.ledger().timestamp() > deadline {
+                return Err(Error::Basic(BasicError::ClaimWindowClosed));
+            }
         }
 
         let config: InsuranceConfig = env
@@ -13786,6 +13895,7 @@ impl EscrowContract {
                 }
             }
             escrow.status = EscrowStatus::Resolved;
+            Self::record_escrow_closed(&env, escrow_id);
         }
 
         env.storage()
@@ -14195,6 +14305,7 @@ impl EscrowContract {
         }
 
         escrow.status = EscrowStatus::Cancelled;
+        Self::record_escrow_closed(&env, escrow_id);
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
@@ -16218,6 +16329,7 @@ impl EscrowContract {
 
         let old_status = escrow.status.clone();
         escrow.status = EscrowStatus::Resolved;
+        Self::record_escrow_closed(&env, escrow_id);
 
         env.storage()
             .instance()
@@ -16372,6 +16484,7 @@ impl EscrowContract {
             let mut updated = escrow.clone();
             let old_status = updated.status.clone();
             updated.status = EscrowStatus::Cancelled;
+            Self::record_escrow_closed(&env, escrow_id);
             env.storage()
                 .instance()
                 .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &updated);
@@ -16839,6 +16952,7 @@ impl EscrowContract {
                     return Err(Error::Escrow(EscrowError::ReleaseOnHoldPeriod));
                 }
                 escrow.status = EscrowStatus::Resolved;
+                Self::record_escrow_closed(&env, escrow_id);
             }
             EscrowStatus::Disputed => {
                 return Err(Error::Escrow(EscrowError::InvalidStatus));
