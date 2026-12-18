@@ -101,6 +101,7 @@ The private `weighted_auto_resolve` function sums evidence weights separately fo
 - get_escrow_by_reference: Looks up an escrow by merchant and order reference.
 - get_escrow_reference: Returns the order reference an escrow was created with, if any.
 - release_escrow: Releases the held funds to the recipient once the agreed-upon conditions are successfully met.
+- release_escrow_with_tip: Customer-authorized release that also tips the merchant in the escrow token; see [Release with Tip](#release-with-tip-issue-996).
 - dispute_escrow: Flags the escrow transaction for administrative arbitration if participants cannot reach a consensus.
 - withdraw_dispute: Lets the party that opened a dispute withdraw it before resolution, returning the escrow to `Locked` and refunding any dispute collateral.
 - set_token_escrow_fee_config: Admin-only. Sets a fee config for one token that overrides the global escrow fee config.
@@ -169,7 +170,7 @@ Fees are **not** charged when `get_effective_escrow_fee_config` is called — th
 
 1. **Rate snapshot, at escrow creation.** `create_escrow` calls `get_effective_escrow_fee_config` for the escrow's token once, at creation time, and snapshots the resulting rate onto the escrow record itself: `fee_bps = if fee_config.enabled { fee_config.fee_bps } else { 0 }`. A later call to `set_escrow_fee_config` or `set_token_escrow_fee_config` never retroactively changes the rate on an escrow that already exists — only escrows created after the change see the new rate.
 2. **Fee computation and transfer, at release.** When an escrow is released, the fee amount is computed from the escrow's own snapshotted rate — `fee_amount = (escrow.amount * escrow.fee_bps) / 10000` — not from a freshly re-read config. If `fee_amount > 0`, the effective fee config for the escrow's token is looked up again at this point, but only to resolve where the fee goes:
-   - If the resolved `fee_recipient` is the contract's own address, the fee amount is added to that token's running balance in `get_accumulated_escrow_fees(token)` (no external transfer yet).
+   - If the resolved `fee_recipient` is the contract's own address, the fee amount is added to that token's running balance in `get_accumulated_escrow_fees(token)` (no external transfer yet), less any insurance share set by `set_insurance_fee_share_bps` (see [Insurance fee share](#insurance-fee-share-issue-991)), which goes to the token's insurance pool instead.
    - Otherwise, the fee amount is transferred directly to `fee_recipient` and is never reflected in `get_accumulated_escrow_fees`.
    Either way, `EscrowFeeCollected { escrow_id, fee_amount, recipient }` is emitted, and the remaining `escrow.amount - fee_amount` goes to the recipient of the release (normally the merchant).
 
@@ -289,6 +290,31 @@ The submitted `amount` must be less than or equal to `max_coverage`; otherwise t
 3. After the escrow is resolved or cancelled, an admin can file a claim with `file_insurance_claim` and a claim amount up to the configured `max_coverage_bps` share.
 4. An admin can then approve the claim with `approve_claim`, which transfers funds from the insurance pool to the original customer (`claim.claimant`) and marks the claim as paid.
 5. Pool balances change in two directions: premium collection increases `balance` and `total_premiums_collected`, while approved payouts reduce `balance` and increase `total_claims_paid`.
+
+### Insurance fee share (issue #991)
+
+Part of each escrow fee the contract retains can also fund the insurance pool, so claims are not paid only from premiums. The share is a platform-wide setting that applies per token.
+
+| Function | Signature | Auth | Requirements | Errors |
+| :-------- | :-------- | :--- | :----------- | :----- |
+| `set_insurance_fee_share_bps` | `set_insurance_fee_share_bps(env: Env, admin: Address, bps: i128) -> Result<(), Error>` | `admin.require_auth()` | Caller must be in the multisig admin set; contract must not be paused. `bps` is the share in basis points (`10000` equals `100%`); it defaults to `0` (no share). | `Error::Basic(BasicError::NotAnAdmin)` when the signer is not an admin; `Error::Basic(BasicError::InvalidBps)` when `bps` is outside `0..=10000`; `Error::Basic(BasicError::ContractPaused)` when paused |
+| `get_insurance_fee_share_bps` | `get_insurance_fee_share_bps(env: Env) -> i128` | None | None | None. Returns `0` if never set. |
+
+When an escrow fee is retained by the contract (its `fee_recipient` is the contract address), the fee is split at release:
+
+```rust
+let insurance_share = (fee_amount * insurance_fee_share_bps) / 10000;
+pool.balance += insurance_share;                        // get_insurance_pool(token).balance
+accumulated_fees += fee_amount - insurance_share;       // get_accumulated_escrow_fees(token)
+```
+
+Only the `accumulated_fees` part is withdrawable: `withdraw_escrow_fees` reads and zeroes that balance only, so the insurance share can be paid out only through `approve_claim`. The split is applied to the fee at every release path that retains a fee. The insurance share is not counted in `total_premiums_collected`. Fees sent directly to an external `fee_recipient` are not split.
+
+Changing the share does not affect fees already accumulated or already credited to the pool.
+
+| Event | Fields | Emitted by |
+| :---- | :----- | :--------- |
+| `InsuranceFeeShareUpdated` | `bps: i128`, `admin: Address` | `set_insurance_fee_share_bps` |
 
 ---
 
@@ -1776,3 +1802,94 @@ Any creation with `amount < min_amount` fails with `EscrowError::AmountBelowMini
 The check is applied to every creation path: single escrows and their reference/beneficiary/multisig
 variants, templates and recurring schedules, batch entries (per-entry error code `345`),
 multi-party escrows, every token of a multi-token escrow, and child escrows.
+
+## Release with Tip (Issue #996)
+
+A customer who is happy with a delivery can release the escrow and tip the merchant in one call.
+`release_escrow` is unchanged and still pays exactly the escrowed amount.
+
+| Function | Parameters | Returns | Authorization / errors | Event |
+|---|---|---|---|---|
+| `release_escrow_with_tip` | `env: Env`, `customer: Address`, `escrow_id: u64`, `tip_amount: i128` | `Result<(), Error>` | `customer.require_auth()`; `BasicError::ContractPaused` when paused; `ActionError::InvalidTipAmount` (code `349`) when `tip_amount <= 0`; `EscrowError::NotFound` when the escrow does not exist; `BasicError::Unauthorized` when `customer` is not the escrow's customer or is an observer | `EscrowReleased` (with `tip_amount`) and the usual release events |
+
+- The tip is transferred from `customer` to the escrow's `merchant` in the escrow's token, before the
+  escrow payout. If the customer's balance is insufficient, the transfer fails and the release is
+  rolled back.
+- Tips are **fee-exempt**: the platform fee is computed on `escrow.amount` only, and no fee is taken
+  from `tip_amount`. The merchant receives `escrow.amount - fee + tip_amount`.
+- The release is processed as an early release, so the release timestamp and minimum hold period do
+  not block it. Multi-signature release approvals, if configured, are still required.
+- A tip is paid to the merchant even when the escrow has beneficiary shares. The tip does not count
+  toward `escrow.amount` in `EscrowAnalytics` or `get_escrow_analytics`.
+
+`EscrowReleased` now carries a `tip_amount: i128` field. It is `0` for every release that does not
+use `release_escrow_with_tip`, including `release_escrow`, batch releases, and timelocked or
+delegated releases.
+
+```rust
+client.release_escrow_with_tip(&customer, &escrow_id, &50_0000000);
+```
+
+## Revocable Vesting (Issue #993)
+
+A vesting schedule can be created as revocable so the funder (customer) can stop it, for example when an employment relationship ends. `create_vesting_escrow` takes a `revocable: bool` argument as its last parameter. Schedules created with `false` cannot be revoked.
+
+| Function | Parameters | Returns | Authorization / errors | Event |
+|---|---|---|---|---|
+| `create_vesting_escrow` | `customer`, `merchant`, `amount`, `token`, `cliff_timestamp`, `end_timestamp`, `milestones: Vec<VestingMilestone>`, `revocable: bool` | `Result<u64, Error>` | Unchanged, plus `revocable` stored on the schedule | `VestingScheduleCreated` |
+| `revoke_vesting` | `env: Env`, `funder: Address`, `escrow_id: u64` | `Result<(), Error>` | `funder.require_auth()`; `BasicError::ContractPaused` when paused; `EscrowError::NotFound` when the vesting schedule does not exist; `BasicError::Unauthorized` when `funder` is not the escrow's customer; `ActionError::VestingNotRevocable` (code `350`) when the schedule is not revocable; `EscrowError::AlreadyProcessed` when the schedule was already revoked | `VestingRevoked` |
+
+- The merchant (beneficiary) receives the vested amount that has not been released yet. The customer (funder) receives the rest of the unreleased total. Together the two payouts equal `total_amount - released_amount` at the time of revocation.
+- Revocation is allowed at any time, including before the cliff. Before the cliff nothing has vested, so the whole amount goes back to the customer.
+- After revocation, `get_releasable_amount` returns `0` and `release_vested_amount` fails with `EscrowError::AlreadyProcessed`. The schedule cannot be revoked again.
+- Revocation does not move the escrow's `EscrowStatus`. Vesting funds are paid out from the contract balance, as they are by `release_vested_amount`.
+
+`VestingRevoked` carries the two amounts:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `escrow_id` | `u64` | The revoked escrow |
+| `paid_to_beneficiary` | `i128` | Vested-but-unreleased amount paid to the merchant |
+| `returned_to_funder` | `i128` | Remaining unreleased amount returned to the customer |
+
+```rust
+client.revoke_vesting(&customer, &escrow_id);
+```
+
+## Per-Token Escrow Analytics (Issue #992)
+
+`get_escrow_analytics` mixes every token into one volume figure. The per-token counters below give
+volume, released and refunded amounts for each token separately. They are additional: the totals
+returned by `get_escrow_analytics` are unchanged.
+
+| Function | Parameters | Returns | Authorization / errors | Event |
+|---|---|---|---|---|
+| `get_escrow_analytics_by_token` | `env: Env`, `token: Address` | `TokenEscrowAnalytics` | Read-only; never fails. A token with no recorded activity returns all-zero counters | None |
+
+`TokenEscrowAnalytics` fields, in the token's base units:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `volume` | `i128` | Sum of amounts locked into escrows in this token |
+| `released` | `i128` | Sum of amounts paid out to merchants in this token, from full releases, partial releases and multi-token releases |
+| `refunded` | `i128` | Sum of amounts returned to customers in this token, from refunds and multi-token cancellations |
+
+- Multi-token escrows update each token's counters separately: `create_multi_token_escrow` adds
+  each entry's amount to that token's `volume`, `release_multi_token_escrow` adds each entry to
+  `released`, and `cancel_multi_token_escrow` adds each entry to `refunded`.
+- For single-token escrows, `volume` is updated by every creation that goes through the shared
+  creation path (`create_escrow` and its variants, child escrows) and by `create_escrow_batch`
+  (per entry). `released` is updated by every full release, including `release_escrow_with_tip`,
+  batch releases and delegated or approved releases, because they all share one release path.
+  It is also updated by `release_partial`. `refunded` is updated by `refund_escrow` and
+  `refund_escrow_to`.
+- Other cancellation paths (cooling-off cancellation, hashlock refunds, multi-party cancellation) do
+  not update the per-token counters.
+- The tip paid by `release_escrow_with_tip` is not counted, as with the global totals.
+
+This feature adds no error codes and emits no events.
+
+```rust
+let usdc = client.get_escrow_analytics_by_token(&usdc_token);
+let released_usdc = usdc.released;
+```
