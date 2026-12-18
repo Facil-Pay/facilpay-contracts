@@ -348,6 +348,10 @@ pub enum ActionError {
     MaxNotesPerEscrowReached = 347,
     // Issue #885: absolute fee cap
     InvalidMaxFee = 348,
+    // Issue #980: third-party resolver deadline
+    ResolverDeadlineNotPassed = 352,
+    ResolverNotAssigned = 353,
+    InvalidResolverDeadline = 354,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -394,7 +398,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (300..=338).contains(&code) {
+            if (300..=338).contains(&code) || (352..=354).contains(&code) {
                 return Ok(Error::Action(unsafe {
                     core::mem::transmute::<u32, ActionError>(code)
                 }));
@@ -2304,6 +2308,8 @@ pub struct ThirdPartyResolver {
     pub resolver: Address,
     pub assigned_by: Address,
     pub assigned_at: u64,
+    // Issue #980: ledger timestamp after which anyone may revert to admin resolution.
+    pub resolve_by: u64,
 }
 
 #[contractevent]
@@ -2319,6 +2325,15 @@ pub struct ThirdPartyResolverAssigned {
 pub struct ThirdPartyResolverRemoved {
     pub escrow_id: u64,
     pub resolver: Address,
+}
+
+// Issue #980: emitted when a resolver misses `resolve_by` and the dispute reverts to admins.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolverDeadlineMissed {
+    pub escrow_id: u64,
+    pub resolver: Address,
+    pub resolve_by: u64,
 }
 
 // ── Merchant acceptance step ─────────────────────────────────────────────────
@@ -11510,6 +11525,8 @@ impl EscrowContract {
     /// * `caller` - Address of the caller (must be customer or merchant).
     /// * `escrow_id` - The escrow ID.
     /// * `resolver` - Address of the third-party resolver.
+    /// * `resolve_by` - Ledger timestamp by which the resolver must resolve the dispute.
+    ///   Must be later than the current ledger timestamp.
     ///
     /// # Returns
     /// Results in `Ok(())` on success or `Err(Error)` on failure.
@@ -11521,6 +11538,7 @@ impl EscrowContract {
         caller: Address,
         escrow_id: u64,
         resolver: Address,
+        resolve_by: u64,
     ) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         caller.require_auth();
@@ -11543,11 +11561,16 @@ impl EscrowContract {
         }
 
         let now = env.ledger().timestamp();
+        if resolve_by <= now {
+            return Err(Error::Action(ActionError::InvalidResolverDeadline));
+        }
+
         let resolver_info = ThirdPartyResolver {
             escrow_id,
             resolver: resolver.clone(),
             assigned_by: caller.clone(),
             assigned_at: now,
+            resolve_by,
         };
 
         env.storage().instance().set(
@@ -11559,6 +11582,55 @@ impl EscrowContract {
             escrow_id,
             resolver,
             assigned_by: caller,
+        })
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Reverts a disputed escrow from its third-party resolver to admin resolution
+    /// once the resolver's `resolve_by` deadline has passed. Callable by anyone.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `escrow_id` - The escrow ID.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `Err(Error)` when the operation cannot be completed.
+    pub fn revert_to_admin_resolution(env: Env, escrow_id: u64) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        Self::require_not_paused(&env, "revert_to_admin_resolution")?;
+
+        let escrow: Escrow = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+            .ok_or(Error::Escrow(EscrowError::NotFound))?;
+        if escrow.status != EscrowStatus::Disputed {
+            return Err(Error::Action(ActionError::NotDisputed));
+        }
+
+        let resolver_info: ThirdPartyResolver = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::ThirdPartyResolver(escrow_id)))
+            .ok_or(Error::Action(ActionError::ResolverNotAssigned))?;
+
+        if env.ledger().timestamp() <= resolver_info.resolve_by {
+            return Err(Error::Action(ActionError::ResolverDeadlineNotPassed));
+        }
+
+        env.storage()
+            .instance()
+            .remove(&DataKey::Escrow(EscrowKey::ThirdPartyResolver(escrow_id)));
+
+        (ResolverDeadlineMissed {
+            escrow_id,
+            resolver: resolver_info.resolver,
+            resolve_by: resolver_info.resolve_by,
         })
         .publish(&env);
 

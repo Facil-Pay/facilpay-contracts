@@ -1744,6 +1744,35 @@ The merchant can record on-chain that they accept an escrow. Acceptance is one-w
 | `337` | `MilestoneAmendmentNotFound` | `accept_milestone_amendment`, `reject_milestone_amendment` | No amendment for this milestone |
 | `338` | `MilestoneAmendmentAlreadyAccepted` | `accept_milestone_amendment` | The amendment was already accepted |
 
+### `ActionError` codes 352–354 (issue #980)
+
+| Code | Variant | Returned by | Meaning |
+| --- | --- | --- | --- |
+| `352` | `ResolverDeadlineNotPassed` | `revert_to_admin_resolution` | The resolver's `resolve_by` has not yet passed (`now <= resolve_by`) |
+| `353` | `ResolverNotAssigned` | `revert_to_admin_resolution` | The escrow has no third-party resolver to revert from |
+| `354` | `InvalidResolverDeadline` | `assign_third_party_resolver` | `resolve_by` is not later than the current ledger timestamp |
+
+## Third-Party Dispute Resolvers: Deadline (issue #980)
+
+An assigned third-party resolver has until `resolve_by` (a ledger timestamp) to resolve a dispute. While a resolver is assigned, only that resolver can call `resolve_dispute` or `resolve_dispute_split`. Once `resolve_by` has passed, anyone can call `revert_to_admin_resolution` to remove the resolver, which restores admin resolution.
+
+### Functions
+
+| Function | Parameters | Returns | Auth |
+| --- | --- | --- | --- |
+| `assign_third_party_resolver` | `caller: Address`, `escrow_id: u64`, `resolver: Address`, `resolve_by: u64` | `Result<(), Error>` | `caller` (customer or merchant) |
+| `revert_to_admin_resolution` | `escrow_id: u64` | `Result<(), Error>` | None; callable by anyone |
+
+- `assign_third_party_resolver` stores `resolve_by` on the resolver record. It must be later than the current ledger timestamp (`ActionError::InvalidResolverDeadline` otherwise).
+- `revert_to_admin_resolution` requires the escrow to be `Disputed` (`ActionError::NotDisputed`), a resolver to be assigned (`ActionError::ResolverNotAssigned`), and `now > resolve_by` (`ActionError::ResolverDeadlineNotPassed` otherwise). It removes the resolver and emits `ResolverDeadlineMissed`. The escrow stays `Disputed`, so an admin can then call `resolve_dispute`.
+- Both functions return `EscrowError::NotFound` (`200`) for an unknown `escrow_id`. Both fail with `BasicError::ContractPaused` (`103`) while the contract is paused.
+
+### Events
+
+| Event | Topic | Payload fields | Fires when |
+| --- | --- | --- | --- |
+| `ResolverDeadlineMissed` | `resolver_deadline_missed` | `escrow_id`, `resolver`, `resolve_by` | `revert_to_admin_resolution` succeeds |
+
 ---
 
 ## Contract Upgrades

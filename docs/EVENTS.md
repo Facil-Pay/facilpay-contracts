@@ -183,6 +183,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `TermsHashSet` | `terms_hash_set` | `escrow_id: u64`<br>`hash: BytesN<32>` | `set_terms_hash` |
 | `ThirdPartyResolverAssigned` | `third_party_resolver_assigned` | `escrow_id: u64`<br>`resolver: Address`<br>`assigned_by: Address` | `assign_third_party_resolver` |
 | `ThirdPartyResolverRemoved` | `third_party_resolver_removed` | `escrow_id: u64`<br>`resolver: Address` | `remove_third_party_resolver` |
+| `ResolverDeadlineMissed` | `resolver_deadline_missed` | `escrow_id: u64`<br>`resolver: Address`<br>`resolve_by: u64` | `revert_to_admin_resolution` |
 | `ThresholdUpdated` | `threshold_updated` | `escrow_id: u64`<br>`threshold_bps: u32` | `update_approval_threshold_bps` |
 | `TimeLockActionCancelled` | `time_lock_action_cancelled` | `action_id: u64`<br>`cancelled_by: Address` | `cancel_queued_action` |
 | `TimeLockActionExecuted` | `time_lock_action_executed` | `action_id: u64`<br>`escrow_id: u64`<br>`executed_at: u64` | `execute_queued_action` |
