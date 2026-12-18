@@ -103,6 +103,7 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 | Function | Parameters | Returns | Must authorize |
 | --- | --- | --- | --- |
 | `create_payment_request` | `merchant: Address`, `amount: i128`, `token: Address`, `currency: Currency`, `expires_at: u64`, `metadata: String`, `customer: Option<Address>` | `Result<u64, Error>` — the new `request_id` | `merchant` |
+| `create_payment_requests_batch` | `merchant: Address`, `requests: Vec<PaymentRequestInput>` | `Result<Vec<u64>, Error>` — the new `request_id`s, in the order of `requests` | `merchant` |
 | `pay_payment_request` | `customer: Address`, `request_id: u64` | `Result<u64, Error>` — the created `payment_id` | `customer` |
 | `cancel_payment_request` | `merchant: Address`, `request_id: u64` | `Result<(), Error>` | `merchant` (must be the request's merchant) |
 | `get_payment_request` | `request_id: u64` | `Result<PaymentRequest, Error>` | — |
@@ -111,6 +112,7 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 | `get_open_request_count` | `merchant: Address`, `customer: Address` | `u32` — open requests `merchant` has issued to `customer` | — |
 
 - **Creating.** `amount` must be `> 0`; the token, currency and metadata are validated exactly as in `create_payment`. `expires_at` is an absolute ledger timestamp after which the request can no longer be paid; `0` means it never expires. Pass `customer: Some(address)` to restrict the request to one payer, or `None` to let anyone pay it. Request ids start at `1`.
+- **Batch creating (Issue #970).** `create_payment_requests_batch(merchant, requests)` issues 1 to 50 requests in one transaction. Each `PaymentRequestInput` has the fields `amount`, `token`, `currency`, `expires_at`, `metadata` and `customer`, validated exactly as in `create_payment_request`. The batch is atomic: every entry and the open request cap are checked before anything is stored, so one invalid entry rejects the whole batch. The cap is enforced per customer across the batch, so entries count against each other. Batch creation honours the `create_payment_request` function pause.
 - **Paying.** The request must be `Open`, not expired (`now < expires_at`), and — if restricted — paid by the named customer. The contract then runs the same logic as `create_payment(customer, merchant, amount, token, currency, 0, metadata)`: all `create_payment` checks (token allowlist, flagged addresses, rate and spend limits, merchant pause) apply, and the merchant's default payment expiry is used. As with `create_payment`, no tokens move at this point; the customer's approved allowance is drawn when the payment is completed. The request becomes `Paid` and records the `payment_id`, so it can be paid exactly once.
 - **Cancelling.** Only the issuing merchant can cancel, and only while the request is `Open` (an expired but unpaid request can still be cancelled).
 - **Open request cap (Issue #903).** The admin can cap how many open requests a merchant may have outstanding for one customer with `set_max_open_requests(admin, n)`; `0` (the default) means no cap. A request counts as open while it is unpaid, uncancelled and unexpired, so paying it, cancelling it, or letting it pass `expires_at` frees its slot. Only requests restricted to a customer (`customer: Some(address)`) are counted; open requests (`customer: None`) are not. Once the merchant has `n` open requests for the customer, `create_payment_request` fails with `OpenRequestLimitReached`. Lowering the cap does not affect requests that already exist; it only blocks new ones until the count drops below the cap.
@@ -124,7 +126,8 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 | `BasicError::MetadataTooLarge` | `101` | `create_payment_request`: metadata exceeds 512 bytes |
 | `BasicError::InvalidCurrency` | `103` | `create_payment_request`: unsupported currency |
 | `BasicError::ContractPaused` / `FunctionPaused` | `116` / `117` | The contract or the relevant function is paused |
-| `BasicError::InvalidAmount` | `121` | `create_payment_request`: `amount <= 0` |
+| `BasicError::InvalidAmount` | `121` | `create_payment_request`, `create_payment_requests_batch`: `amount <= 0` |
+| `BasicError::InvalidBatchSize` | `104` | `create_payment_requests_batch`: the batch is empty or has more than 50 entries |
 | `PaymentError::TokenNotAllowed` | `224` | The token is not on the allowlist |
 | `PaymentError::RequestNotFound` | `235` | No request with this id |
 | `PaymentError::RequestAlreadyPaid` | `236` | `pay_payment_request` / `cancel_payment_request`: the request was already paid |
@@ -132,11 +135,11 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 | `PaymentError::RequestExpired` | `238` | `create_payment_request`: `expires_at` is non-zero and not in the future. `pay_payment_request`: the request has expired |
 | `PaymentError::RequestCustomerMismatch` | `239` | `pay_payment_request`: the request is restricted to a different customer |
 | `SubscriptionError::MerchantPaused` | `317` | The merchant is paused |
-| `FeatureExtError::OpenRequestLimitReached` | `550` | `create_payment_request`: the merchant already has `get_max_open_requests()` open requests for this customer |
+| `FeatureExtError::OpenRequestLimitReached` | `550` | `create_payment_request`, `create_payment_requests_batch`: the merchant already has `get_max_open_requests()` open requests for this customer (counting earlier entries in the same batch) |
 
 `pay_payment_request` can also return any error `create_payment` returns (for example `AddressFlagged`, `RateLimitExceeded`, `SpendLimitExceeded`).
 
-Emits `PaymentRequestCreated`, `PaymentRequestPaid` (after the payment's own `PaymentCreated`), `PaymentRequestCancelled`, and `MaxOpenRequestsSet` (`max_open_requests`, `set_by`) from `set_max_open_requests`.
+Emits `PaymentRequestCreated` (once per request, including each request from `create_payment_requests_batch`), `PaymentRequestPaid` (after the payment's own `PaymentCreated`), `PaymentRequestCancelled`, and `MaxOpenRequestsSet` (`max_open_requests`, `set_by`) from `set_max_open_requests`.
 
 ### Payment Links
 
@@ -145,12 +148,15 @@ A payment link is a reusable, fixed-price checkout that a merchant shares once a
 | Function | Parameters | Returns | Must authorize |
 | --- | --- | --- | --- |
 | `create_payment_link` | `merchant: Address`, `amount: i128`, `token: Address`, `currency: Currency`, `usage_cap: u32`, `expiry_seconds: u64`, `metadata: String`, `description: String` | `Result<u64, Error>` — the new `link_id` | `merchant` |
-| `use_payment_link` | `customer: Address`, `link_id: u64` | `Result<u64, Error>` — the created `payment_id` | `customer` |
+| `create_multi_token_payment_link` | `merchant: Address`, `tokens: Vec<(Address, i128)>`, `currency: Currency`, `usage_cap: u32`, `expiry_seconds: u64`, `metadata: String`, `description: String` | `Result<u64, Error>` — the new `link_id` | `merchant` |
+| `use_payment_link` | `customer: Address`, `link_id: u64`, `token: Address` | `Result<u64, Error>` — the created `payment_id` | `customer` |
 | `deactivate_payment_link` | `merchant: Address`, `link_id: u64` | `Result<(), Error>` | `merchant` (must be the link's merchant) |
 | `reactivate_payment_link` | `merchant: Address`, `link_id: u64` | `Result<(), Error>` | `merchant` (must be the link's merchant) |
 | `get_payment_link` | `link_id: u64` | `Result<PaymentLink, Error>` | — |
+| `get_payment_link_tokens` | `link_id: u64` | `Result<Vec<(Address, i128)>, Error>` — the accepted `(token, amount)` pairs | — |
+| `get_payment_link_token_stats` | `link_id: u64`, `token: Address` | `Result<PaymentLinkStats, Error>` — stats for that token | — |
 
-`PaymentLink` fields: `id`, `merchant`, `amount`, `token`, `currency`, `usage_cap`, `usage_count`, `expires_at`, `metadata`, `description`, `status` (`PaymentLinkStatus::Active | Inactive | Expired`), `created_at`, `last_used_at: Option<u64>`.
+`PaymentLink` fields: `id`, `merchant`, `amount`, `token`, `currency`, `usage_cap`, `usage_count`, `expires_at`, `metadata`, `description`, `status` (`PaymentLinkStatus::Active | Inactive | Expired`), `created_at`, `last_used_at: Option<u64>`. For a multi-token link, `amount` and `token` hold the first accepted pair; use `get_payment_link_tokens` for the full list.
 
 - **Creating.** `amount` must be `> 0`. `usage_cap` is the maximum number of uses; `0` means unlimited. `expiry_seconds` is relative to the ledger time of the call: the link stores `expires_at = now + expiry_seconds`, and `expiry_seconds = 0` means the link never expires (`expires_at = 0`). Link ids start at `1`. A new link is `Active`.
 - **Lifecycle.**
@@ -158,7 +164,8 @@ A payment link is a reusable, fixed-price checkout that a merchant shares once a
   - `Inactive` — the merchant called `deactivate_payment_link`. Uses fail with `PaymentLinkInactive`. The merchant can call `reactivate_payment_link` to make it `Active` again, as long as it has not expired.
   - `Expired` — ledger time has reached `expires_at`. Uses fail with `PaymentLinkExpired` and the link can't be reactivated. Expiry is checked against `expires_at` on every call. A failed call rolls back its writes, so the stored `status` can still read `Active` after expiry; check `expires_at` to tell whether a link has expired.
 - **Usage cap.** Each successful use increments `usage_count` and sets `last_used_at`. Once `usage_count` reaches a non-zero `usage_cap`, further uses fail with `PaymentLinkUsageCapReached`. Reactivating a link does not reset `usage_count`.
-- **Using.** `use_payment_link` checks, in order: status is `Active`, the link has not expired, and the usage cap is not reached. It then calls `create_payment(customer, merchant, amount, token, currency, 0, metadata)` with the link's terms, so all `create_payment` checks apply (token allowlist, currency, flagged addresses, rate and spend limits, registered merchant, merchant pause). The payment gets the merchant's default payment expiry. As with `create_payment`, no tokens move at this point; the customer's approved allowance is drawn when the payment is completed. Every use creates a separate payment.
+- **Multiple tokens.** `create_multi_token_payment_link` creates a link that accepts a choice of tokens, each with its own amount. `tokens` must have 1 to `MAX_PAYMENT_LINK_TOKENS` (10) entries, no token may appear twice, every amount must be `> 0`, and every token must be on the allowed-token list. Usage cap and expiry are shared by all tokens. The payer picks the token with the `token` argument of `use_payment_link`; the amount charged is that token's amount. A single-token link accepts only its own token.
+- **Using.** `use_payment_link` checks, in order: status is `Active`, the link has not expired, the usage cap is not reached, and the link accepts `token`. It then calls `create_payment(customer, merchant, amount, token, currency, 0, metadata)` with the link's terms, so all `create_payment` checks apply (token allowlist, currency, flagged addresses, rate and spend limits, registered merchant, merchant pause). The payment gets the merchant's default payment expiry. As with `create_payment`, no tokens move at this point; the customer's approved allowance is drawn when the payment is completed. Every use creates a separate payment.
 - **Pausing.** `create_payment_link` honours the `create_payment_link` function pause. `use_payment_link` honours both the `use_payment_link` and `create_payment` function pauses.
 
 | Error | Code | When |
@@ -170,13 +177,19 @@ A payment link is a reusable, fixed-price checkout that a merchant shares once a
 | `PaymentError::PaymentLinkInactive` | `247` | `use_payment_link`: the link is not `Active` |
 | `PaymentError::PaymentLinkExpired` | `248` | `use_payment_link` / `reactivate_payment_link`: ledger time has reached `expires_at` |
 | `PaymentError::PaymentLinkUsageCapReached` | `249` | `use_payment_link`: `usage_count` has reached `usage_cap` |
+| `PaymentLinkError::TokenNotAccepted` | `553` | `use_payment_link` / `get_payment_link_token_stats`: the link does not accept `token` |
+| `PaymentLinkError::InvalidPaymentLinkTokens` | `554` | `create_multi_token_payment_link`: `tokens` is empty, has more than 10 entries, or repeats a token |
+| `PaymentLinkError::MultiTokenStatsRequired` | `555` | `get_payment_link_stats`: the link is multi-token; use `get_payment_link_token_stats` |
+| `PaymentError::TokenNotAllowed` | `224` | `create_multi_token_payment_link`: a token is not on the allowed-token list |
 
 `use_payment_link` can also return any error `create_payment` returns (for example `TokenNotAllowed`, `AddressFlagged`, `RateLimitExceeded`, `SpendLimitExceeded`, `MerchantPaused`).
 
 | Event | Payload Fields | Fires When |
 | --- | --- | --- |
 | `PaymentLinkCreated` | `link_id`, `merchant`, `amount`, `usage_cap` | `create_payment_link()` creates a link |
-| `PaymentLinkUsed` | `link_id`, `payment_id`, `customer`, `usage_count` | `use_payment_link()` creates a payment (after the payment's own `PaymentCreated`) |
+| `MultiTokenPaymentLinkCreated` | `link_id`, `merchant`, `token_count`, `usage_cap` | `create_multi_token_payment_link()` creates a link (in place of `PaymentLinkCreated`) |
+| `PaymentLinkUsed` | `link_id`, `payment_id`, `customer`, `usage_count` | `use_payment_link()` creates a payment on a single-token link (after the payment's own `PaymentCreated`) |
+| `PaymentLinkTokenUsed` | `link_id`, `token`, `payment_id`, `customer`, `usage_count`, `total_collected`, `unique_payers` | `use_payment_link()` creates a payment on a multi-token link (in place of `PaymentLinkUsed`). `total_collected` and `unique_payers` are for `token`; `usage_count` is link-wide |
 | `PaymentLinkDeactivated` | `link_id`, `merchant` | `deactivate_payment_link()` |
 | `PaymentLinkReactivated` | `link_id`, `merchant` | `reactivate_payment_link()` |
 
@@ -198,7 +211,8 @@ stellar contract invoke --id $CONTRACT_ID --source $MERCHANT_KEY \
 stellar contract invoke --id $CONTRACT_ID --source $CUSTOMER_KEY \
   -- use_payment_link \
   --customer $CUSTOMER_ADDRESS \
-  --link_id 1
+  --link_id 1 \
+  --token $USDC_TOKEN_ADDRESS
 # → Returns payment_id
 ```
 
@@ -403,11 +417,12 @@ Merchants can optionally attach a **schedule** to a `Pending` payment, specifyin
 
 ### Payment Link Revenue Stats (Issue #904)
 
-`use_payment_link(customer, link_id)` now records revenue stats for the link in the same call that creates the payment, so stats and payments cannot drift apart: if the payment fails, nothing is recorded.
+`use_payment_link(customer, link_id, token)` now records revenue stats for the link in the same call that creates the payment, so stats and payments cannot drift apart: if the payment fails, nothing is recorded.
 
 | Function | Description |
 | --- | --- |
-| `get_payment_link_stats(link_id)` | Returns `PaymentLinkStats { link_id, usage_count, total_collected, unique_payers, last_used_at }`. |
+| `get_payment_link_stats(link_id)` | Returns `PaymentLinkStats { link_id, usage_count, total_collected, unique_payers, last_used_at }`. Fails with `MultiTokenStatsRequired` on a multi-token link. |
+| `get_payment_link_token_stats(link_id, token)` | Returns the same `PaymentLinkStats` for one accepted token of any link. Works on multi-token links, where stats are kept per token (Issue #966). |
 
 | Parameter | Type | Rule |
 | --- | --- | --- |
@@ -422,6 +437,8 @@ Merchants can optionally attach a **schedule** to a `Pending` payment, specifyin
 | `PaymentError::PaymentLinkNotFound` | `246` | No link with this ID |
 
 The `PaymentLinkUsed` event now also carries the running totals: `PaymentLinkUsed { link_id, payment_id, customer, usage_count, total_collected, unique_payers }`.
+
+On a multi-token link (Issue #966), `total_collected` and `unique_payers` are kept per token, and the `PaymentLinkTokenUsed` event carries the token's running totals instead of `PaymentLinkUsed`.
 
 ### Escrowed Payments
 
@@ -620,6 +637,28 @@ merchant and per reason.
 
 Emits `SubscriptionCancelledWithReason { subscription_id, cancelled_by, reason }` in addition to
 `SubscriptionCancelled`.
+
+#### Monthly Recurring Revenue (Issue #965)
+
+Merchants can read the recurring revenue their active subscriptions commit to, per token.
+
+| Function | Parameters | Returns | Must authorize |
+| --- | --- | --- | --- |
+| `get_merchant_mrr` | `merchant: Address`, `token: Address` | `i128` | — |
+
+- **Definition.** A subscription counts only while its status is `Active`. Paused, in-dunning,
+  suspended, awaiting-approval, cancelled and expired subscriptions contribute nothing. An active
+  subscription contributes `amount * 30 days / interval`, in the token's smallest unit, so weekly,
+  monthly and yearly plans are all normalised to a 30-day month. The value is rounded down once per
+  subscription.
+- **Maintenance.** The counter is updated incrementally on every subscription write: creation,
+  cancellation, pause, resume, price change (accepted proposals applied at renewal), quantity change,
+  token change (applied at renewal), expiry, dunning and approval transitions. Each subscription's
+  last contribution is stored, so the counter always equals the sum of the current contributions.
+- **Read cost.** `get_merchant_mrr` is a single storage read. It returns `0` when the merchant has
+  no active subscriptions in that token, including for tokens never used.
+- **Errors.** None. The function does not fail.
+- **Events.** None.
 
 #### Skipping a Billing Cycle
 
@@ -1017,6 +1056,48 @@ When the refund contract pays out a refund, it calls `record_refund` here so the
 | `resolve_dunning(admin, subscription_id)`          | Admin manually resolves a subscription stuck in dunning.                                 |
 | `update_dunning_config(admin, config)`             | Update the dunning configuration (alias for `set_dunning_config`).                       |
 | `manually_resolve_dunning(admin, subscription_id)` | Alias for `resolve_dunning`.                                                             |
+
+### Renewal Ceiling & Approval (Issue #967)
+
+Usage-based or price-changing subscriptions can renew at a higher amount than the customer expects. A customer can set a ceiling on a subscription. A renewal that would charge more than the ceiling is held until the customer approves it.
+
+| Function | Description |
+| --- | --- |
+| `set_renewal_ceiling(customer, subscription_id, max_amount)` | Customer (must authorize) sets the largest renewal charge allowed without approval. Replaces any earlier ceiling. |
+| `get_renewal_ceiling(subscription_id)` | Returns the ceiling as an `i128`, or `None` if none is set. |
+| `approve_pending_renewal(customer, subscription_id)` | Customer (must authorize) approves the held renewal. The approved amount is charged by the next billing attempt. |
+
+#### Parameters
+
+| Parameter | Rule |
+| --- | --- |
+| `max_amount` | `> 0`. A renewal whose charge is `<= max_amount` is processed as usual. |
+| `RENEWAL_APPROVAL_GRACE_SECONDS` | Fixed at 7 days (`7 * 86400`). Time a held renewal waits for approval before it enters dunning. |
+
+#### How Renewal Approval Works
+
+- **Hold.** When a renewal is due and its charge (after discounts and seat credit) is above the ceiling, nothing is transferred. The subscription becomes `SubscriptionStatus::AwaitingApproval` and `RenewalAwaitingApproval` is emitted. The spend limit is not charged for a held renewal.
+- **Approval.** `approve_pending_renewal` marks the held renewal as approved and returns an `AwaitingApproval` subscription to `Active`. Billing then charges the approved amount on the next `execute_recurring_payment` (or `execute_recurring_payments_batch`) call. An approval given while the subscription is `InDunning` lets the next dunning retry charge the amount.
+- **Grace period.** While the grace period runs, `execute_recurring_payment` returns `RenewalAwaitingApproval` and nothing is charged. If it passes with no approval, the subscription enters the dunning flow (`InDunning`), using the configured dunning backoff.
+- **Dunning.** A dunning retry (`execute_recurring_payment` or `retry_failed_payment`) never charges a renewal above the ceiling that has not been approved. Such retries count as failed attempts, so the subscription is suspended once `max_retries` is reached.
+- **Clearing.** After a renewal above the ceiling is charged, its approval record is removed. The next renewal above the ceiling needs a new approval.
+- **Ceiling changes.** Raising or lowering the ceiling does not approve a renewal that is already held. The customer must call `approve_pending_renewal`.
+
+#### Errors
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | Caller is not the subscription's customer |
+| `BasicError::InvalidAmount` | `121` | `max_amount` is zero or negative |
+| `SubscriptionError::NotFound` | `300` | No subscription with this ID |
+| `SubscriptionError::NotAwaitingApproval` | `337` | `approve_pending_renewal` is called with no unapproved renewal held (the subscription is not `AwaitingApproval` or `InDunning`, or the renewal is already approved). Also returned by `execute_recurring_payment` when a held renewal has no approval record. |
+| `SubscriptionError::RenewalAwaitingApproval` | `338` | `execute_recurring_payment` is called while a held renewal is still inside the grace period |
+
+#### Events
+
+| Event | Fields | Emitted by |
+| --- | --- | --- |
+| `RenewalAwaitingApproval` | `subscription_id`, `amount`, `max_amount`, `approval_deadline` | A renewal above the ceiling is held instead of charged |
 
 ### Subscription Groups
 
@@ -1644,6 +1725,7 @@ assert_eq!(
 | `get_merchant_daily_settlement(merchant, day_index)`     | **(Issue #765)** Return a merchant's settlement summary for a single UTC day.        |
 | `get_merchant_settlement_range(merchant, from, to, max_days)` | **(Issue #765)** Return at most `max_days` daily settlement summaries for a merchant. |
 | `get_churn_analytics(merchant)`                          | **(Issue #770)** Return a merchant's subscription churn counters, per reason.        |
+| `get_merchant_mrr(merchant, token)`                      | **(Issue #965)** Return a merchant's monthly recurring revenue from active subscriptions in a token. |
 | `get_top_merchants_by_volume(limit)`                     | Return the top-N merchants ranked by total volume.                                   |
 
 ### Loyalty
@@ -1759,6 +1841,8 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `MaxOpenRequestsSet`          | `max_open_requests_set`       | `max_open_requests`, `set_by`                             | `set_max_open_requests()` sets the open payment request cap                           |
 | `PaymentLinkCreated`          | `payment_link_created`        | `link_id`, `merchant`, `amount`, `usage_cap`              | `create_payment_link()` creates a link                                                |
 | `PaymentLinkUsed`             | `payment_link_used`           | `link_id`, `payment_id`, `customer`, `usage_count`        | `use_payment_link()` creates a payment                                                |
+| `MultiTokenPaymentLinkCreated` | `multi_token_payment_link_created` | `link_id`, `merchant`, `token_count`, `usage_cap`   | `create_multi_token_payment_link()` creates a link                                    |
+| `PaymentLinkTokenUsed`        | `payment_link_token_used`     | `link_id`, `token`, `payment_id`, `customer`, `usage_count`, `total_collected`, `unique_payers` | `use_payment_link()` creates a payment on a multi-token link |
 | `PaymentLinkDeactivated`      | `payment_link_deactivated`    | `link_id`, `merchant`                                     | `deactivate_payment_link()`                                                           |
 | `PaymentLinkReactivated`      | `payment_link_reactivated`    | `link_id`, `merchant`                                     | `reactivate_payment_link()`                                                           |
 
