@@ -1369,6 +1369,28 @@ Emits `MerchantRegistered`, `MerchantProfileUpdated`, `MerchantDeactivated`, `Me
 | `FeatureExt(PayoutsAlreadyHeld)` | `555` | `hold_merchant_payouts`: the merchant's payouts are already held |
 | `FeatureExt(PayoutsNotHeld)` | `556` | `release_merchant_payouts`: the merchant's payouts are not held |
 
+#### Payout Splits (Issue #956)
+
+A merchant with partners or separate treasury wallets can split its payouts in a given token across several addresses, so funds no longer need to be moved manually after each payout.
+
+| Function                                          | Description                                                                 |
+| ------------------------------------------------- | --------------------------------------------------------------------------- |
+| `set_payout_split(merchant, token, recipients)`   | Split payouts of `token` across `recipients`, a `Vec<(Address, u32 bps)>`. |
+| `get_payout_split(merchant, token)`               | Return the `(address, share_bps)` recipients for a merchant's token, or `None`. |
+
+- `recipients` holds at most 10 entries. Each share must be above zero and the shares must sum to `10000` bps.
+- The split applies to every payout of that token to the merchant: `trigger_scheduled_payout`, immediate settlements and `release_rolling_reserve`. Each payout produces one token transfer per recipient.
+- The last recipient receives any rounding remainder, so the full amount is always paid out.
+- Setting a split replaces any previous split for the same merchant and token. The split is keyed by token, so other tokens still pay the merchant directly.
+- `set_payout_split` requires the merchant's authorization.
+
+| Error | Code | Raised by |
+| --- | --- | --- |
+| `Feature(TooManyRecipients)` | `519` | `set_payout_split`: more than 10 recipients |
+| `Feature(InvalidSplitShares)` | `518` | `set_payout_split`: no recipients, a zero share, or shares not summing to `10000` |
+
+`set_payout_split` emits `PayoutSplitSet` with the merchant, token and recipient count.
+
 ### Per-Merchant Default Payment Expiry (Issue #672)
 
 Merchants can set a default expiry duration that is automatically applied to payments created with `expiration_duration == 0`.

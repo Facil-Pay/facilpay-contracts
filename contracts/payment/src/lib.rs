@@ -563,6 +563,8 @@ pub enum MerchantDataKey {
     SkipCap(Address),
     // Issue #963: admin payout hold; value is the reason code
     PayoutHold(Address),
+    // Issue #956: payout split (merchant, token) -> [(recipient, share_bps)]
+    PayoutSplit(Address, Address),
     // Issue #680: merchant-level token allowlist for subscriptions
     MerchantAllowedTokens(Address),
     // Issue #681: refund the unused portion when a subscription is cancelled
@@ -1363,6 +1365,15 @@ pub struct MerchantPayoutsHeld {
 pub struct MerchantPayoutsReleased {
     pub merchant: Address,
     pub admin: Address,
+}
+
+// Issue #956: payout split across multiple addresses
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutSplitSet {
+    pub merchant: Address,
+    pub token: Address,
+    pub recipient_count: u32,
 }
 
 // Reusable payment link events
@@ -4762,9 +4773,7 @@ impl PaymentContract {
         }
 
         // Otherwise perform immediate transfer
-        let token_client = token::Client::new(env, &token);
-        let contract_address = env.current_contract_address();
-        token_client.transfer(&contract_address, &merchant, &amount);
+        Self::transfer_merchant_payout(env, &merchant, &token, amount);
         Ok(held)
     }
 
@@ -4906,9 +4915,7 @@ impl PaymentContract {
         if schedule.accumulated == 0 {
             return Err(Error::Payment(PaymentError::NothingToSettle));
         }
-        let token_client = token::Client::new(&env, &schedule.token);
-        let contract_address = env.current_contract_address();
-        token_client.transfer(&contract_address, &merchant, &schedule.accumulated);
+        Self::transfer_merchant_payout(&env, &merchant, &schedule.token, schedule.accumulated);
         schedule.accumulated = 0;
         let period = match schedule.frequency {
             PayoutFrequency::Immediate => SECONDS_PER_DAY,
@@ -4938,6 +4945,101 @@ impl PaymentContract {
             )))
             .map(|s: PayoutSchedule| s.accumulated)
             .unwrap_or(0)
+    }
+
+    /// Splits a merchant's payouts in `token` across several addresses (#956).
+    ///
+    /// Once set, every payout of `token` to the merchant (scheduled payouts,
+    /// immediate settlements and rolling reserve releases) is transferred to the
+    /// recipients in proportion to their shares instead. The last recipient receives
+    /// any rounding remainder so the full amount is paid out.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant configuring the split (must authorize)
+    /// * `token` - The payout token the split applies to
+    /// * `recipients` - `(address, share_bps)` pairs; at most 10, each share above zero
+    ///
+    /// # Errors
+    /// * `TooManyRecipients` - more than 10 recipients.
+    /// * `InvalidSplitShares` - no recipients, a zero share, or shares that do not sum to 10000.
+    ///
+    /// # Events
+    /// Emits `PayoutSplitSet`.
+    pub fn set_payout_split(
+        env: Env,
+        merchant: Address,
+        token: Address,
+        recipients: Vec<(Address, u32)>,
+    ) -> Result<(), Error> {
+        merchant.require_auth();
+        if recipients.len() > 10 {
+            return Err(Error::Feature(FeatureError::TooManyRecipients));
+        }
+        let mut total: u64 = 0;
+        for (_, share_bps) in recipients.iter() {
+            if share_bps == 0 {
+                return Err(Error::Feature(FeatureError::InvalidSplitShares));
+            }
+            total += share_bps as u64;
+        }
+        if recipients.is_empty() || total != 10_000 {
+            return Err(Error::Feature(FeatureError::InvalidSplitShares));
+        }
+        let key = DataKey::Merchant(MerchantDataKey::PayoutSplit(
+            merchant.clone(),
+            token.clone(),
+        ));
+        let recipient_count = recipients.len();
+        env.store().set(&key, &recipients);
+        (PayoutSplitSet {
+            merchant,
+            token,
+            recipient_count,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Returns the payout split configured for a merchant's `token` (#956).
+    ///
+    /// # Returns
+    /// `Some(recipients)` as `(address, share_bps)` pairs if a split is set, `None` otherwise.
+    pub fn get_payout_split(
+        env: Env,
+        merchant: Address,
+        token: Address,
+    ) -> Option<Vec<(Address, u32)>> {
+        env.store().get(&DataKey::Merchant(MerchantDataKey::PayoutSplit(
+            merchant, token,
+        )))
+    }
+
+    /// Transfers a merchant payout of `amount` in `token`, applying the merchant's
+    /// payout split if one is set (#956).
+    fn transfer_merchant_payout(env: &Env, merchant: &Address, token: &Address, amount: i128) {
+        let token_client = token::Client::new(env, token);
+        let contract_address = env.current_contract_address();
+        let split: Option<Vec<(Address, u32)>> =
+            env.store()
+                .get(&DataKey::Merchant(MerchantDataKey::PayoutSplit(
+                    merchant.clone(),
+                    token.clone(),
+                )));
+        let Some(recipients) = split else {
+            token_client.transfer(&contract_address, merchant, &amount);
+            return;
+        };
+        let last = recipients.len().saturating_sub(1);
+        let mut remaining = amount;
+        for (index, (recipient, share_bps)) in recipients.iter().enumerate() {
+            let share = if index as u32 == last {
+                remaining
+            } else {
+                amount * share_bps as i128 / 10_000
+            };
+            remaining -= share;
+            token_client.transfer(&contract_address, &recipient, &share);
+        }
     }
 
     /// Holds all payouts for a merchant under review (#963).
@@ -17527,7 +17629,6 @@ impl PaymentContract {
         }
         env.store().set(&head_key, &index);
 
-        let contract_address = env.current_contract_address();
         for (token, amount) in totals.iter() {
             let held_key = DataKey::Merchant(MerchantDataKey::RollingReserveHeld(
                 merchant.clone(),
@@ -17540,7 +17641,7 @@ impl PaymentContract {
             } else {
                 env.store().remove(&held_key);
             }
-            token::Client::new(&env, &token).transfer(&contract_address, &merchant, &amount);
+            Self::transfer_merchant_payout(&env, &merchant, &token, amount);
             (RollingReserveReleased {
                 merchant: merchant.clone(),
                 token,
@@ -18904,6 +19005,9 @@ mod test_loyalty_tiers;
 
 #[cfg(test)]
 mod test_merchant_payout_hold;
+
+#[cfg(test)]
+mod test_merchant_payout_split;
 
 #[cfg(test)]
 mod test_mandates;
