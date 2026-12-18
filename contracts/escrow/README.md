@@ -1514,6 +1514,33 @@ Either party can propose new terms for one milestone of the escrow's vesting sch
 | `MilestoneAmendmentAccepted` | `milestone_amendment_accepted` | `escrow_id`, `milestone_id`, `accepted_by`, `new_amount`, `new_deadline`, `accepted_at` | `accept_milestone_amendment` applies the amendment |
 | `MilestoneAmendmentRejected` | `milestone_amendment_rejected` | `escrow_id`, `milestone_id`, `rejected_by`, `rejected_at` | `reject_milestone_amendment` discards the amendment |
 
+### Milestone Deliverables (issue #978)
+
+The merchant can record a 32-byte hash of what was delivered for each milestone, so a later dispute can be checked against an on-chain record. The customer can opt an escrow in so that `approve_milestone` refuses milestones with no submitted deliverable.
+
+| Function | Parameters | Returns | Who may call | Required state |
+| --- | --- | --- | --- | --- |
+| `submit_milestone_deliverable` | `merchant: Address`, `escrow_id: u64`, `milestone_id: u64`, `deliverable_hash: BytesN<32>` | `Result<(), Error>` | The escrow's merchant | The milestone exists, is not released, and is not yet approved |
+| `require_milestone_deliverable` | `customer: Address`, `escrow_id: u64` | `Result<(), Error>` | The escrow's customer | The escrow has a vesting schedule |
+
+- Submitting stores the hash on the milestone as `VestingMilestone.deliverable_hash: Option<BytesN<32>>`. A later submission for the same milestone replaces the hash until the milestone is approved.
+- `get_pending_milestones` returns the stored hash in each milestone's `deliverable_hash`.
+- The opt-in is one-way and per escrow. Once set, `approve_milestone` fails with `MilestoneDeliverableMissing` for any milestone whose `deliverable_hash` is `None`. Escrows that have not opted in approve as before.
+- `deliverable_hash` is ignored when a vesting schedule is created or a milestone is added, so it can only be set by `submit_milestone_deliverable`.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | `submit_milestone_deliverable`: caller is not the merchant. `require_milestone_deliverable`: caller is not the customer |
+| `EscrowError::NotFound` | `200` | No escrow, or the escrow has no vesting schedule |
+| `EscrowError::MilestoneAlreadyReleased` | `208` | `submit_milestone_deliverable`: the milestone was already released |
+| `EscrowError::InvalidStatus` | `201` | `submit_milestone_deliverable`: the milestone was already approved |
+| `ActionError::MilestoneNotFound` | `335` | `submit_milestone_deliverable`: no milestone with this ID in the schedule |
+| `ActionError::MilestoneDeliverableMissing` | `349` | `approve_milestone`: the escrow opted in and the milestone has no deliverable hash |
+
+| Event | Topic | Payload fields | Fires when |
+| --- | --- | --- | --- |
+| `MilestoneDeliverableSubmitted` | `milestone_deliverable_submitted` | `escrow_id`, `milestone_id`, `merchant`, `deliverable_hash` | `submit_milestone_deliverable` succeeds |
+
 ### Settlement Offers
 
 While an escrow is `Disputed`, either party can offer to split the funds instead of waiting for the dispute to be resolved. If the other party accepts before the offer expires, the split is paid out and the escrow becomes `Resolved`.

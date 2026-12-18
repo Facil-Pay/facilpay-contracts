@@ -35,6 +35,7 @@ fn make_milestone(env: &Env, id: u64, amount: i128, deadline: Option<u64>) -> Ve
         approved_at: None,
         deadline,
         claimed_missed: false,
+        deliverable_hash: None,
     }
 }
 

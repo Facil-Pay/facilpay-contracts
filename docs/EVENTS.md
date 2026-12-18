@@ -141,6 +141,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `MilestoneAmendmentProposed` | `milestone_amendment_proposed` | `escrow_id: u64`<br>`milestone_id: u64`<br>`proposed_by: Address`<br>`new_amount: i128`<br>`new_deadline: Option<u64>`<br>`proposed_at: u64` | `propose_milestone_amendment` |
 | `MilestoneAmendmentRejected` | `milestone_amendment_rejected` | `escrow_id: u64`<br>`milestone_id: u64`<br>`rejected_by: Address`<br>`rejected_at: u64` | `reject_milestone_amendment` |
 | `MilestoneApproved` | `milestone_approved` | `escrow_id: u64`<br>`milestone_id: u64`<br>`approved_by: Address` | `approve_milestone` |
+| `MilestoneDeliverableSubmitted` | `milestone_deliverable_submitted` | `escrow_id: u64`<br>`milestone_id: u64`<br>`merchant: Address`<br>`deliverable_hash: BytesN<32>` | `submit_milestone_deliverable` |
 | `MilestoneReleased` | `milestone_released` | `escrow_id: u64`<br>`milestone_id: u64`<br>`amount: i128` | `release_milestone`, `release_vested_amount` |
 | `MinEscrowAmountUpdated` | `min_escrow_amount_updated` | `token: Address`<br>`min_amount: i128`<br>`admin: Address` | `set_min_escrow_amount` |
 | `MissedMilestoneClaimed` | `missed_milestone_claimed` | `escrow_id: u64`<br>`milestone_id: u64`<br>`customer: Address`<br>`amount: i128` | `claim_missed_milestone` |

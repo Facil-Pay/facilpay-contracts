@@ -182,6 +182,8 @@ pub enum EscrowExtKey {
     // Issue #884: shared escrow note log (escrow_id, index) and per-escrow count.
     Note(u64, u64),
     NoteCount(u64),
+    // Milestone deliverables: escrow opted in to requiring a submitted deliverable hash.
+    DeliverableRequired(u64),
 }
 
 #[derive(Clone)]
@@ -337,6 +339,8 @@ pub enum ActionError {
     MaxNotesPerEscrowReached = 347,
     // Issue #885: absolute fee cap
     InvalidMaxFee = 348,
+    // Issue #978: milestone deliverable required before approval
+    MilestoneDeliverableMissing = 349,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1213,6 +1217,16 @@ pub struct MilestoneApproved {
     pub approved_by: Address,
 }
 
+/// Issue #978: merchant recorded the hash of a milestone's deliverable.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MilestoneDeliverableSubmitted {
+    pub escrow_id: u64,
+    pub milestone_id: u64,
+    pub merchant: Address,
+    pub deliverable_hash: BytesN<32>,
+}
+
 // Milestone amendment events
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1470,6 +1484,7 @@ pub struct VestingMilestone {
     pub approved_at: Option<u64>,
     pub deadline: Option<u64>, // Issue #688: optional deadline for auto-refund on miss
     pub claimed_missed: bool,  // Issue #688: true when customer claimed a missed milestone
+    pub deliverable_hash: Option<BytesN<32>>, // Issue #978: hash of the delivered work
 }
 
 #[derive(Clone)]
@@ -8873,6 +8888,8 @@ impl EscrowContract {
             if m.milestone_id == 0 {
                 m.milestone_id = (i as u64) + 1;
             }
+            // Deliverables must be submitted by the merchant, never supplied at creation.
+            m.deliverable_hash = None;
             indexed_milestones.push_back(m);
         }
 
@@ -9396,6 +9413,7 @@ impl EscrowContract {
             )))
             .ok_or(Error::Escrow(EscrowError::NotFound))?;
 
+        let deliverable_required = Self::is_deliverable_required(&env, escrow_id);
         let mut found = false;
         let mut milestones = vesting_schedule.milestones.clone();
         for i in 0..milestones.len() {
@@ -9404,6 +9422,9 @@ impl EscrowContract {
                 found = true;
                 if m.released {
                     return Err(Error::Escrow(EscrowError::MilestoneAlreadyReleased));
+                }
+                if deliverable_required && m.deliverable_hash.is_none() {
+                    return Err(Error::Action(ActionError::MilestoneDeliverableMissing));
                 }
                 let now = env.ledger().timestamp();
                 m.approved_by = Some(admin.clone());
@@ -9431,6 +9452,126 @@ impl EscrowContract {
         .publish(&env);
 
         Ok(())
+    }
+
+    /// Issue #978: customer opts the escrow in to requiring a deliverable hash
+    /// on each milestone before `approve_milestone` succeeds. One-way: it cannot be unset.
+    ///
+    /// # Errors
+    /// * `Unauthorized` - Caller is not the escrow's customer
+    /// * `NotFound` - No escrow or no vesting schedule for this escrow
+    pub fn require_milestone_deliverable(
+        env: Env,
+        customer: Address,
+        escrow_id: u64,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        customer.require_auth();
+        Self::require_not_paused(&env, "require_milestone_deliverable")?;
+        let escrow: Escrow = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+            .ok_or(Error::Escrow(EscrowError::NotFound))?;
+        if escrow.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::Escrow(EscrowKey::VestingSchedule(escrow_id)))
+        {
+            return Err(Error::Escrow(EscrowError::NotFound));
+        }
+        env.storage().instance().set(
+            &DataKey::EscrowExt(EscrowExtKey::DeliverableRequired(escrow_id)),
+            &true,
+        );
+        Ok(())
+    }
+
+    /// Issue #978: merchant records the hash of the deliverable for a milestone.
+    /// Can be replaced until the milestone is approved.
+    ///
+    /// # Errors
+    /// * `Unauthorized` - Caller is not the escrow's merchant
+    /// * `NotFound` - No escrow or no vesting schedule for this escrow
+    /// * `MilestoneNotFound` - No milestone with the given ID
+    /// * `MilestoneAlreadyReleased` - Milestone was already released
+    /// * `InvalidStatus` - Milestone was already approved
+    pub fn submit_milestone_deliverable(
+        env: Env,
+        merchant: Address,
+        escrow_id: u64,
+        milestone_id: u64,
+        deliverable_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        merchant.require_auth();
+        Self::require_not_paused(&env, "submit_milestone_deliverable")?;
+        let escrow: Escrow = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+            .ok_or(Error::Escrow(EscrowError::NotFound))?;
+        if escrow.merchant != merchant {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        let mut vesting_schedule = env
+            .storage()
+            .instance()
+            .get::<DataKey, VestingSchedule>(&DataKey::Escrow(EscrowKey::VestingSchedule(
+                escrow_id,
+            )))
+            .ok_or(Error::Escrow(EscrowError::NotFound))?;
+
+        let mut found = false;
+        let mut milestones = vesting_schedule.milestones.clone();
+        for i in 0..milestones.len() {
+            let mut m = milestones.get(i).unwrap();
+            if m.milestone_id == milestone_id {
+                found = true;
+                if m.released {
+                    return Err(Error::Escrow(EscrowError::MilestoneAlreadyReleased));
+                }
+                if m.approved_by.is_some() {
+                    return Err(Error::Escrow(EscrowError::InvalidStatus));
+                }
+                m.deliverable_hash = Some(deliverable_hash.clone());
+                milestones.set(i, m);
+                break;
+            }
+        }
+
+        if !found {
+            return Err(Error::Action(ActionError::MilestoneNotFound));
+        }
+
+        vesting_schedule.milestones = milestones;
+        env.storage().instance().set(
+            &DataKey::Escrow(EscrowKey::VestingSchedule(escrow_id)),
+            &vesting_schedule,
+        );
+
+        MilestoneDeliverableSubmitted {
+            escrow_id,
+            milestone_id,
+            merchant,
+            deliverable_hash,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    fn is_deliverable_required(env: &Env, escrow_id: u64) -> bool {
+        env.storage()
+            .instance()
+            .get::<DataKey, bool>(&DataKey::EscrowExt(EscrowExtKey::DeliverableRequired(
+                escrow_id,
+            )))
+            .unwrap_or(false)
     }
 
     /// Releases a specific approved milestone's amount to the merchant.
@@ -9676,6 +9817,7 @@ impl EscrowContract {
 
         // Auto-assign milestone_id if not provided
         let mut new_milestone = milestone;
+        new_milestone.deliverable_hash = None;
         if new_milestone.milestone_id == 0 {
             new_milestone.milestone_id = (vesting_schedule.milestones.len() as u64) + 1;
         }
@@ -17056,3 +17198,6 @@ mod oracle_conditional_test;
 
 #[cfg(test)]
 mod clawback_test;
+
+#[cfg(test)]
+mod milestone_deliverable_test;
