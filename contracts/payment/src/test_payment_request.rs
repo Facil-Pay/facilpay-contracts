@@ -7,9 +7,9 @@ use soroban_sdk::{
 };
 
 use crate::{
-    BasicError, Currency, Error, PaymentContract, PaymentContractClient, PaymentError,
-    PaymentRequestCancelled, PaymentRequestCreated, PaymentRequestPaid, PaymentRequestStatus,
-    PaymentStatus, SubscriptionError,
+    BasicError, Currency, Error, FeatureExtError, PaymentContract, PaymentContractClient,
+    PaymentError, PaymentRequestCancelled, PaymentRequestCreated, PaymentRequestInput,
+    PaymentRequestPaid, PaymentRequestStatus, PaymentStatus, SubscriptionError,
 };
 
 struct Fixture {
@@ -302,5 +302,113 @@ fn test_pay_payment_request_respects_create_payment_pause() {
     assert_eq!(
         f.client.try_pay_payment_request(&f.customer, &request_id),
         Err(Ok(Error::Basic(BasicError::FunctionPaused)))
+    );
+}
+
+fn batch_input(f: &Fixture, amount: i128, customer: Option<Address>) -> PaymentRequestInput {
+    PaymentRequestInput {
+        amount,
+        token: f.token.clone(),
+        currency: Currency::USDC,
+        expires_at: 0,
+        metadata: String::from_str(&f.env, "invoice-batch"),
+        customer,
+    }
+}
+
+#[test]
+fn test_create_payment_requests_batch_returns_ids_in_order() {
+    let f = setup();
+    let requests = vec![
+        &f.env,
+        batch_input(&f, 100, None),
+        batch_input(&f, 200, Some(f.customer.clone())),
+    ];
+    assert_eq!(
+        f.client.create_payment_requests_batch(&f.merchant, &requests),
+        vec![&f.env, 1u64, 2u64]
+    );
+    assert_last_event(
+        &f,
+        &PaymentRequestCreated {
+            request_id: 2,
+            merchant: f.merchant.clone(),
+            customer: Some(f.customer.clone()),
+            amount: 200,
+            token: f.token.clone(),
+            expires_at: 0,
+        },
+    );
+
+    let request = f.client.get_payment_request(&2);
+    assert_eq!(request.amount, 200);
+    assert_eq!(request.customer, Some(f.customer.clone()));
+    assert_eq!(request.status, PaymentRequestStatus::Open);
+}
+
+#[test]
+fn test_create_payment_requests_batch_is_atomic() {
+    let f = setup();
+    let requests = vec![&f.env, batch_input(&f, 100, None), batch_input(&f, 0, None)];
+    assert_eq!(
+        f.client.try_create_payment_requests_batch(&f.merchant, &requests),
+        Err(Ok(Error::Basic(BasicError::InvalidAmount)))
+    );
+    assert_eq!(
+        f.client.try_get_payment_request(&1),
+        Err(Ok(Error::Payment(PaymentError::RequestNotFound)))
+    );
+    // The failed batch consumed no request ids.
+    assert_eq!(create_request(&f, 0, None), 1);
+}
+
+#[test]
+fn test_create_payment_requests_batch_rejects_empty_batch() {
+    let f = setup();
+    let requests = vec![&f.env];
+    assert_eq!(
+        f.client.try_create_payment_requests_batch(&f.merchant, &requests),
+        Err(Ok(Error::Basic(BasicError::InvalidBatchSize)))
+    );
+}
+
+#[test]
+fn test_create_payment_requests_batch_open_cap_applies_across_batch() {
+    let f = setup();
+    f.client.set_max_open_requests(&f.admin, &2);
+
+    let three = vec![
+        &f.env,
+        batch_input(&f, 100, Some(f.customer.clone())),
+        batch_input(&f, 100, None),
+        batch_input(&f, 100, Some(f.customer.clone())),
+        batch_input(&f, 100, Some(f.customer.clone())),
+    ];
+    assert_eq!(
+        f.client.try_create_payment_requests_batch(&f.merchant, &three),
+        Err(Ok(Error::FeatureExt(FeatureExtError::OpenRequestLimitReached)))
+    );
+    assert_eq!(f.client.get_open_request_count(&f.merchant, &f.customer), 0);
+
+    // Requests without a customer are not counted against the cap.
+    let mixed = vec![
+        &f.env,
+        batch_input(&f, 100, Some(f.customer.clone())),
+        batch_input(&f, 100, None),
+        batch_input(&f, 100, Some(f.customer.clone())),
+    ];
+    assert_eq!(f.client.create_payment_requests_batch(&f.merchant, &mixed).len(), 3);
+    assert_eq!(f.client.get_open_request_count(&f.merchant, &f.customer), 2);
+    assert_eq!(
+        f.client.try_create_payment_request(
+            &f.merchant,
+            &100,
+            &f.token,
+            &Currency::USDC,
+            &0,
+            &String::from_str(&f.env, "invoice-batch"),
+            &Some(f.customer.clone()),
+        ),
+        Err(Ok(Error::FeatureExt(FeatureExtError::OpenRequestLimitReached)))
     );
 }

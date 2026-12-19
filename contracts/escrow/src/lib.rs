@@ -38,6 +38,8 @@ pub enum ConfigKey {
     DisputeConfig,
     InsurancePool(Address),
     InsuranceConfig,
+    // Issue #991: share of each retained escrow fee credited to the insurance pool
+    InsuranceFeeShareBps,
     TimeLockConfig,
     AdminClawbackEscrow(u64),
     SchemaVersion,
@@ -51,8 +53,8 @@ pub enum ConfigKey {
     MerchantExposure(Address, Address),
     // Issue #882: minimum escrow amount per token
     MinEscrowAmount(Address),
-    // Issue #990: volume-based escrow fee rebate programme
-    EscrowFeeRebateConfig,
+    // Issue #995: per-token amount at or above which releases need an admin co-signature.
+    LargeEscrowThreshold(Address),
 }
 
 #[derive(Clone)]
@@ -124,6 +126,8 @@ pub enum ParticipantKey {
     AccumulatedFees(Address),
     BeneficiaryTransferHistory(u64, u64),
     BeneficiaryTransferCount(u64),
+    // Issue #997: pending merchant-side assignment (escrow_id) -> (from, to)
+    PendingMerchantAssignment(u64),
 }
 
 #[derive(Clone)]
@@ -188,9 +192,8 @@ pub enum EscrowExtKey {
     // Issue #884: shared escrow note log (escrow_id, index) and per-escrow count.
     Note(u64, u64),
     NoteCount(u64),
-    // Issue #988: merchant's payout address, and the destination snapshotted per escrow.
-    MerchantPayoutAddress(Address),
-    EscrowPayout(u64),
+    // Issue #995: admin co-signature recorded for a large escrow.
+    LargeEscrowCosign(u64),
 }
 
 #[derive(Clone)]
@@ -226,6 +229,8 @@ pub enum BasicError {
     InvalidAddress = 113,
     SchemaAlreadyAtTarget = 114,
     MigrationInProgress = 115,
+    // Insurance: claim filed after the claim window closed.
+    ClaimWindowClosed = 116,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -285,8 +290,11 @@ pub enum EscrowError {
     ExposureLimitExceeded = 344,
     // Issue #882
     AmountBelowMinimum = 345,
-    // Issue #989: hashlock relayer tip
-    InvalidRelayerTip = 352,
+    // Issue #986: template updates
+    InvalidTemplateParams = 349,
+    // Issue #985: pause and resume recurring escrow schedules
+    RecurringSchedulePaused = 350,
+    RecurringScheduleNotPaused = 351,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -348,12 +356,12 @@ pub enum ActionError {
     MaxNotesPerEscrowReached = 347,
     // Issue #885: absolute fee cap
     InvalidMaxFee = 348,
-    // Issue #990: escrow fee rebates
-    InvalidFeeRebateConfig = 349,
-    EscrowFeeRebateNotConfigured = 350,
-    NoEscrowFeeRebateAvailable = 351,
-    // Issue #988: merchant escrow payout address
-    InvalidPayoutAddress = 353,
+    // Issue #997: merchant-side escrow assignment
+    MerchantAssignmentNotFound = 349,
+    // Issue #995: admin co-signature for large escrows
+    LargeEscrowCosignRequired = 350,
+    LargeEscrowAlreadyCosigned = 351,
+    LargeEscrowCosignNotRequired = 352,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -400,17 +408,17 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (300..=338).contains(&code) || (349..=351).contains(&code) || code == 353 {
+            if (300..=338).contains(&code) || (346..=352).contains(&code) {
                 return Ok(Error::Action(unsafe {
                     core::mem::transmute::<u32, ActionError>(code)
                 }));
             }
-            if (200..=235).contains(&code) || (339..=345).contains(&code) || code == 352 {
+            if (200..=235).contains(&code) || (339..=345).contains(&code) || code == 349 {
                 return Ok(Error::Escrow(unsafe {
                     core::mem::transmute::<u32, EscrowError>(code)
                 }));
             }
-            if (100..=114).contains(&code) {
+            if (100..=116).contains(&code) {
                 return Ok(Error::Basic(unsafe {
                     core::mem::transmute::<u32, BasicError>(code)
                 }));
@@ -520,36 +528,11 @@ pub struct TokenEscrowFeeConfigRemoved {
     pub token: Address,
 }
 
-// ── Issue #990: volume-based escrow fee rebates ──────────────────────────────
-
-/// Admin-set rebate programme: a merchant earns `rebate_bps` of the retained
-/// escrow fee on every settled escrow once their settled volume within the
-/// current `period_seconds` window exceeds `volume_threshold`.
-#[derive(Clone)]
-#[contracttype]
-pub struct EscrowFeeRebateConfig {
-    pub volume_threshold: i128,
-    pub rebate_bps: u32,
-    pub period_seconds: u64,
-}
-
-/// Per-(merchant, token) rebate state. `accrued_rebate` is a claim on fees
-/// already retained in `AccumulatedFees(token)` and survives period rollovers
-/// until claimed.
-#[derive(Clone)]
-#[contracttype]
-pub struct EscrowFeeRebateAccrual {
-    pub period_start: u64,
-    pub period_volume: i128,
-    pub accrued_rebate: i128,
-}
-
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EscrowFeeRebateClaimed {
-    pub merchant: Address,
-    pub token: Address,
-    pub amount: i128,
+pub struct InsuranceFeeShareUpdated {
+    pub bps: i128,
+    pub admin: Address,
 }
 
 // ── Issue #881: escrow token allowlist events ────────────────────────────────
@@ -589,21 +572,14 @@ pub struct MinEscrowAmountUpdated {
     pub admin: Address,
 }
 
-// ── Issue #988: merchant escrow payout address event ─────────────────────────
+// ── Issue #995: large escrow admin co-signature event ────────────────────────
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EscrowPayoutAddressSet {
-    pub merchant: Address,
-    pub payout_address: Address,
-}
-
-// Issue #988: the payout destination stored for an escrow when it was created.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EscrowPayoutSnapshot {
-    pub merchant: Address,
-    pub payout_address: Address,
+pub struct LargeEscrowCosigned {
+    pub escrow_id: u64,
+    pub token: Address,
+    pub admin: Address,
 }
 
 #[contracttype]
@@ -677,6 +653,8 @@ pub struct EscrowTemplate {
     pub description: String,
     pub created_at: u64,
     pub active: bool,
+    // Issue #986: bumped on every `update_template`.
+    pub version: u32,
 }
 
 // Issue #787: recurring escrows created periodically from a template.
@@ -691,6 +669,8 @@ pub struct RecurringEscrowSchedule {
     pub created_count: u32,
     pub next_due_at: u64,
     pub active: bool,
+    /// Ledger timestamp at which the schedule was paused, or `None` if it is not paused.
+    pub paused_at: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -887,6 +867,7 @@ pub struct EscrowReleased {
     pub recipient: Address,
     pub amount: i128,
     pub token: Address,
+    pub tip_amount: i128,
 }
 
 #[contractevent]
@@ -1079,6 +1060,14 @@ pub struct TemplateDeactivated {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TemplateUpdated {
+    pub template_id: u64,
+    pub owner: Address,
+    pub version: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EscrowCreatedFromTemplate {
     pub escrow_id: u64,
     pub template_id: u64,
@@ -1107,6 +1096,21 @@ pub struct RecurringEscrowTriggered {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecurringEscrowScheduleCancelled {
     pub schedule_id: u64,
+}
+
+#[contractevent(topics = ["recurring_escrow_paused"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecurringEscrowSchedulePaused {
+    pub schedule_id: u64,
+    pub paused_at: u64,
+}
+
+#[contractevent(topics = ["recurring_escrow_resumed"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecurringEscrowScheduleResumed {
+    pub schedule_id: u64,
+    pub paused_duration: u64,
+    pub next_due_at: u64,
 }
 
 /// Event emitted when an escrow is renewed
@@ -1261,6 +1265,15 @@ pub struct VestedAmountReleased {
     pub escrow_id: u64,
     pub amount: i128,
     pub released_at: u64,
+}
+
+// Issue #993: emitted by `revoke_vesting`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VestingRevoked {
+    pub escrow_id: u64,
+    pub paid_to_beneficiary: i128,
+    pub returned_to_funder: i128,
 }
 
 #[contractevent]
@@ -1548,6 +1561,8 @@ pub struct VestingSchedule {
     pub cliff_timestamp: u64,
     pub end_timestamp: u64,
     pub milestones: Vec<VestingMilestone>,
+    pub revocable: bool, // Issue #993: funder may revoke the unvested part
+    pub revoked: bool,   // Issue #993: set once `revoke_vesting` has run
 }
 
 /// Proposed amendment to a milestone by either party
@@ -2013,6 +2028,18 @@ pub struct EscrowAnalytics {
     pub total_escrows_released: u64,
 }
 
+/// Issue #992: escrow counters for a single token. Amounts are in that token's units.
+#[derive(Clone, Default)]
+#[contracttype]
+pub struct TokenEscrowAnalytics {
+    /// Sum of amounts locked into escrows in this token.
+    pub volume: i128,
+    /// Sum of amounts paid out to merchants in this token (full and partial releases).
+    pub released: i128,
+    /// Sum of amounts returned to customers in this token.
+    pub refunded: i128,
+}
+
 #[derive(Clone)]
 #[contracttype]
 pub struct PauseState {
@@ -2339,6 +2366,8 @@ pub struct ThirdPartyResolver {
     pub resolver: Address,
     pub assigned_by: Address,
     pub assigned_at: u64,
+    // Issue #980: ledger timestamp after which anyone may revert to admin resolution.
+    pub resolve_by: u64,
 }
 
 #[contractevent]
@@ -2354,6 +2383,15 @@ pub struct ThirdPartyResolverAssigned {
 pub struct ThirdPartyResolverRemoved {
     pub escrow_id: u64,
     pub resolver: Address,
+}
+
+// Issue #980: emitted when a resolver misses `resolve_by` and the dispute reverts to admins.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolverDeadlineMissed {
+    pub escrow_id: u64,
+    pub resolver: Address,
+    pub resolve_by: u64,
 }
 
 // ── Merchant acceptance step ─────────────────────────────────────────────────
@@ -2768,6 +2806,32 @@ impl EscrowContract {
             Some(cap) => core::cmp::min(raw, cap),
             None => raw,
         }
+    }
+
+    /// Credits a fee the contract retains for `token`: `insurance_fee_share_bps`
+    /// of it goes to the token's insurance pool, the remainder to accumulated fees.
+    /// Only the accumulated part is withdrawable via `withdraw_escrow_fees`.
+    fn credit_escrow_fee(env: &Env, token: &Address, fee_amount: i128) {
+        let share_bps: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::InsuranceFeeShareBps))
+            .unwrap_or(0);
+        let insurance_share = (fee_amount * share_bps) / 10000;
+        if insurance_share > 0 {
+            let mut pool = Self::get_insurance_pool(env.clone(), token.clone());
+            pool.balance += insurance_share;
+            env.storage().instance().set(
+                &DataKey::Config(ConfigKey::InsurancePool(token.clone())),
+                &pool,
+            );
+        }
+
+        let key = DataKey::Participant(ParticipantKey::AccumulatedFees(token.clone()));
+        let acc: i128 = env.storage().instance().get(&key).unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&key, &(acc + fee_amount - insurance_share));
     }
 
     fn effective_fee_config(env: &Env, token: &Address) -> EscrowFeeConfig {
@@ -3796,6 +3860,7 @@ impl EscrowContract {
 
         let mut updated_escrow = escrow;
         updated_escrow.status = EscrowStatus::Resolved;
+        Self::record_escrow_closed(&env, request.escrow_id);
         env.storage().instance().set(
             &DataKey::Escrow(EscrowKey::Data(request.escrow_id)),
             &updated_escrow,
@@ -4064,6 +4129,7 @@ impl EscrowContract {
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
         Self::update_status_index(&env, escrow_id, &old_status, &EscrowStatus::Cancelled);
+        Self::record_escrow_closed(&env, escrow_id);
         Self::transfer_if_token_contract(&env, &escrow.token, &customer, amount)?;
         HashlockEscrowRefunded {
             escrow_id,
@@ -4140,6 +4206,7 @@ impl EscrowContract {
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
         Self::update_status_index(&env, escrow_id, &old_status, &EscrowStatus::Cancelled);
+        Self::record_escrow_closed(&env, escrow_id);
         Self::transfer_if_token_contract(&env, &escrow.token, &customer, amount)?;
         CancelledWithinCoolingOff {
             escrow_id,
@@ -4621,6 +4688,89 @@ impl EscrowContract {
         Ok(())
     }
 
+    // ── Issue #995: admin co-signature for large escrows ─────────────────────
+
+    /// Sets the amount at or above which escrows of `token` need an admin
+    /// co-signature (`admin_cosign_release`) before any release of their funds.
+    pub fn set_large_escrow_threshold(
+        env: Env,
+        admin: Address,
+        token: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "set_large_escrow_threshold")?;
+        Self::require_multisig_admin(&env, &admin)?;
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::LargeEscrowThreshold(token)),
+            &amount,
+        );
+        Ok(())
+    }
+
+    /// Records a multisig admin's co-signature on a large escrow, enabling its release.
+    /// Disputes and refunds do not require this co-signature.
+    pub fn admin_cosign_release(env: Env, admin: Address, escrow_id: u64) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "admin_cosign_release")?;
+        Self::require_multisig_admin(&env, &admin)?;
+
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+        {
+            return Err(Error::Escrow(EscrowError::NotFound));
+        }
+        let escrow = EscrowContract::get_escrow(&env, escrow_id);
+        if escrow.status != EscrowStatus::Locked {
+            return Err(Error::Escrow(EscrowError::InvalidStatus));
+        }
+        if !Self::is_large_escrow(&env, &escrow) {
+            return Err(Error::Action(ActionError::LargeEscrowCosignNotRequired));
+        }
+
+        let key = DataKey::EscrowExt(EscrowExtKey::LargeEscrowCosign(escrow_id));
+        if env.storage().instance().has(&key) {
+            return Err(Error::Action(ActionError::LargeEscrowAlreadyCosigned));
+        }
+        env.storage().instance().set(&key, &true);
+
+        LargeEscrowCosigned {
+            escrow_id,
+            token: escrow.token,
+            admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    fn is_large_escrow(env: &Env, escrow: &Escrow) -> bool {
+        env.storage()
+            .instance()
+            .get::<DataKey, i128>(&DataKey::Config(ConfigKey::LargeEscrowThreshold(
+                escrow.token.clone(),
+            )))
+            .is_some_and(|threshold| escrow.amount >= threshold)
+    }
+
+    fn require_large_escrow_cosigned(
+        env: &Env,
+        escrow_id: u64,
+        escrow: &Escrow,
+    ) -> Result<(), Error> {
+        if !Self::is_large_escrow(env, escrow) {
+            return Ok(());
+        }
+        let key = DataKey::EscrowExt(EscrowExtKey::LargeEscrowCosign(escrow_id));
+        if !env.storage().instance().has(&key) {
+            return Err(Error::Action(ActionError::LargeEscrowCosignRequired));
+        }
+        Ok(())
+    }
+
     // ── Issue #880: bounded escrow status history ────────────────────────────
 
     /// Returns status transitions in chronological order (empty for unknown ids).
@@ -4867,6 +5017,7 @@ impl EscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Dispute(DisputeKey::EscrowAnalytics), &analytics);
+        EscrowContract::update_token_analytics(&env, &token, |a| a.volume += amount);
 
         // Update per-address analytics
         EscrowContract::update_customer_analytics(&env, &customer, |a| {
@@ -5444,6 +5595,9 @@ impl EscrowContract {
         for entry in tokens.iter() {
             let token_client = token::Client::new(&env, &entry.token);
             token_client.transfer(&customer, &contract_address, &entry.amount);
+            EscrowContract::update_token_analytics(&env, &entry.token, |a| {
+                a.volume += entry.amount
+            });
         }
 
         let counter: u64 = env
@@ -5537,6 +5691,9 @@ impl EscrowContract {
             {
                 return Err(Error::Escrow(EscrowError::InvalidStatus));
             }
+            EscrowContract::update_token_analytics(&env, &entry.token, |a| {
+                a.released += entry.amount
+            });
         }
 
         let token_count = escrow.tokens.len();
@@ -5614,6 +5771,7 @@ impl EscrowContract {
         }
 
         escrow.status = EscrowStatus::Cancelled;
+        Self::record_escrow_closed(&env, escrow_id);
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::MultiParty(escrow_id)), &escrow);
@@ -5672,6 +5830,7 @@ impl EscrowContract {
         }
 
         escrow.status = EscrowStatus::Cancelled;
+        Self::record_escrow_closed(&env, escrow_id);
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::MultiToken(escrow_id)), &escrow);
@@ -5679,6 +5838,9 @@ impl EscrowContract {
         for entry in escrow.tokens.iter() {
             let token_client = token::Client::new(&env, &entry.token);
             token_client.transfer(&env.current_contract_address(), &customer, &entry.amount);
+            EscrowContract::update_token_analytics(&env, &entry.token, |a| {
+                a.refunded += entry.amount
+            });
         }
 
         Ok(())
@@ -5806,7 +5968,55 @@ impl EscrowContract {
             }
         }
 
-        Self::internal_release_escrow(env, admin, escrow_id, early_release, None)
+        Self::internal_release_escrow(env, admin, escrow_id, early_release, None, 0)
+    }
+
+    /// Issue #996: the customer releases an escrow and tips the merchant in the same call.
+    ///
+    /// The tip is transferred from the customer to the escrow's merchant in the escrow token.
+    /// It is not subject to the escrow fee and does not count toward the escrow amount.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `customer` - The escrow's customer; must authorize the call.
+    /// * `escrow_id` - Identifier of the escrow to release.
+    /// * `tip_amount` - Positive tip in the escrow token.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `Err(Error)` when the operation cannot be completed.
+    pub fn release_escrow_with_tip(
+        env: Env,
+        customer: Address,
+        escrow_id: u64,
+        tip_amount: i128,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        customer.require_auth();
+        Self::require_not_paused(&env, "release_escrow_with_tip")?;
+
+        if tip_amount <= 0 {
+            return Err(Error::Action(ActionError::InvalidTipAmount));
+        }
+
+        let escrow: Escrow = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+            .ok_or(Error::Escrow(EscrowError::NotFound))?;
+        if escrow.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        if EscrowContract::verify_observer_access(env.clone(), escrow_id, customer.clone()) {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        // The customer's own release is the consent that the timelock and hold period would
+        // otherwise gate, so it is processed as an early release.
+        Self::internal_release_escrow(env, customer, escrow_id, true, None, tip_amount)
     }
 
     fn can_release_escrow(env: Env, escrow_id: u64, early_release: bool) -> Result<(), Error> {
@@ -5873,6 +6083,7 @@ impl EscrowContract {
         escrow_id: u64,
         early_release: bool,
         recipient_override: Option<Address>,
+        tip_amount: i128,
     ) -> Result<(), Error> {
         let current_time: u64 = env.ledger().timestamp();
 
@@ -5891,6 +6102,7 @@ impl EscrowContract {
         }
 
         let mut escrow = EscrowContract::get_escrow(&env, escrow_id);
+        Self::require_large_escrow_cosigned(&env, escrow_id, &escrow)?;
         if escrow.status == EscrowStatus::Locked {
             let old_status = escrow.status.clone();
             escrow.status = EscrowStatus::Released;
@@ -5902,6 +6114,15 @@ impl EscrowContract {
             env.storage()
                 .instance()
                 .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
+        }
+
+        // Issue #996: the tip is paid by the customer directly and is fee-exempt.
+        if tip_amount > 0 {
+            token::Client::new(&env, &escrow.token).transfer(
+                &escrow.customer,
+                &escrow.merchant,
+                &tip_amount,
+            );
         }
 
         let fee_amount = Self::escrow_fee_amount(&env, &escrow, escrow.amount);
@@ -5917,25 +6138,7 @@ impl EscrowContract {
             )?;
 
             if fee_config.fee_recipient == env.current_contract_address() {
-                Self::accrue_escrow_fee_rebate(
-                    &env,
-                    &escrow.merchant,
-                    &escrow.token,
-                    escrow.amount,
-                    fee_amount,
-                );
-                let mut acc: i128 = env
-                    .storage()
-                    .instance()
-                    .get(&DataKey::Participant(ParticipantKey::AccumulatedFees(
-                        escrow.token.clone(),
-                    )))
-                    .unwrap_or(0);
-                acc += fee_amount;
-                env.storage().instance().set(
-                    &DataKey::Participant(ParticipantKey::AccumulatedFees(escrow.token.clone())),
-                    &acc,
-                );
+                EscrowContract::credit_escrow_fee(&env, &escrow.token, fee_amount);
             }
 
             EscrowFeeCollected {
@@ -6019,6 +6222,9 @@ impl EscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Dispute(DisputeKey::EscrowAnalytics), &analytics);
+        EscrowContract::update_token_analytics(&env, &escrow.token, |a| {
+            a.released += escrow.amount
+        });
 
         // Update per-address analytics
         let merchant_addr = escrow.merchant.clone();
@@ -6041,6 +6247,7 @@ impl EscrowContract {
             recipient,
             amount: escrow.amount,
             token: escrow.token,
+            tip_amount,
         }
         .publish(&env);
 
@@ -6099,6 +6306,7 @@ impl EscrowContract {
         if escrow.status != EscrowStatus::Locked {
             return Err(Error::Escrow(EscrowError::InvalidStatus));
         }
+        Self::require_large_escrow_cosigned(&env, escrow_id, &escrow)?;
 
         let remaining = escrow.amount.saturating_sub(escrow.released_amount);
         if amount <= 0 || amount > remaining {
@@ -6118,25 +6326,7 @@ impl EscrowContract {
             )?;
 
             if fee_config.fee_recipient == env.current_contract_address() {
-                Self::accrue_escrow_fee_rebate(
-                    &env,
-                    &escrow.merchant,
-                    &escrow.token,
-                    amount,
-                    fee_amount,
-                );
-                let mut acc: i128 = env
-                    .storage()
-                    .instance()
-                    .get(&DataKey::Participant(ParticipantKey::AccumulatedFees(
-                        escrow.token.clone(),
-                    )))
-                    .unwrap_or(0);
-                acc += fee_amount;
-                env.storage().instance().set(
-                    &DataKey::Participant(ParticipantKey::AccumulatedFees(escrow.token.clone())),
-                    &acc,
-                );
+                EscrowContract::credit_escrow_fee(&env, &escrow.token, fee_amount);
             }
 
             EscrowFeeCollected {
@@ -6152,6 +6342,7 @@ impl EscrowContract {
 
         escrow.released_amount = escrow.released_amount.saturating_add(amount);
         let released_total = escrow.released_amount;
+        EscrowContract::update_token_analytics(&env, &escrow.token, |a| a.released += amount);
 
         if escrow.released_amount >= escrow.amount {
             escrow.status = EscrowStatus::Released;
@@ -6212,6 +6403,7 @@ impl EscrowContract {
                     return Err(Error::Escrow(EscrowError::ReleaseOnHoldPeriod));
                 }
                 escrow.status = EscrowStatus::Resolved;
+                Self::record_escrow_closed(&env, escrow_id);
             }
             EscrowStatus::Disputed => {
                 return Err(Error::Escrow(EscrowError::InvalidStatus));
@@ -6237,6 +6429,9 @@ impl EscrowContract {
             &escrow.customer,
             refund_amount,
         )?;
+        EscrowContract::update_token_analytics(&env, &escrow.token, |a| {
+            a.refunded += refund_amount
+        });
 
         EscrowResolved {
             escrow_id,
@@ -6408,7 +6603,7 @@ impl EscrowContract {
         .publish(&env);
 
         // Proceed with the release (acting as admin)
-        Self::internal_release_escrow(env, delegate, escrow_id, false, None)
+        Self::internal_release_escrow(env, delegate, escrow_id, false, None, 0)
     }
 
     /// Files or manages a dispute for an escrow.
@@ -6612,17 +6807,7 @@ impl EscrowContract {
                 fee_amount,
             )?;
             if fee_config.fee_recipient == env.current_contract_address() {
-                Self::accrue_escrow_fee_rebate(
-                    &env,
-                    &escrow.merchant,
-                    &escrow.token,
-                    undisputed,
-                    fee_amount,
-                );
-                let key =
-                    DataKey::Participant(ParticipantKey::AccumulatedFees(escrow.token.clone()));
-                let acc: i128 = env.storage().instance().get(&key).unwrap_or(0);
-                env.storage().instance().set(&key, &(acc + fee_amount));
+                Self::credit_escrow_fee(&env, &escrow.token, fee_amount);
             }
             EscrowFeeCollected {
                 escrow_id,
@@ -7590,6 +7775,7 @@ impl EscrowContract {
         match &favor {
             AutoResolveFavor::Customer => {
                 escrow.status = EscrowStatus::Resolved;
+                Self::record_escrow_closed(&env, escrow_id);
                 env.storage()
                     .instance()
                     .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
@@ -7616,6 +7802,7 @@ impl EscrowContract {
                 let half = escrow.amount / 2;
                 let remainder = escrow.amount - half;
                 escrow.status = EscrowStatus::Resolved;
+                Self::record_escrow_closed(&env, escrow_id);
                 env.storage()
                     .instance()
                     .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
@@ -8218,6 +8405,7 @@ impl EscrowContract {
         let mut escrow_mut = escrow;
         escrow_mut.status = EscrowStatus::Resolved;
         escrow_mut.last_activity_at = now;
+        Self::record_escrow_closed(&env, escrow_id);
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow_mut);
@@ -9135,6 +9323,7 @@ impl EscrowContract {
     /// * `end_timestamp` - Timestamp when vesting completes
     /// * `milestones` - Optional vector of VestingMilestone for milestone-based vesting.
     ///   Each milestone's `unlock_timestamp` must be `>= cliff_timestamp` and `<= end_timestamp`.
+    /// * `revocable` - If true, the customer may later call `revoke_vesting`
     ///
     /// # Returns
     /// The escrow ID for the created vesting schedule
@@ -9150,6 +9339,7 @@ impl EscrowContract {
         cliff_timestamp: u64,
         end_timestamp: u64,
         milestones: Vec<VestingMilestone>,
+        revocable: bool,
     ) -> Result<u64, Error> {
         Self::bump_instance_ttl(&env);
         customer.require_auth();
@@ -9250,6 +9440,8 @@ impl EscrowContract {
             cliff_timestamp,
             end_timestamp,
             milestones: indexed_milestones,
+            revocable,
+            revoked: false,
         };
 
         env.storage().instance().set(
@@ -9620,6 +9812,10 @@ impl EscrowContract {
                 None => return 0,
             };
 
+        if vesting_schedule.revoked {
+            return 0;
+        }
+
         let vested_amount = EscrowContract::get_vested_amount(env, escrow_id);
         vested_amount.saturating_sub(vesting_schedule.released_amount)
     }
@@ -9654,6 +9850,7 @@ impl EscrowContract {
         }
 
         let escrow = EscrowContract::get_escrow(&env, escrow_id);
+        Self::require_large_escrow_cosigned(&env, escrow_id, &escrow)?;
 
         let mut vesting_schedule = env
             .storage()
@@ -9668,6 +9865,11 @@ impl EscrowContract {
         // Enforce cliff period
         if current_timestamp < vesting_schedule.cliff_timestamp {
             return Err(Error::Escrow(EscrowError::CliffPeriodNotPassed));
+        }
+
+        // A revoked schedule has been settled by `revoke_vesting`
+        if vesting_schedule.revoked {
+            return Err(Error::Escrow(EscrowError::AlreadyProcessed));
         }
 
         // Calculate vested amount
@@ -9731,6 +9933,88 @@ impl EscrowContract {
         .publish(&env);
 
         Ok(releasable_amount)
+    }
+
+    /// Revokes a revocable vesting schedule (Issue #993). The vested-but-unreleased amount
+    /// is paid to the merchant (beneficiary) and the rest of the unreleased total is returned
+    /// to the customer (funder). The schedule cannot be released or revoked again afterwards.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `funder` - The customer who funded the vesting schedule
+    /// * `escrow_id` - The ID of the escrow
+    ///
+    /// # Errors
+    /// * NotFound - If the escrow or its vesting schedule does not exist
+    /// * Unauthorized - If `funder` is not the escrow's customer
+    /// * VestingNotRevocable - If the schedule was created with `revocable = false`
+    /// * AlreadyProcessed - If the schedule has already been revoked
+    pub fn revoke_vesting(env: Env, funder: Address, escrow_id: u64) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        funder.require_auth();
+        Self::require_not_paused(&env, "revoke_vesting")?;
+
+        let mut vesting_schedule = env
+            .storage()
+            .instance()
+            .get::<DataKey, VestingSchedule>(&DataKey::Escrow(EscrowKey::VestingSchedule(
+                escrow_id,
+            )))
+            .ok_or(Error::Escrow(EscrowError::NotFound))?;
+
+        // A vesting schedule is only ever created alongside its escrow, so this cannot panic
+        let escrow = EscrowContract::get_escrow(&env, escrow_id);
+        if escrow.customer != funder {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        if !vesting_schedule.revocable {
+            return Err(Error::Action(ActionError::VestingNotRevocable));
+        }
+        if vesting_schedule.revoked {
+            return Err(Error::Escrow(EscrowError::AlreadyProcessed));
+        }
+
+        let to_beneficiary = EscrowContract::get_releasable_amount(env.clone(), escrow_id);
+        let to_funder = vesting_schedule
+            .total_amount
+            .saturating_sub(vesting_schedule.released_amount)
+            .saturating_sub(to_beneficiary);
+
+        vesting_schedule.released_amount = vesting_schedule
+            .released_amount
+            .saturating_add(to_beneficiary);
+        vesting_schedule.revoked = true;
+        env.storage().instance().set(
+            &DataKey::Escrow(EscrowKey::VestingSchedule(escrow_id)),
+            &vesting_schedule,
+        );
+
+        if to_beneficiary > 0 {
+            EscrowContract::transfer_if_token_contract(
+                &env,
+                &escrow.token,
+                &escrow.merchant,
+                to_beneficiary,
+            )?;
+        }
+        if to_funder > 0 {
+            EscrowContract::transfer_if_token_contract(
+                &env,
+                &escrow.token,
+                &escrow.customer,
+                to_funder,
+            )?;
+        }
+
+        VestingRevoked {
+            escrow_id,
+            paid_to_beneficiary: to_beneficiary,
+            returned_to_funder: to_funder,
+        }
+        .publish(&env);
+
+        Ok(())
     }
 
     /// Admin approves a specific milestone, enabling it to be released.
@@ -9824,6 +10108,7 @@ impl EscrowContract {
             .instance()
             .get(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
             .ok_or(Error::Escrow(EscrowError::NotFound))?;
+        Self::require_large_escrow_cosigned(&env, escrow_id, &escrow)?;
 
         let mut found = false;
         let mut release_amount: i128 = 0;
@@ -10444,6 +10729,7 @@ impl EscrowContract {
 
         // Resolve the dispute by distributing funds according to settlement
         escrow.status = EscrowStatus::Resolved;
+        Self::record_escrow_closed(&env, escrow_id);
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
@@ -10649,27 +10935,7 @@ impl EscrowContract {
                     )?;
 
                     if fee_config.fee_recipient == env.current_contract_address() {
-                        EscrowContract::accrue_escrow_fee_rebate(
-                            env,
-                            &escrow.merchant,
-                            &escrow.token,
-                            escrow.amount,
-                            fee_amount,
-                        );
-                        let mut acc: i128 = env
-                            .storage()
-                            .instance()
-                            .get(&DataKey::Participant(ParticipantKey::AccumulatedFees(
-                                escrow.token.clone(),
-                            )))
-                            .unwrap_or(0);
-                        acc += fee_amount;
-                        env.storage().instance().set(
-                            &DataKey::Participant(ParticipantKey::AccumulatedFees(
-                                escrow.token.clone(),
-                            )),
-                            &acc,
-                        );
+                        EscrowContract::credit_escrow_fee(env, &escrow.token, fee_amount);
                     }
 
                     EscrowFeeCollected {
@@ -10712,6 +10978,9 @@ impl EscrowContract {
                 env.storage()
                     .instance()
                     .set(&DataKey::Dispute(DisputeKey::EscrowAnalytics), &analytics);
+                EscrowContract::update_token_analytics(env, &escrow.token, |a| {
+                    a.released += escrow.amount
+                });
                 EscrowContract::update_merchant_analytics(env, &escrow.merchant, |a| {
                     a.total_escrows_released += 1;
                     a.total_value_released += escrow.amount;
@@ -10726,6 +10995,7 @@ impl EscrowContract {
                     recipient: escrow.merchant.clone(),
                     amount: escrow.amount,
                     token: escrow.token,
+                    tip_amount: 0,
                 }
                 .publish(env);
             }
@@ -11021,6 +11291,7 @@ impl EscrowContract {
                     action.escrow_id,
                     true,
                     None,
+                    0,
                 )?;
             }
             _ => {}
@@ -11168,6 +11439,23 @@ impl EscrowContract {
             .instance()
             .get(&DataKey::Dispute(DisputeKey::EscrowAnalytics))
             .unwrap_or(EscrowAnalytics::default_value())
+    }
+
+    /// Returns the escrow volume, released and refunded amounts for one token (issue #992).
+    ///
+    /// Tokens that have never been used in an escrow return all-zero counters.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `token` - The escrow token to report on.
+    ///
+    /// # Returns
+    /// The per-token `TokenEscrowAnalytics` counters.
+    pub fn get_escrow_analytics_by_token(env: Env, token: Address) -> TokenEscrowAnalytics {
+        env.storage()
+            .instance()
+            .get(&DataKey::EscrowExt(EscrowExtKey::TokenAnalytics(token)))
+            .unwrap_or_default()
     }
 
     /// Returns merchant analytics.
@@ -11825,6 +12113,8 @@ impl EscrowContract {
     /// * `caller` - Address of the caller (must be customer or merchant).
     /// * `escrow_id` - The escrow ID.
     /// * `resolver` - Address of the third-party resolver.
+    /// * `resolve_by` - Ledger timestamp by which the resolver must resolve the dispute.
+    ///   Must be later than the current ledger timestamp.
     ///
     /// # Returns
     /// Results in `Ok(())` on success or `Err(Error)` on failure.
@@ -11836,6 +12126,7 @@ impl EscrowContract {
         caller: Address,
         escrow_id: u64,
         resolver: Address,
+        resolve_by: u64,
     ) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         caller.require_auth();
@@ -11858,11 +12149,16 @@ impl EscrowContract {
         }
 
         let now = env.ledger().timestamp();
+        if resolve_by <= now {
+            return Err(Error::Action(ActionError::InvalidResolverDeadline));
+        }
+
         let resolver_info = ThirdPartyResolver {
             escrow_id,
             resolver: resolver.clone(),
             assigned_by: caller.clone(),
             assigned_at: now,
+            resolve_by,
         };
 
         env.storage().instance().set(
@@ -11874,6 +12170,55 @@ impl EscrowContract {
             escrow_id,
             resolver,
             assigned_by: caller,
+        })
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Reverts a disputed escrow from its third-party resolver to admin resolution
+    /// once the resolver's `resolve_by` deadline has passed. Callable by anyone.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `escrow_id` - The escrow ID.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `Err(Error)` when the operation cannot be completed.
+    pub fn revert_to_admin_resolution(env: Env, escrow_id: u64) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        Self::require_not_paused(&env, "revert_to_admin_resolution")?;
+
+        let escrow: Escrow = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+            .ok_or(Error::Escrow(EscrowError::NotFound))?;
+        if escrow.status != EscrowStatus::Disputed {
+            return Err(Error::Action(ActionError::NotDisputed));
+        }
+
+        let resolver_info: ThirdPartyResolver = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::ThirdPartyResolver(escrow_id)))
+            .ok_or(Error::Action(ActionError::ResolverNotAssigned))?;
+
+        if env.ledger().timestamp() <= resolver_info.resolve_by {
+            return Err(Error::Action(ActionError::ResolverDeadlineNotPassed));
+        }
+
+        env.storage()
+            .instance()
+            .remove(&DataKey::Escrow(EscrowKey::ThirdPartyResolver(escrow_id)));
+
+        (ResolverDeadlineMissed {
+            escrow_id,
+            resolver: resolver_info.resolver,
+            resolve_by: resolver_info.resolve_by,
         })
         .publish(&env);
 
@@ -12704,6 +13049,52 @@ impl EscrowContract {
         Ok(())
     }
 
+    /// Sets the share of each retained escrow fee that is credited to the
+    /// insurance pool instead of the withdrawable fee balance.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `admin` - Address of a multisig admin.
+    /// * `bps` - Share of each fee in basis points; `10000` equals `100%`.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `NotAnAdmin` if `admin` is not a multisig admin.
+    /// Returns `InvalidBps` if `bps` is outside `0..=10000`.
+    pub fn set_insurance_fee_share_bps(env: Env, admin: Address, bps: i128) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "set_insurance_fee_share_bps")?;
+        let multisig = Self::get_multisig_config(env.clone());
+        if !multisig.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::NotAnAdmin));
+        }
+        if !(0..=10000).contains(&bps) {
+            return Err(Error::Basic(BasicError::InvalidBps));
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::InsuranceFeeShareBps), &bps);
+        InsuranceFeeShareUpdated { bps, admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Returns the share of each retained escrow fee credited to the insurance pool.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    ///
+    /// # Returns
+    /// The share in basis points; `0` if never set.
+    pub fn get_insurance_fee_share_bps(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::InsuranceFeeShareBps))
+            .unwrap_or(0)
+    }
+
     /// Sets watchdog config.
     ///
     /// # Arguments
@@ -12758,6 +13149,87 @@ impl EscrowContract {
                 total_premiums_collected: 0,
                 total_claims_paid: 0,
             })
+    }
+
+    /// Sets the insurance claim window. Claims filed more than this many seconds
+    /// after an escrow closes fail with `BasicError::ClaimWindowClosed`. `0` removes the deadline.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `admin` - Address of the signer or participant.
+    /// * `claim_window_seconds` - Window length in seconds, measured from the close time.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `Err(Error)` when the operation cannot be completed.
+    pub fn set_insurance_claim_window(
+        env: Env,
+        admin: Address,
+        claim_window_seconds: u64,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env, "set_insurance_claim_window")?;
+        let multisig = Self::get_multisig_config(env.clone());
+        if !multisig.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        env.storage().instance().set(
+            &DataKey::Config(ConfigKey::InsuranceClaimWindow),
+            &claim_window_seconds,
+        );
+        InsuranceClaimWindowUpdated {
+            claim_window_seconds,
+            admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Returns the timestamp after which claims on an escrow are rejected.
+    ///
+    /// Returns `None` when no claim window is configured, the escrow does not exist,
+    /// or the escrow is not yet `Resolved` or `Cancelled`. For escrows closed before
+    /// close times were recorded, `last_activity_at` is used as the close time.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `escrow_id` - Identifier for the requested object.
+    ///
+    /// # Returns
+    /// The claim deadline as a ledger timestamp, or `None`.
+    pub fn get_insurance_claim_deadline(env: Env, escrow_id: u64) -> Option<u64> {
+        let window: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Config(ConfigKey::InsuranceClaimWindow))
+            .unwrap_or(0);
+        if window == 0 {
+            return None;
+        }
+        let escrow: Escrow = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::Data(escrow_id)))?;
+        if escrow.status != EscrowStatus::Resolved && escrow.status != EscrowStatus::Cancelled {
+            return None;
+        }
+        let closed_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::EscrowExt(EscrowExtKey::ClosedAt(escrow_id)))
+            .unwrap_or(escrow.last_activity_at);
+        Some(closed_at.saturating_add(window))
+    }
+
+    /// Records the ledger time at which an escrow was resolved or cancelled.
+    fn record_escrow_closed(env: &Env, escrow_id: u64) {
+        env.storage().instance().set(
+            &DataKey::EscrowExt(EscrowExtKey::ClosedAt(escrow_id)),
+            &env.ledger().timestamp(),
+        );
     }
 
     /// Executes opt into insurance.
@@ -12839,6 +13311,11 @@ impl EscrowContract {
         let escrow = Self::get_escrow(&env, escrow_id);
         if escrow.status != EscrowStatus::Resolved && escrow.status != EscrowStatus::Cancelled {
             return Err(Error::Escrow(EscrowError::InvalidStatus));
+        }
+        if let Some(deadline) = Self::get_insurance_claim_deadline(env.clone(), escrow_id) {
+            if env.ledger().timestamp() > deadline {
+                return Err(Error::Basic(BasicError::ClaimWindowClosed));
+            }
         }
 
         let config: InsuranceConfig = env
@@ -13619,27 +14096,7 @@ impl EscrowContract {
                 )?;
 
                 if fee_config.fee_recipient == env.current_contract_address() {
-                    Self::accrue_escrow_fee_rebate(
-                        &env,
-                        &escrow.merchant,
-                        &escrow.token,
-                        escrow.amount,
-                        fee_amount,
-                    );
-                    let mut acc: i128 = env
-                        .storage()
-                        .instance()
-                        .get(&DataKey::Participant(ParticipantKey::AccumulatedFees(
-                            escrow.token.clone(),
-                        )))
-                        .unwrap_or(0);
-                    acc += fee_amount;
-                    env.storage().instance().set(
-                        &DataKey::Participant(ParticipantKey::AccumulatedFees(
-                            escrow.token.clone(),
-                        )),
-                        &acc,
-                    );
+                    Self::credit_escrow_fee(&env, &escrow.token, fee_amount);
                 }
 
                 EscrowFeeCollected {
@@ -13890,6 +14347,148 @@ impl EscrowContract {
         Ok(())
     }
 
+    /// Proposes assigning the merchant side of an escrow to `new_merchant` (issue #997).
+    /// The assignment only takes effect once the customer calls `accept_merchant_assignment`.
+    /// A new proposal replaces any pending one for the same escrow.
+    ///
+    /// # Errors
+    /// `BasicError::Unauthorized` if `merchant` is not the escrow's current merchant,
+    /// `ActionError::TransferNotAllowed` if the escrow is disputed or resolved,
+    /// `ActionError::SameBeneficiary` if `new_merchant` is the current merchant.
+    pub fn assign_escrow_merchant(
+        env: Env,
+        merchant: Address,
+        escrow_id: u64,
+        new_merchant: Address,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        merchant.require_auth();
+        Self::require_not_paused(&env, "assign_escrow_merchant")?;
+
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+        {
+            return Err(Error::Escrow(EscrowError::NotFound));
+        }
+
+        let escrow = EscrowContract::get_escrow(&env, escrow_id);
+        if merchant != escrow.merchant {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        match escrow.status {
+            EscrowStatus::Disputed | EscrowStatus::Resolved => {
+                return Err(Error::Action(ActionError::TransferNotAllowed));
+            }
+            _ => {}
+        }
+
+        if new_merchant == escrow.merchant {
+            return Err(Error::Action(ActionError::SameBeneficiary));
+        }
+
+        env.storage().instance().set(
+            &DataKey::Participant(ParticipantKey::PendingMerchantAssignment(escrow_id)),
+            &(escrow.merchant, new_merchant),
+        );
+
+        Ok(())
+    }
+
+    /// Accepts a pending merchant assignment as the customer and completes the transfer (issue #997).
+    /// The transfer is appended to `get_transfer_history` and emits `BeneficiaryTransferred`.
+    ///
+    /// # Errors
+    /// `BasicError::Unauthorized` if `customer` is not the escrow's customer,
+    /// `ActionError::TransferNotAllowed` if the escrow is disputed or resolved,
+    /// `ActionError::MerchantAssignmentNotFound` if no assignment is pending or the
+    /// merchant has changed since it was proposed.
+    pub fn accept_merchant_assignment(
+        env: Env,
+        customer: Address,
+        escrow_id: u64,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        customer.require_auth();
+        Self::require_not_paused(&env, "accept_merchant_assignment")?;
+
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::Escrow(EscrowKey::Data(escrow_id)))
+        {
+            return Err(Error::Escrow(EscrowError::NotFound));
+        }
+
+        let mut escrow = EscrowContract::get_escrow(&env, escrow_id);
+        if customer != escrow.customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        match escrow.status {
+            EscrowStatus::Disputed | EscrowStatus::Resolved => {
+                return Err(Error::Action(ActionError::TransferNotAllowed));
+            }
+            _ => {}
+        }
+
+        let pending_key =
+            DataKey::Participant(ParticipantKey::PendingMerchantAssignment(escrow_id));
+        let (from, to): (Address, Address) = env
+            .storage()
+            .instance()
+            .get(&pending_key)
+            .ok_or(Error::Action(ActionError::MerchantAssignmentNotFound))?;
+        if from != escrow.merchant {
+            // Merchant changed after the proposal was made; the stale assignment is discarded.
+            env.storage().instance().remove(&pending_key);
+            return Err(Error::Action(ActionError::MerchantAssignmentNotFound));
+        }
+
+        let now = env.ledger().timestamp();
+        let count: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Participant(
+                ParticipantKey::BeneficiaryTransferCount(escrow_id),
+            ))
+            .unwrap_or(0);
+
+        let transfer = BeneficiaryTransfer {
+            escrow_id,
+            from: from.clone(),
+            to: to.clone(),
+            transferred_at: now,
+            authorised_by: customer,
+        };
+
+        env.storage().instance().set(
+            &DataKey::Participant(ParticipantKey::BeneficiaryTransferHistory(escrow_id, count)),
+            &transfer,
+        );
+        env.storage().instance().set(
+            &DataKey::Participant(ParticipantKey::BeneficiaryTransferCount(escrow_id)),
+            &(count + 1),
+        );
+
+        escrow.merchant = to.clone();
+        env.storage()
+            .instance()
+            .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
+        env.storage().instance().remove(&pending_key);
+
+        BeneficiaryTransferred {
+            escrow_id,
+            old_merchant: from,
+            new_merchant: to,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
     // ── MULTI-PARTY DISPUTE ────────────────────────────────────────────────
 
     /// Files or manages a dispute for an escrow.
@@ -14132,6 +14731,7 @@ impl EscrowContract {
                 }
             }
             escrow.status = EscrowStatus::Resolved;
+            Self::record_escrow_closed(&env, escrow_id);
         }
 
         env.storage()
@@ -14369,6 +14969,7 @@ impl EscrowContract {
         env.storage()
             .instance()
             .set(&DataKey::Dispute(DisputeKey::EscrowAnalytics), &analytics);
+        EscrowContract::update_token_analytics(env, &entry.token, |a| a.volume += entry.amount);
 
         // Update per-address analytics
         EscrowContract::update_customer_analytics(env, &entry.customer, |a| {
@@ -14520,6 +15121,49 @@ impl EscrowContract {
     pub fn expire_escrow(env: Env, keeper: Address, escrow_id: u64) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         Self::require_not_paused(&env, "expire_escrow")?;
+        let escrow = Self::check_expirable(&env, escrow_id)?;
+        Self::execute_expiry(&env, &keeper, escrow_id, escrow)
+    }
+
+    /// Expires every eligible escrow in `escrow_ids` and skips the rest.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `keeper` - Address of the keeper calling this function (will receive rewards).
+    /// * `escrow_ids` - Escrows to expire; length must not exceed the configured batch limit.
+    ///
+    /// # Returns
+    /// The ids that were expired, in input order.
+    ///
+    /// Ineligible ids (see `expire_escrow`) are skipped and do not fail the batch.
+    ///
+    /// # Errors
+    /// - `EscrowError::BatchTooLarge` if `escrow_ids` exceeds the batch limit.
+    /// - `BasicError::ContractPaused` if the contract is paused.
+    pub fn expire_escrows_batch(
+        env: Env,
+        keeper: Address,
+        escrow_ids: Vec<u64>,
+    ) -> Result<Vec<u64>, Error> {
+        Self::bump_instance_ttl(&env);
+        Self::require_not_paused(&env, "expire_escrows_batch")?;
+        if escrow_ids.len() > Self::get_batch_limit(env.clone()) {
+            return Err(Error::Escrow(EscrowError::BatchTooLarge));
+        }
+
+        let mut expired = Vec::new(&env);
+        for escrow_id in escrow_ids.iter() {
+            // Eligibility is checked before any state is written, so skipping is side-effect free.
+            if let Ok(escrow) = Self::check_expirable(&env, escrow_id) {
+                Self::execute_expiry(&env, &keeper, escrow_id, escrow)?;
+                expired.push_back(escrow_id);
+            }
+        }
+        Ok(expired)
+    }
+
+    /// Returns the escrow if it can be expired now, otherwise the reason it cannot.
+    fn check_expirable(env: &Env, escrow_id: u64) -> Result<Escrow, Error> {
         if !env
             .storage()
             .instance()
@@ -14527,7 +15171,7 @@ impl EscrowContract {
         {
             return Err(Error::Escrow(EscrowError::NotFound));
         }
-        let mut escrow = Self::get_escrow(&env, escrow_id);
+        let escrow = Self::get_escrow(env, escrow_id);
 
         match escrow.status {
             EscrowStatus::Released | EscrowStatus::Resolved | EscrowStatus::Cancelled => {
@@ -14540,8 +15184,18 @@ impl EscrowContract {
         if escrow.expiry_timestamp == 0 || env.ledger().timestamp() < escrow.expiry_timestamp {
             return Err(Error::Escrow(EscrowError::EscrowNotExpired));
         }
+        Ok(escrow)
+    }
 
+    /// Cancels an escrow already validated by `check_expirable` and refunds it.
+    fn execute_expiry(
+        env: &Env,
+        keeper: &Address,
+        escrow_id: u64,
+        mut escrow: Escrow,
+    ) -> Result<(), Error> {
         escrow.status = EscrowStatus::Cancelled;
+        Self::record_escrow_closed(&env, escrow_id);
         env.storage()
             .instance()
             .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &escrow);
@@ -14791,6 +15445,7 @@ impl EscrowContract {
             description,
             created_at: env.ledger().timestamp(),
             active: true,
+            version: 1,
         };
 
         env.storage().instance().set(
@@ -14926,6 +15581,7 @@ impl EscrowContract {
             created_count: 0,
             next_due_at,
             active: true,
+            paused_at: None,
         };
 
         env.storage().instance().set(
@@ -14985,6 +15641,9 @@ impl EscrowContract {
 
         if !schedule.active {
             return Err(Error::Escrow(EscrowError::RecurringScheduleInactive));
+        }
+        if schedule.paused_at.is_some() {
+            return Err(Error::Escrow(EscrowError::RecurringSchedulePaused));
         }
         if schedule.created_count >= schedule.total_count {
             return Err(Error::Escrow(EscrowError::RecurringScheduleComplete));
@@ -15082,6 +15741,121 @@ impl EscrowContract {
         Ok(())
     }
 
+    /// Pauses a recurring escrow schedule (#985).
+    ///
+    /// While paused, `trigger_next_recurring_escrow` is rejected. The schedule
+    /// can be resumed with `resume_recurring_escrow_schedule`.
+    ///
+    /// # Arguments
+    /// * `customer` - Must match the schedule's customer and authorize.
+    /// * `schedule_id` - The schedule to pause.
+    ///
+    /// # Errors
+    /// Returns `RecurringScheduleNotFound` if the schedule does not exist.
+    /// Returns `Unauthorized` if `customer` does not match the schedule's customer.
+    /// Returns `RecurringScheduleInactive` if the schedule was cancelled.
+    /// Returns `RecurringSchedulePaused` if the schedule is already paused.
+    ///
+    /// # Events
+    /// Emits `RecurringEscrowSchedulePaused`.
+    pub fn pause_recurring_escrow_schedule(
+        env: Env,
+        customer: Address,
+        schedule_id: u64,
+    ) -> Result<(), Error> {
+        customer.require_auth();
+
+        let mut schedule: RecurringEscrowSchedule = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::RecurringSchedule(schedule_id)))
+            .ok_or(Error::Escrow(EscrowError::RecurringScheduleNotFound))?;
+
+        if schedule.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if !schedule.active {
+            return Err(Error::Escrow(EscrowError::RecurringScheduleInactive));
+        }
+        if schedule.paused_at.is_some() {
+            return Err(Error::Escrow(EscrowError::RecurringSchedulePaused));
+        }
+
+        let paused_at = env.ledger().timestamp();
+        schedule.paused_at = Some(paused_at);
+        env.storage().instance().set(
+            &DataKey::Escrow(EscrowKey::RecurringSchedule(schedule_id)),
+            &schedule,
+        );
+
+        RecurringEscrowSchedulePaused {
+            schedule_id,
+            paused_at,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Resumes a paused recurring escrow schedule (#985).
+    ///
+    /// `next_due_at` is moved forward by the time the schedule spent paused, so
+    /// the pause does not make the next escrow due sooner or later than the
+    /// remaining interval allowed.
+    ///
+    /// # Arguments
+    /// * `customer` - Must match the schedule's customer and authorize.
+    /// * `schedule_id` - The schedule to resume.
+    ///
+    /// # Errors
+    /// Returns `RecurringScheduleNotFound` if the schedule does not exist.
+    /// Returns `Unauthorized` if `customer` does not match the schedule's customer.
+    /// Returns `RecurringScheduleInactive` if the schedule was cancelled.
+    /// Returns `RecurringScheduleNotPaused` if the schedule is not paused.
+    ///
+    /// # Events
+    /// Emits `RecurringEscrowScheduleResumed`.
+    pub fn resume_recurring_escrow_schedule(
+        env: Env,
+        customer: Address,
+        schedule_id: u64,
+    ) -> Result<(), Error> {
+        customer.require_auth();
+
+        let mut schedule: RecurringEscrowSchedule = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::RecurringSchedule(schedule_id)))
+            .ok_or(Error::Escrow(EscrowError::RecurringScheduleNotFound))?;
+
+        if schedule.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if !schedule.active {
+            return Err(Error::Escrow(EscrowError::RecurringScheduleInactive));
+        }
+        let paused_at = schedule
+            .paused_at
+            .ok_or(Error::Escrow(EscrowError::RecurringScheduleNotPaused))?;
+
+        let paused_duration = env.ledger().timestamp().saturating_sub(paused_at);
+        schedule.next_due_at += paused_duration;
+        schedule.paused_at = None;
+        env.storage().instance().set(
+            &DataKey::Escrow(EscrowKey::RecurringSchedule(schedule_id)),
+            &schedule,
+        );
+
+        RecurringEscrowScheduleResumed {
+            schedule_id,
+            paused_duration,
+            next_due_at: schedule.next_due_at,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
     /// Returns a recurring escrow schedule by id (#787).
     pub fn get_recurring_escrow_schedule(
         env: Env,
@@ -15133,6 +15907,7 @@ impl EscrowContract {
                 id,
                 false,
                 request.override_recipient.clone(),
+                0,
             ) {
                 Ok(_) => succeeded.push_back(id),
                 Err(e) => {
@@ -15183,6 +15958,77 @@ impl EscrowContract {
         Ok(())
     }
 
+    /// Updates the amount, release delay and description of a template (#986).
+    ///
+    /// Escrows already created from the template keep the values they were
+    /// created with. Recurring schedules read the template on every trigger, so
+    /// they use the new values from their next trigger onwards.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `owner` - The template owner. Must authorize.
+    /// * `template_id` - The template to update.
+    /// * `amount` - New amount per escrow. Must be positive.
+    /// * `release_delay_seconds` - New release delay for escrows created from now on.
+    /// * `description` - New description.
+    ///
+    /// # Returns
+    /// Results in `Ok(())` on success or `Err(Error)` on failure.
+    ///
+    /// # Errors
+    /// Returns `TemplateNotFound` if the template does not exist, `Unauthorized`
+    /// if `owner` is not the template owner, `TemplateInactive` if the template was
+    /// deactivated, and `InvalidTemplateParams` if `amount` is not positive.
+    ///
+    /// # Events
+    /// Emits `TemplateUpdated`.
+    pub fn update_template(
+        env: Env,
+        owner: Address,
+        template_id: u64,
+        amount: i128,
+        release_delay_seconds: u64,
+        description: String,
+    ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
+        owner.require_auth();
+        Self::require_not_paused(&env, "update_template")?;
+
+        let mut template: EscrowTemplate = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow(EscrowKey::Template(template_id)))
+            .ok_or(Error::Escrow(EscrowError::TemplateNotFound))?;
+
+        if template.owner != owner {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if !template.active {
+            return Err(Error::Escrow(EscrowError::TemplateInactive));
+        }
+        if amount <= 0 {
+            return Err(Error::Escrow(EscrowError::InvalidTemplateParams));
+        }
+
+        template.amount = amount;
+        template.release_delay_seconds = release_delay_seconds;
+        template.description = description;
+        template.version = template.version.saturating_add(1);
+        env.storage().instance().set(
+            &DataKey::Escrow(EscrowKey::Template(template_id)),
+            &template,
+        );
+
+        TemplateUpdated {
+            template_id,
+            owner,
+            version: template.version,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
     /// Returns template.
     ///
     /// # Arguments
@@ -15202,6 +16048,21 @@ impl EscrowContract {
     }
 
     // ── ANALYTICS HELPERS ─────────────────────────────────────────────────
+
+    /// Issue #992: applies `update_fn` to the per-token counters for `token`.
+    fn update_token_analytics<F>(env: &Env, token: &Address, update_fn: F)
+    where
+        F: Fn(&mut TokenEscrowAnalytics),
+    {
+        let key = DataKey::EscrowExt(EscrowExtKey::TokenAnalytics(token.clone()));
+        let mut analytics: TokenEscrowAnalytics = env
+            .storage()
+            .instance()
+            .get(&key)
+            .unwrap_or_default();
+        update_fn(&mut analytics);
+        env.storage().instance().set(&key, &analytics);
+    }
 
     fn update_customer_analytics<F>(env: &Env, customer: &Address, update_fn: F)
     where
@@ -15624,6 +16485,7 @@ impl EscrowContract {
         Self::require_not_paused(&env, "release_sub_account")?;
 
         let escrow = EscrowContract::get_escrow(&env, escrow_id);
+        Self::require_large_escrow_cosigned(&env, escrow_id, &escrow)?;
 
         let mut sub: EscrowSubAccount = env
             .storage()
@@ -16370,6 +17232,7 @@ impl EscrowContract {
 
         let old_status = escrow.status.clone();
         escrow.status = EscrowStatus::Resolved;
+        Self::record_escrow_closed(&env, escrow_id);
 
         env.storage()
             .instance()
@@ -16524,6 +17387,7 @@ impl EscrowContract {
             let mut updated = escrow.clone();
             let old_status = updated.status.clone();
             updated.status = EscrowStatus::Cancelled;
+            Self::record_escrow_closed(&env, escrow_id);
             env.storage()
                 .instance()
                 .set(&DataKey::Escrow(EscrowKey::Data(escrow_id)), &updated);
@@ -17038,6 +17902,7 @@ impl EscrowContract {
                     return Err(Error::Escrow(EscrowError::ReleaseOnHoldPeriod));
                 }
                 escrow.status = EscrowStatus::Resolved;
+                Self::record_escrow_closed(&env, escrow_id);
             }
             EscrowStatus::Disputed => {
                 return Err(Error::Escrow(EscrowError::InvalidStatus));
@@ -17058,6 +17923,9 @@ impl EscrowContract {
 
         let refund_amount = escrow.amount.saturating_sub(escrow.released_amount);
         EscrowContract::transfer_if_token_contract(&env, &escrow.token, &recipient, refund_amount)?;
+        EscrowContract::update_token_analytics(&env, &escrow.token, |a| {
+            a.refunded += refund_amount
+        });
 
         EscrowResolved {
             escrow_id,
@@ -17433,6 +18301,8 @@ mod verification_test;
 //
 // #[cfg(test)]
 // mod beneficiary_transfer_test;
+mod merchant_assignment_test;
+mod large_escrow_cosign_test;
 //
 // #[cfg(test)]
 // mod multi_party_dispute_test;
@@ -17494,17 +18364,16 @@ mod feat_687_688_689_690_test;
 mod insurance_watchdog_test;
 
 #[cfg(test)]
+mod insurance_fee_share_test;
+
+#[cfg(test)]
 mod oracle_conditional_test;
 
 #[cfg(test)]
 mod clawback_test;
 
 #[cfg(test)]
-mod fee_rebate_test;
+mod tip_release_test;
 
-// Issue #988: merchant escrow payout address
-mod payout_address_test;
-
-// Issue #987: merchant-scoped escrow hooks
 #[cfg(test)]
-mod merchant_hook_scope_test;
+mod token_analytics_test;

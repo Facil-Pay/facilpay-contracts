@@ -50,9 +50,9 @@ fn test_payment_link_stats_track_total_and_unique_payers() {
     assert_eq!(empty.usage_count, 0);
 
     env.ledger().set_timestamp(500);
-    client.use_payment_link(&alice, &link_id);
-    client.use_payment_link(&alice, &link_id);
-    client.use_payment_link(&bob, &link_id);
+    client.use_payment_link(&alice, &link_id, &token);
+    client.use_payment_link(&alice, &link_id, &token);
+    client.use_payment_link(&bob, &link_id, &token);
 
     let stats = client.get_payment_link_stats(&link_id);
     assert_eq!(stats.usage_count, 3);
@@ -79,8 +79,8 @@ fn test_payment_link_stats_unchanged_on_failed_use() {
         &String::from_str(&env, ""),
         &String::from_str(&env, ""),
     );
-    client.use_payment_link(&alice, &link_id);
-    assert!(client.try_use_payment_link(&alice, &link_id).is_err());
+    client.use_payment_link(&alice, &link_id, &token);
+    assert!(client.try_use_payment_link(&alice, &link_id, &token).is_err());
     let stats = client.get_payment_link_stats(&link_id);
     assert_eq!(stats.usage_count, 1);
     assert_eq!(stats.total_collected, 100);
