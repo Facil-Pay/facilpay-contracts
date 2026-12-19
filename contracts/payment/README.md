@@ -15,6 +15,7 @@ The payment contract is the core of the FacilPay platform. It handles the full l
 - **Payment channels** — off-chain micro-payments settled on-chain in a single transaction
 - **Split payments** — distribute a payment to multiple recipients by share percentage
 - **Payment forwarding** — automatically forward a portion of a payment to a third address
+- **Referral commissions** — pay a referrer a share of the merchant's proceeds for customers they bring in
 - **Batch payments** — create or complete many payments in one call
 - **Multi-sig governance** — require multiple admin approvals for large or sensitive actions
 - **Fee management** — tiered fees, fee waivers, rebate programmes, and platform fee sweeping
@@ -42,7 +43,7 @@ Instance storage is a single ledger entry that is loaded in full on every call a
 
 | Tier | Keys |
 | --- | --- |
-| Instance | All `ConfigKey` values (admin, multi-sig config, fee config, pause state, allowed tokens, schema version, …); global counters (`PaymentKey::Counter`, `RequestCounter`, `NotificationHookCounter`, `LargePaymentCounter`, `AccumulatedFees`, `SubscriptionKey::Counter` / `MeteredCounter` / `GroupCounter`, `FeatureKey::PaymentChannelCounter` / `SweepCounter`, `StateDataKey::PauseHistoryCount` / `ScheduledPaymentCounter`); platform `PaymentAnalytics`; `SweepRecipient`; per-currency `ConversionRate` / `OracleRateConfig`; per-level `VerificationTierLimit`; per-event-type `HooksByEventCount` |
+| Instance | All `ConfigKey` values (admin, multi-sig config, fee config, pause state, allowed tokens, schema version, …); global counters (`PaymentKey::Counter`, `RequestCounter`, `NotificationHookCounter`, `LargePaymentCounter`, `AccumulatedFees`, `SubscriptionKey::Counter` / `MeteredCounter` / `GroupCounter`, `FeatureKey::PaymentChannelCounter` / `SweepCounter`, `StateDataKey::PauseHistoryCount` / `ScheduledPaymentCounter` / `PaymentSeriesCounter`); platform `PaymentAnalytics`; `SweepRecipient`; per-currency `ConversionRate` / `OracleRateConfig`; per-level `VerificationTierLimit`; per-event-type `HooksByEventCount` |
 | Persistent | Every other key: payment, subscription, request, channel, split, proposal and schedule records; all per-customer and per-merchant data and indexes; tags, invoices and `InvoiceCounter` |
 
 `DataKey::is_instance()` in [src/lib.rs](src/lib.rs) is the single source of truth. All contract code goes through the `env.store()` accessor, which routes each key to its tier, so call sites never name the storage type.
@@ -103,18 +104,26 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 | Function | Parameters | Returns | Must authorize |
 | --- | --- | --- | --- |
 | `create_payment_request` | `merchant: Address`, `amount: i128`, `token: Address`, `currency: Currency`, `expires_at: u64`, `metadata: String`, `customer: Option<Address>` | `Result<u64, Error>` — the new `request_id` | `merchant` |
+| `create_payment_requests_batch` | `merchant: Address`, `requests: Vec<PaymentRequestInput>` | `Result<Vec<u64>, Error>` — the new `request_id`s, in the order of `requests` | `merchant` |
 | `pay_payment_request` | `customer: Address`, `request_id: u64` | `Result<u64, Error>` — the created `payment_id` | `customer` |
 | `cancel_payment_request` | `merchant: Address`, `request_id: u64` | `Result<(), Error>` | `merchant` (must be the request's merchant) |
 | `get_payment_request` | `request_id: u64` | `Result<PaymentRequest, Error>` | — |
 | `set_max_open_requests` | `admin: Address`, `max_open_requests: u32` | `Result<(), Error>` | `admin` (must be the contract admin) |
 | `get_max_open_requests` | — | `u32` — the cap, `0` when none is set | — |
 | `get_open_request_count` | `merchant: Address`, `customer: Address` | `u32` — open requests `merchant` has issued to `customer` | — |
+| `announce_expiring_requests` | `within_seconds: u64`, `limit: u32` | `Result<(), Error>` — emits `PaymentRequestExpiringSoon` (Issue #974) | — (keeper-callable) |
 
 - **Creating.** `amount` must be `> 0`; the token, currency and metadata are validated exactly as in `create_payment`. `expires_at` is an absolute ledger timestamp after which the request can no longer be paid; `0` means it never expires. Pass `customer: Some(address)` to restrict the request to one payer, or `None` to let anyone pay it. Request ids start at `1`.
+- **Batch creating (Issue #970).** `create_payment_requests_batch(merchant, requests)` issues 1 to 50 requests in one transaction. Each `PaymentRequestInput` has the fields `amount`, `token`, `currency`, `expires_at`, `metadata` and `customer`, validated exactly as in `create_payment_request`. The batch is atomic: every entry and the open request cap are checked before anything is stored, so one invalid entry rejects the whole batch. The cap is enforced per customer across the batch, so entries count against each other. Batch creation honours the `create_payment_request` function pause.
 - **Paying.** The request must be `Open`, not expired (`now < expires_at`), and — if restricted — paid by the named customer. The contract then runs the same logic as `create_payment(customer, merchant, amount, token, currency, 0, metadata)`: all `create_payment` checks (token allowlist, flagged addresses, rate and spend limits, merchant pause) apply, and the merchant's default payment expiry is used. As with `create_payment`, no tokens move at this point; the customer's approved allowance is drawn when the payment is completed. The request becomes `Paid` and records the `payment_id`, so it can be paid exactly once.
 - **Cancelling.** Only the issuing merchant can cancel, and only while the request is `Open` (an expired but unpaid request can still be cancelled).
 - **Open request cap (Issue #903).** The admin can cap how many open requests a merchant may have outstanding for one customer with `set_max_open_requests(admin, n)`; `0` (the default) means no cap. A request counts as open while it is unpaid, uncancelled and unexpired, so paying it, cancelling it, or letting it pass `expires_at` frees its slot. Only requests restricted to a customer (`customer: Some(address)`) are counted; open requests (`customer: None`) are not. Once the merchant has `n` open requests for the customer, `create_payment_request` fails with `OpenRequestLimitReached`. Lowering the cap does not affect requests that already exist; it only blocks new ones until the count drops below the cap.
 - **Pausing.** `create_payment_request` honours the `create_payment_request` function pause; `pay_payment_request` honours both the `pay_payment_request` and `create_payment` function pauses.
+- **Expiry warnings (Issue #974).** `announce_expiring_requests(within_seconds, limit)` lets an off-chain keeper warn customers before a request lapses. It emits `PaymentRequestExpiringSoon { request_id, merchant, customer, expires_at }` for each `Open` request whose `expires_at` falls within `(now, now + within_seconds]`. Requests with no expiry, already expired, not `Open`, or expiring after the window are skipped and not marked.
+  - Each request is announced at most once; a per-request flag records it.
+  - Bounded iteration: each call inspects at most `limit` request ids, starting after an on-chain cursor. When the cursor reaches the last request id it wraps to the start. Call it repeatedly (for example, on every keeper tick) to cover all requests. A request is only checked when the cursor passes its id, so a request created after the cursor has passed it is checked on the next wrap.
+  - `limit` must be `> 0`. `within_seconds` saturates at `u64::MAX`.
+  - Not pausable, matching `announce_upcoming_renewals`.
 
 `PaymentRequest` fields: `id`, `merchant`, `customer: Option<Address>`, `amount`, `token`, `currency`, `expires_at`, `metadata`, `status` (`PaymentRequestStatus::Open | Paid | Cancelled`), `created_at`, `payment_id: Option<u64>`.
 
@@ -124,7 +133,8 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 | `BasicError::MetadataTooLarge` | `101` | `create_payment_request`: metadata exceeds 512 bytes |
 | `BasicError::InvalidCurrency` | `103` | `create_payment_request`: unsupported currency |
 | `BasicError::ContractPaused` / `FunctionPaused` | `116` / `117` | The contract or the relevant function is paused |
-| `BasicError::InvalidAmount` | `121` | `create_payment_request`: `amount <= 0` |
+| `BasicError::InvalidAmount` | `121` | `create_payment_request`, `create_payment_requests_batch`: `amount <= 0` |
+| `BasicError::InvalidBatchSize` | `104` | `create_payment_requests_batch`: the batch is empty or has more than 50 entries |
 | `PaymentError::TokenNotAllowed` | `224` | The token is not on the allowlist |
 | `PaymentError::RequestNotFound` | `235` | No request with this id |
 | `PaymentError::RequestAlreadyPaid` | `236` | `pay_payment_request` / `cancel_payment_request`: the request was already paid |
@@ -132,11 +142,11 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 | `PaymentError::RequestExpired` | `238` | `create_payment_request`: `expires_at` is non-zero and not in the future. `pay_payment_request`: the request has expired |
 | `PaymentError::RequestCustomerMismatch` | `239` | `pay_payment_request`: the request is restricted to a different customer |
 | `SubscriptionError::MerchantPaused` | `317` | The merchant is paused |
-| `FeatureExtError::OpenRequestLimitReached` | `550` | `create_payment_request`: the merchant already has `get_max_open_requests()` open requests for this customer |
+| `FeatureExtError::OpenRequestLimitReached` | `550` | `create_payment_request`, `create_payment_requests_batch`: the merchant already has `get_max_open_requests()` open requests for this customer (counting earlier entries in the same batch) |
 
 `pay_payment_request` can also return any error `create_payment` returns (for example `AddressFlagged`, `RateLimitExceeded`, `SpendLimitExceeded`).
 
-Emits `PaymentRequestCreated`, `PaymentRequestPaid` (after the payment's own `PaymentCreated`), `PaymentRequestCancelled`, and `MaxOpenRequestsSet` (`max_open_requests`, `set_by`) from `set_max_open_requests`.
+Emits `PaymentRequestCreated` (once per request, including each request from `create_payment_requests_batch`), `PaymentRequestPaid` (after the payment's own `PaymentCreated`), `PaymentRequestCancelled`, and `MaxOpenRequestsSet` (`max_open_requests`, `set_by`) from `set_max_open_requests`.
 
 ### Payment Links
 
@@ -145,12 +155,15 @@ A payment link is a reusable, fixed-price checkout that a merchant shares once a
 | Function | Parameters | Returns | Must authorize |
 | --- | --- | --- | --- |
 | `create_payment_link` | `merchant: Address`, `amount: i128`, `token: Address`, `currency: Currency`, `usage_cap: u32`, `expiry_seconds: u64`, `metadata: String`, `description: String` | `Result<u64, Error>` — the new `link_id` | `merchant` |
-| `use_payment_link` | `customer: Address`, `link_id: u64` | `Result<u64, Error>` — the created `payment_id` | `customer` |
+| `create_multi_token_payment_link` | `merchant: Address`, `tokens: Vec<(Address, i128)>`, `currency: Currency`, `usage_cap: u32`, `expiry_seconds: u64`, `metadata: String`, `description: String` | `Result<u64, Error>` — the new `link_id` | `merchant` |
+| `use_payment_link` | `customer: Address`, `link_id: u64`, `token: Address` | `Result<u64, Error>` — the created `payment_id` | `customer` |
 | `deactivate_payment_link` | `merchant: Address`, `link_id: u64` | `Result<(), Error>` | `merchant` (must be the link's merchant) |
 | `reactivate_payment_link` | `merchant: Address`, `link_id: u64` | `Result<(), Error>` | `merchant` (must be the link's merchant) |
 | `get_payment_link` | `link_id: u64` | `Result<PaymentLink, Error>` | — |
+| `get_payment_link_tokens` | `link_id: u64` | `Result<Vec<(Address, i128)>, Error>` — the accepted `(token, amount)` pairs | — |
+| `get_payment_link_token_stats` | `link_id: u64`, `token: Address` | `Result<PaymentLinkStats, Error>` — stats for that token | — |
 
-`PaymentLink` fields: `id`, `merchant`, `amount`, `token`, `currency`, `usage_cap`, `usage_count`, `expires_at`, `metadata`, `description`, `status` (`PaymentLinkStatus::Active | Inactive | Expired`), `created_at`, `last_used_at: Option<u64>`.
+`PaymentLink` fields: `id`, `merchant`, `amount`, `token`, `currency`, `usage_cap`, `usage_count`, `expires_at`, `metadata`, `description`, `status` (`PaymentLinkStatus::Active | Inactive | Expired`), `created_at`, `last_used_at: Option<u64>`. For a multi-token link, `amount` and `token` hold the first accepted pair; use `get_payment_link_tokens` for the full list.
 
 - **Creating.** `amount` must be `> 0`. `usage_cap` is the maximum number of uses; `0` means unlimited. `expiry_seconds` is relative to the ledger time of the call: the link stores `expires_at = now + expiry_seconds`, and `expiry_seconds = 0` means the link never expires (`expires_at = 0`). Link ids start at `1`. A new link is `Active`.
 - **Lifecycle.**
@@ -158,7 +171,8 @@ A payment link is a reusable, fixed-price checkout that a merchant shares once a
   - `Inactive` — the merchant called `deactivate_payment_link`. Uses fail with `PaymentLinkInactive`. The merchant can call `reactivate_payment_link` to make it `Active` again, as long as it has not expired.
   - `Expired` — ledger time has reached `expires_at`. Uses fail with `PaymentLinkExpired` and the link can't be reactivated. Expiry is checked against `expires_at` on every call. A failed call rolls back its writes, so the stored `status` can still read `Active` after expiry; check `expires_at` to tell whether a link has expired.
 - **Usage cap.** Each successful use increments `usage_count` and sets `last_used_at`. Once `usage_count` reaches a non-zero `usage_cap`, further uses fail with `PaymentLinkUsageCapReached`. Reactivating a link does not reset `usage_count`.
-- **Using.** `use_payment_link` checks, in order: status is `Active`, the link has not expired, and the usage cap is not reached. It then calls `create_payment(customer, merchant, amount, token, currency, 0, metadata)` with the link's terms, so all `create_payment` checks apply (token allowlist, currency, flagged addresses, rate and spend limits, registered merchant, merchant pause). The payment gets the merchant's default payment expiry. As with `create_payment`, no tokens move at this point; the customer's approved allowance is drawn when the payment is completed. Every use creates a separate payment.
+- **Multiple tokens.** `create_multi_token_payment_link` creates a link that accepts a choice of tokens, each with its own amount. `tokens` must have 1 to `MAX_PAYMENT_LINK_TOKENS` (10) entries, no token may appear twice, every amount must be `> 0`, and every token must be on the allowed-token list. Usage cap and expiry are shared by all tokens. The payer picks the token with the `token` argument of `use_payment_link`; the amount charged is that token's amount. A single-token link accepts only its own token.
+- **Using.** `use_payment_link` checks, in order: status is `Active`, the link has not expired, the usage cap is not reached, and the link accepts `token`. It then calls `create_payment(customer, merchant, amount, token, currency, 0, metadata)` with the link's terms, so all `create_payment` checks apply (token allowlist, currency, flagged addresses, rate and spend limits, registered merchant, merchant pause). The payment gets the merchant's default payment expiry. As with `create_payment`, no tokens move at this point; the customer's approved allowance is drawn when the payment is completed. Every use creates a separate payment.
 - **Pausing.** `create_payment_link` honours the `create_payment_link` function pause. `use_payment_link` honours both the `use_payment_link` and `create_payment` function pauses.
 
 | Error | Code | When |
@@ -170,13 +184,19 @@ A payment link is a reusable, fixed-price checkout that a merchant shares once a
 | `PaymentError::PaymentLinkInactive` | `247` | `use_payment_link`: the link is not `Active` |
 | `PaymentError::PaymentLinkExpired` | `248` | `use_payment_link` / `reactivate_payment_link`: ledger time has reached `expires_at` |
 | `PaymentError::PaymentLinkUsageCapReached` | `249` | `use_payment_link`: `usage_count` has reached `usage_cap` |
+| `PaymentLinkError::TokenNotAccepted` | `553` | `use_payment_link` / `get_payment_link_token_stats`: the link does not accept `token` |
+| `PaymentLinkError::InvalidPaymentLinkTokens` | `554` | `create_multi_token_payment_link`: `tokens` is empty, has more than 10 entries, or repeats a token |
+| `PaymentLinkError::MultiTokenStatsRequired` | `555` | `get_payment_link_stats`: the link is multi-token; use `get_payment_link_token_stats` |
+| `PaymentError::TokenNotAllowed` | `224` | `create_multi_token_payment_link`: a token is not on the allowed-token list |
 
 `use_payment_link` can also return any error `create_payment` returns (for example `TokenNotAllowed`, `AddressFlagged`, `RateLimitExceeded`, `SpendLimitExceeded`, `MerchantPaused`).
 
 | Event | Payload Fields | Fires When |
 | --- | --- | --- |
 | `PaymentLinkCreated` | `link_id`, `merchant`, `amount`, `usage_cap` | `create_payment_link()` creates a link |
-| `PaymentLinkUsed` | `link_id`, `payment_id`, `customer`, `usage_count` | `use_payment_link()` creates a payment (after the payment's own `PaymentCreated`) |
+| `MultiTokenPaymentLinkCreated` | `link_id`, `merchant`, `token_count`, `usage_cap` | `create_multi_token_payment_link()` creates a link (in place of `PaymentLinkCreated`) |
+| `PaymentLinkUsed` | `link_id`, `payment_id`, `customer`, `usage_count` | `use_payment_link()` creates a payment on a single-token link (after the payment's own `PaymentCreated`) |
+| `PaymentLinkTokenUsed` | `link_id`, `token`, `payment_id`, `customer`, `usage_count`, `total_collected`, `unique_payers` | `use_payment_link()` creates a payment on a multi-token link (in place of `PaymentLinkUsed`). `total_collected` and `unique_payers` are for `token`; `usage_count` is link-wide |
 | `PaymentLinkDeactivated` | `link_id`, `merchant` | `deactivate_payment_link()` |
 | `PaymentLinkReactivated` | `link_id`, `merchant` | `reactivate_payment_link()` |
 
@@ -198,7 +218,8 @@ stellar contract invoke --id $CONTRACT_ID --source $MERCHANT_KEY \
 stellar contract invoke --id $CONTRACT_ID --source $CUSTOMER_KEY \
   -- use_payment_link \
   --customer $CUSTOMER_ADDRESS \
-  --link_id 1
+  --link_id 1 \
+  --token $USDC_TOKEN_ADDRESS
 # → Returns payment_id
 ```
 
@@ -368,6 +389,44 @@ for their own books, so the contract keeps a settlement bucket per `(merchant, d
 | `cancel_scheduled_payment(caller, payment_id)`                      | Customer or admin cancels a scheduled payment and reclaims the escrowed tokens.        |
 | `get_scheduled_payment(payment_id)`                                 | Retrieve the `ScheduledPayment` record.                                                |
 
+#### Scheduled Payment Series (Issue #969)
+
+A fixed run of future payments, such as six monthly rent payments, is set up in one call instead of one `schedule_payment` per payment.
+
+| Function | Description |
+| --- | --- |
+| `schedule_payment_series(customer, merchant, token, amount, first_at, interval, count)` | Customer (must authorize) escrows `amount * count` tokens and schedules `count` payments. Returns the `series_id`. |
+| `cancel_payment_series(caller, series_id)` | Customer or admin (must authorize) cancels every payment in the series that has not executed and refunds their escrow. |
+| `get_payment_series(series_id)` | Retrieve the `PaymentSeries` record. |
+
+| Parameter | Type | Rule |
+| --- | --- | --- |
+| `amount` | `i128` | `> 0`, per payment |
+| `first_at` | `u64` | Ledger timestamp of the first payment; must be in the future |
+| `interval` | `u64` | Seconds between payments; `> 0` |
+| `count` | `u32` | `1..=MAX_SERIES_COUNT` (24) |
+
+How it works:
+
+- **Payment IDs.** The payments take consecutive IDs starting at the record's `first_payment_id`. Each one is a normal `ScheduledPayment` (`get_scheduled_payment`), with `series_id` set to the series. A standalone `schedule_payment` has `series_id = None`.
+- **Execution.** Each payment is executed on its own with `execute_scheduled_payment` once due.
+- **Cancellation.** `cancel_payment_series` marks every payment that is neither executed nor cancelled as cancelled and refunds the total in one transfer. Payments already executed or cancelled individually are left alone. Cancelling a series twice fails.
+
+Example: `schedule_payment_series(customer, merchant, token, 100, t, 2_592_000, 6)` escrows `600` now and schedules six payments of `100`, roughly 30 days apart, starting at `t`.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::InvalidAmount` | `121` | `amount` is not positive |
+| `BasicError::InvalidInterval` | `124` | `interval` is `0` |
+| `BasicError::Unauthorized` | `100` | Cancelling by someone other than the customer or admin |
+| `PaymentError::InvalidScheduleTime` | `223` | `first_at` is not in the future |
+| `PaymentError::BillingOverflow` | `221` | `amount * count` or the last payment time overflows |
+| `FeatureExtError::InvalidSeriesCount` | `553` | `count` is `0` or above `MAX_SERIES_COUNT` |
+| `FeatureExtError::SeriesNotFound` | `554` | No series with this ID |
+| `FeatureExtError::SeriesAlreadyCancelled` | `555` | The series was already cancelled |
+
+Emits `PaymentCreated` for each scheduled payment, then `PaymentSeriesScheduled { series_id, customer, merchant, amount, count, first_payment_id }`. `cancel_payment_series` emits `PaymentSeriesCancelled { series_id, cancelled_count, refunded_amount }`.
+
 ### Installment (Partial) Payments
 
 | Function                                                 | Description                                                                             |
@@ -403,11 +462,12 @@ Merchants can optionally attach a **schedule** to a `Pending` payment, specifyin
 
 ### Payment Link Revenue Stats (Issue #904)
 
-`use_payment_link(customer, link_id)` now records revenue stats for the link in the same call that creates the payment, so stats and payments cannot drift apart: if the payment fails, nothing is recorded.
+`use_payment_link(customer, link_id, token)` now records revenue stats for the link in the same call that creates the payment, so stats and payments cannot drift apart: if the payment fails, nothing is recorded.
 
 | Function | Description |
 | --- | --- |
-| `get_payment_link_stats(link_id)` | Returns `PaymentLinkStats { link_id, usage_count, total_collected, unique_payers, last_used_at }`. |
+| `get_payment_link_stats(link_id)` | Returns `PaymentLinkStats { link_id, usage_count, total_collected, unique_payers, last_used_at }`. Fails with `MultiTokenStatsRequired` on a multi-token link. |
+| `get_payment_link_token_stats(link_id, token)` | Returns the same `PaymentLinkStats` for one accepted token of any link. Works on multi-token links, where stats are kept per token (Issue #966). |
 
 | Parameter | Type | Rule |
 | --- | --- | --- |
@@ -422,6 +482,8 @@ Merchants can optionally attach a **schedule** to a `Pending` payment, specifyin
 | `PaymentError::PaymentLinkNotFound` | `246` | No link with this ID |
 
 The `PaymentLinkUsed` event now also carries the running totals: `PaymentLinkUsed { link_id, payment_id, customer, usage_count, total_collected, unique_payers }`.
+
+On a multi-token link (Issue #966), `total_collected` and `unique_payers` are kept per token, and the `PaymentLinkTokenUsed` event carries the token's running totals instead of `PaymentLinkUsed`.
 
 ### Escrowed Payments
 
@@ -563,6 +625,8 @@ The cross-contract verification flow is exercised by `test_cross_contract_escrow
 | `execute_recurring_payment(subscription_id)`                                                                                        | Execute the next billing cycle for an active subscription.                                                      |
 | `cancel_subscription(caller, subscription_id)`                                                                                      | Cancel a subscription. The cancellation is recorded as `CancellationReason::Unspecified`.                                                                  |
 | `cancel_subscription_with_reason(caller, subscription_id, reason_code)`                                                            | **(Issue #770)** Cancel a subscription and record *why* it was cancelled. The reason is counted per merchant and per reason.                                   |
+| `create_subscription_v2(customer, merchant, amount, token, currency, interval, duration, max_retries, metadata, opts)` | **(Issue #968)** Create a subscription with a minimum term commitment and early cancellation fee. `opts` is a `SubscriptionOptions`. See [Minimum Term Commitment](#minimum-term-commitment-issue-968). |
+| `get_early_cancellation_fee(subscription_id)` | **(Issue #968)** Read-only. The fee the customer would pay if they cancelled now; `0` when cancelling is free. |
 | `pause_subscription(admin, subscription_id)`                                                                                        | Pause a subscription, pausing the billing clock.                                                                |
 | `resume_subscription(admin, subscription_id, proration_enabled)`                                                                    | Resume a paused subscription, optionally prorating the next billing date.                                       |
 | `extend_trial(admin, subscription_id, extension_seconds)`                                                                           | Extend the trial period of a subscription.                                                                      |
@@ -575,7 +639,10 @@ The cross-contract verification flow is exercised by `test_cross_contract_escrow
 | `set_merchant_allowed_tokens(merchant, tokens)`                                                                                     | **(Issue #680)** Set the list of tokens a merchant accepts for subscriptions. Only the merchant may call this. |
 | `set_refund_unused_on_cancel(merchant, enabled)`                                                                                    | **(Issue #681)** Toggle prorated refunds on mid-cycle cancellation for a merchant. When `true`, cancelling a subscription returns the unused fraction of the current cycle to the customer. |
 | `update_subscription_quantity(customer, subscription_id, new_quantity)`                                                             | **(Issue #753)** Change the seat count; the billed amount becomes `unit_amount * new_quantity`. See [Seat-Based Subscriptions](#seat-based-subscriptions-issue-753). |
+| `schedule_quantity_change(customer, subscription_id, new_quantity)`                                                                | **(Issue #973)** Apply a seat count at the next successful renewal instead of now. See [Scheduled Seat Changes](#scheduled-seat-changes-issue-973). |
+| `cancel_scheduled_quantity_change(customer, subscription_id)`                                                                      | **(Issue #973)** Cancel the seat change waiting for the next renewal. |
 | `get_subscription_seats(subscription_id)` / `get_subscription_seat_credit(subscription_id)`                                         | **(Issue #753)** Seat count and per-seat price; unused proration credit from seat decreases. |
+| `grant_subscription_credit(merchant, subscription_id, amount, reason_code)` / `get_subscription_credit(subscription_id)` | **(Issue #975)** Merchant grants a service credit that reduces the next renewal charges until used up; read the remaining balance. See [Subscription Service Credits](#subscription-service-credits-issue-975). |
 | `get_subscriptions_due_before(timestamp, offset, limit)`                                                                            | **(Issue #775)** Paginated list of **active** subscriptions whose `next_payment_at <= timestamp`, read from a due-date index instead of scanning every subscription. See below. |
 
 **`get_subscriptions_due_before(env: Env, timestamp: u64, offset: u64, limit: u64) -> Vec<Subscription>`**
@@ -634,6 +701,28 @@ merchant and per reason.
 
 Emits `SubscriptionCancelledWithReason { subscription_id, cancelled_by, reason }` in addition to
 `SubscriptionCancelled`.
+
+#### Monthly Recurring Revenue (Issue #965)
+
+Merchants can read the recurring revenue their active subscriptions commit to, per token.
+
+| Function | Parameters | Returns | Must authorize |
+| --- | --- | --- | --- |
+| `get_merchant_mrr` | `merchant: Address`, `token: Address` | `i128` | — |
+
+- **Definition.** A subscription counts only while its status is `Active`. Paused, in-dunning,
+  suspended, awaiting-approval, cancelled and expired subscriptions contribute nothing. An active
+  subscription contributes `amount * 30 days / interval`, in the token's smallest unit, so weekly,
+  monthly and yearly plans are all normalised to a 30-day month. The value is rounded down once per
+  subscription.
+- **Maintenance.** The counter is updated incrementally on every subscription write: creation,
+  cancellation, pause, resume, price change (accepted proposals applied at renewal), quantity change,
+  token change (applied at renewal), expiry, dunning and approval transitions. Each subscription's
+  last contribution is stored, so the counter always equals the sum of the current contributions.
+- **Read cost.** `get_merchant_mrr` is a single storage read. It returns `0` when the merchant has
+  no active subscriptions in that token, including for tokens never used.
+- **Errors.** None. The function does not fail.
+- **Events.** None.
 
 #### Skipping a Billing Cycle
 
@@ -793,21 +882,84 @@ Example: a 30-day subscription at 10 per seat, 5 seats (`amount = 50`), with pro
 
 Emits `SubscriptionQuantityChanged { subscription_id, old_quantity, new_quantity, unit_amount, new_amount, proration_amount }`. `proration_amount` is positive when charged, negative when credited, and `0` when nothing was prorated.
 
-#### Proration Preview (Issue #957)
+#### Scheduled Seat Changes (Issue #973)
 
-`quote_quantity_change(subscription_id, new_quantity) -> Result<(i128, i128), Error>` shows what `update_subscription_quantity` would charge or credit, before the customer commits.
+A seat change can wait until the next renewal instead of applying now. Nothing is charged or credited when it is scheduled.
+
+| Function | Description |
+| --- | --- |
+| `schedule_quantity_change(customer, subscription_id, new_quantity)` | Customer (must authorize) schedules a seat count for the next successful renewal. |
+| `cancel_scheduled_quantity_change(customer, subscription_id)` | Customer (must authorize) cancels the pending change. |
 
 | Parameter | Type | Rule |
 | --- | --- | --- |
+| `customer` | `Address` | Must be the subscription's customer |
 | `subscription_id` | `u64` | An existing, `Active` subscription |
-| `new_quantity` | `u32` | `>= 1`, within any seat bounds set by `set_subscription_seat_bounds` |
+| `new_quantity` | `u32` | `>= 1` and within the seat bounds (#902), if any |
 
-- **Return value.** `(charge, credit)`. `charge` is the amount `update_subscription_quantity` would pull from the customer now; `credit` is the amount it would add to the seat credit. At most one is non-zero, and both are `0` when proration is disabled, the subscription is in trial, or the next billing date has passed.
-- **Same logic.** The quote runs the same validation and proration as `update_subscription_quantity`, so it equals the amount actually charged or credited when the change is applied in the same ledger.
-- **Read-only.** It requires no authorization, changes no state, and emits no events. It does not reserve the spend limit, so a later change may still fail if the limit is used up in the meantime.
-- **Errors.** `SubscriptionError::NotFound` (`300`), `NotActive` (`301`), `InvalidQuantity` (`328`), `SeatsOutOfBounds` (`335`) and `PaymentError::BillingOverflow` (`221`) as for `update_subscription_quantity`. A charge that would be refused returns `SubscriptionError::MerchantPaused` (`317`) or `FeatureError::SpendLimitExceeded` (`527`).
+How it works:
 
-Example: with the subscription from the example above (5 seats, `amount = 50`, 10 days left in a 30-day cycle), `quote_quantity_change(id, 8)` returns `(10, 0)`, and `quote_quantity_change(id, 2)` from 8 seats returns `(0, 20)`.
+- **One pending change.** A subscription holds at most one scheduled change. Scheduling another fails with `QuantityChangeAlreadyScheduled`; cancel the pending one first to replace it.
+- **Applied at renewal.** The next recurring charge that succeeds bills `unit_amount * new_quantity`. That charge and every later one use the new count, and `amount` and the stored seat count are updated. If the renewal fails and enters dunning, the change stays pending until a retry succeeds.
+- **Trials.** A trial charges nothing, so a change scheduled during a trial applies at the first successful charge after the trial.
+- **Immediate changes win.** `update_subscription_quantity` applies at once and discards any pending change, so a stale scheduled value cannot override it later.
+- **No proration.** A scheduled change never charges or credits a prorated amount.
+
+Example: a 30-day subscription at 10 per seat with 5 seats (`amount = 50`). On day 5 the customer calls `schedule_quantity_change(customer, id, 3)`. Nothing is charged. At the next renewal, `execute_recurring_payment` charges `10 * 3 = 30`, and the subscription continues at 3 seats.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | Caller is not the subscription's customer |
+| `PaymentError::BillingOverflow` | `221` | `unit_amount * new_quantity` overflows |
+| `SubscriptionError::NotFound` | `300` | No subscription with this ID |
+| `SubscriptionError::NotActive` | `301` | Scheduling requires an `Active` subscription |
+| `SubscriptionError::InvalidQuantity` | `328` | `new_quantity` is `0` |
+| `SubscriptionError::SeatsOutOfBounds` | `335` | `new_quantity` is outside the seat bounds |
+| `SubscriptionError::QuantityChangeAlreadyScheduled` | `337` | A change is already pending for this subscription |
+| `SubscriptionError::NoQuantityChangeScheduled` | `338` | Cancelling when no change is pending |
+
+Emits `QuantityChangeScheduled { subscription_id, current_quantity, new_quantity, effective_at }` when a change is scheduled, where `effective_at` is the subscription's `next_payment_at`. Emits `QuantityChangeApplied { subscription_id, old_quantity, new_quantity, new_amount }` when a successful renewal applies it.
+
+#### Minimum Term Commitment (Issue #968)
+
+A subscription can require a minimum term. A customer who cancels before `min_cycles` successful charges pay an early cancellation fee to the merchant. `create_subscription` itself is unchanged and creates a subscription with no commitment; the Soroban spec allows at most 10 inputs per function, so the commitment is passed in a struct.
+
+```rust
+pub struct SubscriptionOptions {
+    pub trial_period_seconds: u64, // free trial duration in seconds (0 = no trial)
+    pub min_cycles: u64,           // successful charges before cancelling is free (0 = no commitment)
+    pub early_cancel_fee: i128,    // fee paid by the customer to the merchant if cancelled earlier
+}
+```
+
+| Function | Description |
+| --- | --- |
+| `create_subscription_v2(customer, merchant, amount, token, currency, interval, duration, max_retries, metadata, opts)` | Create a subscription with the given trial and commitment. Returns the `subscription_id`. |
+| `get_early_cancellation_fee(subscription_id)` | Read-only. Returns the fee in the subscription's token that cancelling now would charge. |
+
+| Parameter | Type | Rule |
+| --- | --- | --- |
+| `min_cycles` | `u64` | `0` for no commitment, otherwise the number of successful charges before cancelling is free |
+| `early_cancel_fee` | `i128` | `>= 0`, and `0` when `min_cycles` is `0` |
+
+How it works:
+
+- **Customer only.** Only a cancellation by the subscription's customer can pay the fee. Cancellations by the merchant or an admin are never charged. This applies to both `cancel_subscription` and `cancel_subscription_with_reason`.
+- **Fee owed until the term is billed.** The fee applies while `payment_count < min_cycles`. `payment_count` counts successful recurring charges, so a trial does not count toward the term. Once the term is billed, `get_early_cancellation_fee` returns `0` and cancelling is free.
+- **Collected at cancellation.** The contract pulls the fee from the customer to the merchant with `transfer_from`, so the customer must have approved the contract for the amount. The fee is paid before the subscription is cancelled. If the transfer fails, the cancellation is rejected with `EarlyCancellationFeeUnpaid` and the subscription stays active.
+- **Transfers keep the commitment.** The commitment is stored against the subscription ID and `payment_count` is preserved, so a transferred subscription keeps its remaining term. The new customer pays the fee if they cancel inside it.
+- **Cancelled or expired subscriptions** owe no fee.
+
+Example: a 12-month term billed monthly, with `min_cycles = 12` and `early_cancel_fee = 50`. After three charges, `get_early_cancellation_fee` returns `50`. If the customer cancels, `50` moves from the customer to the merchant. After twelve charges the fee is `0`.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::InvalidAmount` | `121` | `early_cancel_fee` is negative |
+| `BasicError::InvalidInput` | `127` | `early_cancel_fee > 0` while `min_cycles` is `0` |
+| `SubscriptionError::NotFound` | `300` | `get_early_cancellation_fee` for an unknown subscription |
+| `SubscriptionError::EarlyCancellationFeeUnpaid` | `339` | The customer cancels inside the term and the fee cannot be transferred (for example, no allowance or balance) |
+
+Emits `EarlyCancellationFeeCharged { subscription_id, customer, merchant, fee_amount }` when the customer's cancellation pays the fee. Cancellation events are emitted as before.
 
 #### Price Lock for Existing Subscribers (Issue #906)
 
@@ -854,6 +1006,8 @@ Events: `SubscriptionPriceLockSet { merchant, created_before, lock_until }` (als
 | `report_usage(merchant, subscription_id, units)`                                                                       | Merchant reports consumed units to be billed in the next cycle.                            |
 | `execute_metered_billing(subscription_id)`                                                                             | Bill the customer for all accumulated usage since the last billing cycle.                  |
 | `set_billing_cap(merchant, subscription_id, cap)`                                                                      | Set an upper billing limit per cycle to protect the customer.                              |
+| `set_metered_price_tiers(merchant, subscription_id, tiers)`                                                            | Set graduated per-unit pricing tiers. Replaces `price_per_unit` for billing once set.      |
+| `quote_metered_charge(subscription_id, units)`                                                                         | Preview the charge for `units` pending units (tiers and cap applied). Read-only.           |
 | `get_current_usage(subscription_id)`                                                                                   | Return the current accumulated usage for a metered subscription.                           |
 
 #### How Metered Billing Works
@@ -894,10 +1048,11 @@ When `execute_metered_billing(subscription_id)` runs:
 
 1. `units_billed = accumulated_units` at call time. If it is `0`, the call returns `0`
    immediately — no tokens move and no event is emitted.
-2. `amount = units_billed * price_per_unit`, using checked multiplication. If the product
-   would overflow `i128`, the call returns `PaymentError::BillingOverflow` and **leaves all
-   subscription state unchanged** (the accumulated units are preserved so the merchant can
-   lower `price_per_unit` and retry).
+2. `amount = units_billed * price_per_unit`, using checked multiplication, or the graduated
+   tier total if tiers are set (see [Tiered Metered Pricing](#tiered-metered-pricing-issue-953)).
+   If any multiplication or addition would overflow `i128`, the call returns
+   `PaymentError::BillingOverflow` and **leaves all subscription state unchanged** (the
+   accumulated units are preserved so the merchant can lower the price and retry).
 3. If a `billing_cap` is set and `amount > cap`, the charge is clamped to `cap` and a
    `BillingCapReached { subscription_id, cap }` event is emitted. `amount == cap` is **not**
    treated as hitting the cap (the full amount transfers, no cap event). The cap is applied
@@ -933,6 +1088,41 @@ other caller ⇒ `Unauthorized`) and sets `billing_cap = Some(cap)` for all futu
   choice of the operator, not enforced by the contract.
 - Usage accumulated but not yet billed when a cycle "should" have ended is never lost — the
   next `execute_metered_billing` still charges for all of it.
+
+#### Tiered Metered Pricing (Issue #953)
+
+Usage-based plans often price overage units lower than the first units. `set_metered_price_tiers`
+replaces the flat `price_per_unit` with graduated tiers for one metered subscription. Tiers apply
+to the units pending at billing time, so each billing cycle is priced independently.
+
+- `set_metered_price_tiers(merchant, subscription_id, tiers)` is authorized by the **subscription's
+  merchant** (any other caller ⇒ `BasicError::Unauthorized`). An unknown `subscription_id` returns
+  `SubscriptionError::MeteredNotFound`. It can be called again to replace the tiers.
+- `tiers` is a `Vec<MeteredPriceTier>` where `MeteredPriceTier { up_to_units: Option<u64>, price_per_unit: i128 }`.
+  Units are priced cumulatively: the first tier covers units `1..=up_to_units`, the next covers the
+  units after that, and so on.
+- Validation (`FeatureExtError::InvalidPriceTiers`): `tiers` must be non-empty; every tier except the
+  last must have `up_to_units: Some(n)` with `n` strictly greater than the previous bound (the first
+  bound must be at least `1`); the last tier must have `up_to_units: None` so every unit is priced;
+  and no `price_per_unit` may be negative.
+- Example: tiers `[{up_to_units: Some(10), price_per_unit: 100}, {up_to_units: None, price_per_unit: 50}]`
+  bill 15 units as `10 × 100 + 5 × 50 = 1250`.
+- `billing_cap` is applied **after** tier pricing, so the charge is `min(tiered_amount, cap)`.
+- Multiplication and addition are checked. An overflow returns `PaymentError::BillingOverflow` and
+  leaves state unchanged, as with flat pricing.
+- Without tiers, `price_per_unit` applies to every unit as before.
+
+`quote_metered_charge(subscription_id, units)` returns the amount that `execute_metered_billing`
+would charge for `units` pending units, using the same tiers and cap. It is read-only: it moves no
+funds, emits no events and does not change the accumulator. It does not check merchant pause state
+or the customer's allowance, so it is a preview rather than a guarantee that billing will succeed.
+Returns `MeteredNotFound` for an unknown subscription and `BillingOverflow` if pricing overflows.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `FeatureExtError::InvalidPriceTiers` | `557` | `set_metered_price_tiers`: tiers are empty, unordered, unbounded before the last tier, or have a negative price |
+
+Emits `MeteredPriceTiersSet` (`subscription_id`, `tier_count`) from `set_metered_price_tiers()`.
 
 ### Pull-Payment Mandates (Issue #756)
 
@@ -1048,6 +1238,48 @@ When the refund contract pays out a refund, it calls `record_refund` here so the
 | `resolve_dunning(admin, subscription_id)`          | Admin manually resolves a subscription stuck in dunning.                                 |
 | `update_dunning_config(admin, config)`             | Update the dunning configuration (alias for `set_dunning_config`).                       |
 | `manually_resolve_dunning(admin, subscription_id)` | Alias for `resolve_dunning`.                                                             |
+
+### Renewal Ceiling & Approval (Issue #967)
+
+Usage-based or price-changing subscriptions can renew at a higher amount than the customer expects. A customer can set a ceiling on a subscription. A renewal that would charge more than the ceiling is held until the customer approves it.
+
+| Function | Description |
+| --- | --- |
+| `set_renewal_ceiling(customer, subscription_id, max_amount)` | Customer (must authorize) sets the largest renewal charge allowed without approval. Replaces any earlier ceiling. |
+| `get_renewal_ceiling(subscription_id)` | Returns the ceiling as an `i128`, or `None` if none is set. |
+| `approve_pending_renewal(customer, subscription_id)` | Customer (must authorize) approves the held renewal. The approved amount is charged by the next billing attempt. |
+
+#### Parameters
+
+| Parameter | Rule |
+| --- | --- |
+| `max_amount` | `> 0`. A renewal whose charge is `<= max_amount` is processed as usual. |
+| `RENEWAL_APPROVAL_GRACE_SECONDS` | Fixed at 7 days (`7 * 86400`). Time a held renewal waits for approval before it enters dunning. |
+
+#### How Renewal Approval Works
+
+- **Hold.** When a renewal is due and its charge (after discounts and seat credit) is above the ceiling, nothing is transferred. The subscription becomes `SubscriptionStatus::AwaitingApproval` and `RenewalAwaitingApproval` is emitted. The spend limit is not charged for a held renewal.
+- **Approval.** `approve_pending_renewal` marks the held renewal as approved and returns an `AwaitingApproval` subscription to `Active`. Billing then charges the approved amount on the next `execute_recurring_payment` (or `execute_recurring_payments_batch`) call. An approval given while the subscription is `InDunning` lets the next dunning retry charge the amount.
+- **Grace period.** While the grace period runs, `execute_recurring_payment` returns `RenewalAwaitingApproval` and nothing is charged. If it passes with no approval, the subscription enters the dunning flow (`InDunning`), using the configured dunning backoff.
+- **Dunning.** A dunning retry (`execute_recurring_payment` or `retry_failed_payment`) never charges a renewal above the ceiling that has not been approved. Such retries count as failed attempts, so the subscription is suspended once `max_retries` is reached.
+- **Clearing.** After a renewal above the ceiling is charged, its approval record is removed. The next renewal above the ceiling needs a new approval.
+- **Ceiling changes.** Raising or lowering the ceiling does not approve a renewal that is already held. The customer must call `approve_pending_renewal`.
+
+#### Errors
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | Caller is not the subscription's customer |
+| `BasicError::InvalidAmount` | `121` | `max_amount` is zero or negative |
+| `SubscriptionError::NotFound` | `300` | No subscription with this ID |
+| `SubscriptionError::NotAwaitingApproval` | `337` | `approve_pending_renewal` is called with no unapproved renewal held (the subscription is not `AwaitingApproval` or `InDunning`, or the renewal is already approved). Also returned by `execute_recurring_payment` when a held renewal has no approval record. |
+| `SubscriptionError::RenewalAwaitingApproval` | `338` | `execute_recurring_payment` is called while a held renewal is still inside the grace period |
+
+#### Events
+
+| Event | Fields | Emitted by |
+| --- | --- | --- |
+| `RenewalAwaitingApproval` | `subscription_id`, `amount`, `max_amount`, `approval_deadline` | A renewal above the ceiling is held instead of charged |
 
 ### Subscription Groups
 
@@ -1298,6 +1530,44 @@ No parameters, no auth. Returns the stored `MaxForwardDepth`, or `5` if it was n
 - If a merchant's forwarding config is removed or the `forward_to` address is later paused,
   removal simply stops future forwards; it does not retroactively affect completed payments.
 
+### Referral Commissions (Issue #961)
+
+| Function                                                                                                                             | Description                                                                                       |
+| ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| `set_referral_program(merchant, commission_bps, duration_seconds)`                                                                   | Configure the merchant's referral programme: commission rate and window after a customer's first referral. |
+| `create_payment_with_referrer(customer, merchant, amount, token, currency, expiration_duration, metadata, referrer)`                 | Create a payment credited to `referrer`. Takes the same arguments as `create_payment`, plus `referrer`. |
+
+#### How Referral Commissions Work
+
+- `set_referral_program` is authorized by the **merchant** (`require_auth()`) and is guarded
+  by the contract-wide pause only. `commission_bps` must be between `1` and `10000`
+  (`InvalidBps` otherwise), and `duration_seconds` must be positive (`InvalidInterval`
+  otherwise). Calling it again replaces the programme for future payments.
+- The programme starts with a customer's **first** referral to the merchant. The first
+  `create_payment_with_referrer` call for a `(merchant, customer)` pair records the referrer
+  and the start time. Later calls for that customer keep the original referrer and do not
+  restart the window.
+- A payment created at or before `started_at + duration_seconds` snapshots the referrer and
+  the `commission_bps` in effect at creation. Payments created after the window, and payments
+  created with plain `create_payment` (or `create_payment_for`), earn no commission.
+- Commission is `base * commission_bps / 10000`, where `base` is the merchant's share:
+  the net amount after the platform fee (and after any auto-escrow carve-out for immediate
+  settlements). It is paid from the contract to the referrer when the payment completes, and
+  it is deducted from the merchant's settlement. Rolling reserve and payment forwarding apply
+  to what remains. A commission that rounds to `0` produces no transfer and no event.
+- The referrer cannot be the customer or the merchant (`InvalidReferrer`).
+- Commission is not clawed back if the payment is refunded after it completes.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::InvalidInterval` | `124` | `set_referral_program`: `duration_seconds` is `0` |
+| `BasicError::InvalidBps` | `125` | `set_referral_program`: `commission_bps` is `0` or above `10000` |
+| `FeatureExtError::ReferralProgramNotFound` | `553` | `create_payment_with_referrer`: the merchant has no referral programme |
+| `FeatureExtError::InvalidReferrer` | `554` | `create_payment_with_referrer`: the referrer is the customer or the merchant |
+
+Emits `ReferralCommissionPaid` (`payment_id`, `merchant`, `referrer`, `commission_amount`)
+from `complete_payment` (and the other completion paths) when a commission is paid.
+
 ### Routing
 
 | Function                                                                        | Description                                                                  |
@@ -1429,10 +1699,68 @@ Admins can schedule a time-bound platform fee rate, for example a launch promoti
 
 | Function                                                 | Description                                                          |
 | -------------------------------------------------------- | -------------------------------------------------------------------- |
-| `set_payout_schedule(admin, merchant, token, frequency)` | Configure how frequently accumulated merchant balances are paid out. |
+| `set_payout_schedule(merchant, frequency, token, min_payout_amount)` | Configure how frequently accumulated merchant balances are paid out, and the minimum balance a scheduled payout must reach (Issue #954). |
 | `get_payout_schedule(merchant)`                          | Return the `PayoutSchedule` for a merchant.                          |
+| `get_min_payout_amount(merchant)`                        | Return the minimum payout threshold for a merchant, `0` if none is set (Issue #954). |
 | `trigger_scheduled_payout(merchant)`                     | Execute a pending scheduled payout for a merchant.                   |
 | `get_accumulated_balance(merchant)`                      | Return a merchant's accumulated but not-yet-paid-out balance.        |
+| `hold_merchant_payouts(admin, merchant, reason_code)`    | Hold all payouts for a merchant under review (Issue #963). Payments are still accepted; settlements accumulate instead of transferring. |
+| `release_merchant_payouts(admin, merchant)`              | Release a payout hold placed by `hold_merchant_payouts` (Issue #963). |
+
+**Payout hold (Issue #963).** `hold_merchant_payouts` is admin-only (a multi-sig admin, like `pause_merchant`) and needs an existing payout schedule, because held funds accumulate in it. While held:
+
+- Settlements are added to `get_accumulated_balance` even when the schedule frequency is `Immediate`. The hold applies to the schedule's token; settlements in other tokens are not held.
+- `trigger_scheduled_payout` returns `PayoutsHeld`.
+- Payment forwarding is deferred, as for non-immediate schedules.
+- `release_rolling_reserve` returns `PayoutsHeld` and leaves reserve slices in place.
+
+`reason_code` is a caller-defined `u32` recording why the hold was placed. It is included in the `MerchantPayoutsHeld` event and is not otherwise interpreted.
+
+| Error | Code | Raised by |
+| --- | --- | --- |
+| `Basic(Unauthorized)` | `100` | `hold_merchant_payouts`, `release_merchant_payouts`: caller is not a multi-sig admin |
+| `Payment(PayoutScheduleNotFound)` | `218` | `hold_merchant_payouts`: the merchant has no payout schedule |
+| `FeatureExt(PayoutsHeld)` | `554` | `trigger_scheduled_payout`, `release_rolling_reserve`: the merchant's payouts are held |
+| `FeatureExt(PayoutsAlreadyHeld)` | `555` | `hold_merchant_payouts`: the merchant's payouts are already held |
+| `FeatureExt(PayoutsNotHeld)` | `556` | `release_merchant_payouts`: the merchant's payouts are not held |
+
+#### Minimum Payout Threshold (Issue #954)
+
+`set_payout_schedule` takes a `min_payout_amount` (base token units) that stops low-volume merchants from paying transaction fees on tiny scheduled payouts.
+
+- When `trigger_scheduled_payout` runs and the accumulated balance is below the threshold, nothing is transferred. The balance stays in `get_accumulated_balance`, the schedule rolls forward by one period, and the call returns `Ok(())`.
+- A balance equal to the threshold is paid out. A threshold of `0` disables the check, so the existing payout behaviour is unchanged.
+- Schedules created before this feature have no threshold and behave as `0`.
+- `min_payout_amount` must not be negative. Setting a schedule replaces the previous threshold.
+- Immediate settlements and `release_rolling_reserve` are not affected by the threshold.
+
+| Error | Code | Raised by |
+| --- | --- | --- |
+| `FeatureExt(InvalidMinPayoutAmount)` | `557` | `set_payout_schedule`: `min_payout_amount` is negative |
+
+`trigger_scheduled_payout` emits `PayoutDeferred` with the `merchant`, `token`, the deferred `amount` and the `min_payout_amount` when it skips a payout.
+
+#### Payout Splits (Issue #956)
+
+A merchant with partners or separate treasury wallets can split its payouts in a given token across several addresses, so funds no longer need to be moved manually after each payout.
+
+| Function                                          | Description                                                                 |
+| ------------------------------------------------- | --------------------------------------------------------------------------- |
+| `set_payout_split(merchant, token, recipients)`   | Split payouts of `token` across `recipients`, a `Vec<(Address, u32 bps)>`. |
+| `get_payout_split(merchant, token)`               | Return the `(address, share_bps)` recipients for a merchant's token, or `None`. |
+
+- `recipients` holds at most 10 entries. Each share must be above zero and the shares must sum to `10000` bps.
+- The split applies to every payout of that token to the merchant: `trigger_scheduled_payout`, immediate settlements and `release_rolling_reserve`. Each payout produces one token transfer per recipient.
+- The last recipient receives any rounding remainder, so the full amount is always paid out.
+- Setting a split replaces any previous split for the same merchant and token. The split is keyed by token, so other tokens still pay the merchant directly.
+- `set_payout_split` requires the merchant's authorization.
+
+| Error | Code | Raised by |
+| --- | --- | --- |
+| `Feature(TooManyRecipients)` | `519` | `set_payout_split`: more than 10 recipients |
+| `Feature(InvalidSplitShares)` | `518` | `set_payout_split`: no recipients, a zero share, or shares not summing to `10000` |
+
+`set_payout_split` emits `PayoutSplitSet` with the merchant, token and recipient count.
 
 ### Per-Merchant Default Payment Expiry (Issue #672)
 
@@ -1514,7 +1842,10 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | --------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | `set_fee_config(admin, fee_config)`                 | Set platform-wide fee tiers and basis-point rates.                                 |
 | `get_fee_config()`                                  | Return the current `FeeConfig`.                                                    |
-| `calculate_fee(amount, merchant)`                   | Calculate the fee for a given amount and merchant tier.                            |
+| `calculate_fee(amount, merchant, customer, currency, token)` | Calculate the fee for a given amount, merchant tier and token rate.       |
+| `set_token_fee_bps(admin, token, fee_bps)`          | Set a per-token platform fee rate that overrides the global rate.                  |
+| `remove_token_fee_bps(admin, token)`                | Remove a token's fee rate so it falls back to the global rate.                     |
+| `get_token_fee_bps(token)`                          | Return the platform fee rate for a token (the global rate if unset).               |
 | `get_merchant_fee_record(merchant)`                 | Return a merchant's cumulative fee payment record.                                 |
 | `get_merchant_tier(merchant)`                       | Return the fee tier for a merchant based on volume.                                |
 | `manually_set_merchant_tier(admin, merchant, tier)` | Override a merchant's fee tier manually.                                           |
@@ -1525,10 +1856,9 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | `grant_fee_waiver(admin, merchant, config)`         | Grant a merchant a temporary or permanent fee waiver.                              |
 | `revoke_fee_waiver(admin, merchant)`                | Revoke a merchant's fee waiver.                                                    |
 | `get_fee_waiver(merchant)`                          | Return a merchant's `FeeWaiver` record if one exists.                              |
-| `get_effective_fee_bps(merchant)`                   | Return the effective fee in basis points for a merchant after applying any scheduled promotion (#958), category rate (#962), tier discount and waiver. |
-| `schedule_fee_promotion(admin, fee_bps, starts_at, ends_at)` | Schedule a time-bound platform fee rate (#958).                          |
-| `cancel_fee_promotion(admin)`                       | Cancel the scheduled fee promotion (#958).                                         |
-| `get_fee_promotion()`                               | Return the scheduled fee promotion, if any (#958).                                 |
+| `set_merchant_fee_override(admin, merchant, fee_bps, expires_at)` | Set a negotiated fee rate that replaces the merchant's tier rate until `expires_at`. |
+| `get_merchant_fee_override(merchant)`              | Return the merchant's active `MerchantFeeOverride`, or `None` if unset or expired. |
+| `get_effective_fee_bps(merchant)`                   | Return the effective fee in basis points for a merchant after applying any active fee override (otherwise the tier discount) and any waiver. |
 | `configure_fee_rebate(admin, config)`               | Configure volume-based fee rebate thresholds.                                      |
 | `get_rebate_accrual(merchant)`                      | Return a merchant's accrued rebate balance.                                        |
 | `claim_fee_rebate(merchant)`                        | Merchant claims their accrued fee rebate.                                          |
@@ -1539,6 +1869,36 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | `set_risk_fee_config(admin, config)`                | Configure risk-score-based fee surcharges.                                         |
 | `get_effective_fee_for_payment(payment_id)`         | Return the effective fee that would apply to a specific payment.                   |
 | `calculate_risk_score(customer, merchant, amount)`  | Compute a fraud-risk score for a potential payment.                                |
+
+#### Per-Token Platform Fee Rates (Issue #959)
+
+Stablecoins and volatile assets carry different risk and cost, so the platform rate can differ per token. `set_token_fee_bps(admin, token, fee_bps)` sets a rate for one token. `calculate_fee` and the completion path (`complete_payment`) both resolve the base rate through the same lookup: the token's rate if set, otherwise `FeeConfig::fee_bps`. Merchant tier discounts and fee overrides are then applied on top of that base rate as before.
+
+`remove_token_fee_bps(admin, token)` clears a token's rate so it falls back to the global rate. `get_token_fee_bps(token)` returns the rate that applies to the token right now.
+
+- `fee_bps` must be between `1` and `10000` (`BasicError::InvalidBps`).
+- Only multisig admins may call `set_token_fee_bps` or `remove_token_fee_bps` (`BasicError::Unauthorized`).
+- `calculate_fee` takes the `token` as its last argument so quotes use the same rate as the charge.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `FeatureExtError::TokenFeeBpsNotSet` | `556` | `remove_token_fee_bps`: no rate is set for the token |
+
+Emits `TokenFeeBpsSet` (`token`, `fee_bps`) from `set_token_fee_bps()` and `TokenFeeBpsRemoved` (`token`) from `remove_token_fee_bps()`.
+
+#### Merchant Fee Override
+
+`set_merchant_fee_override(admin, merchant, fee_bps, expires_at)` sets a negotiated fee rate for an enterprise merchant. While active, `fee_bps` replaces the tier-derived rate (the platform rate after tier discount) in `get_effective_fee_bps`; fee waivers still apply on top. The override is active while the ledger timestamp is at or before `expires_at`; afterwards the merchant falls back to their tier rate. Setting a new override replaces the existing one.
+
+- `fee_bps` must be between `1` and `10000` (`BasicError::InvalidBps`).
+- `expires_at` must be later than the current ledger timestamp (`FeatureExtError::InvalidFeeOverrideExpiry`).
+- Only multisig admins may call it (`BasicError::Unauthorized`).
+
+| Error | Code | When |
+| --- | --- | --- |
+| `FeatureExtError::InvalidFeeOverrideExpiry` | `555` | `set_merchant_fee_override`: `expires_at` is not in the future |
+
+Emits `MerchantFeeOverrideSet` (`merchant`, `fee_bps`, `expires_at`) from `set_merchant_fee_override()`.
 
 #### Fee Rebate
 
@@ -1731,6 +2091,7 @@ assert_eq!(
 | `get_merchant_daily_settlement(merchant, day_index)`     | **(Issue #765)** Return a merchant's settlement summary for a single UTC day.        |
 | `get_merchant_settlement_range(merchant, from, to, max_days)` | **(Issue #765)** Return at most `max_days` daily settlement summaries for a merchant. |
 | `get_churn_analytics(merchant)`                          | **(Issue #770)** Return a merchant's subscription churn counters, per reason.        |
+| `get_merchant_mrr(merchant, token)`                      | **(Issue #965)** Return a merchant's monthly recurring revenue from active subscriptions in a token. |
 | `get_top_merchants_by_volume(limit)`                     | Return the top-N merchants ranked by total volume.                                   |
 
 ### Loyalty
@@ -1740,6 +2101,20 @@ assert_eq!(
 | `configure_loyalty(admin, config)`                      | Configure the loyalty points programme (accrual rate, redemption rate). |
 | `get_loyalty_balance(customer)`                         | Return a customer's current loyalty point balance.                      |
 | `redeem_points(customer, merchant, points, payment_id)` | Redeem loyalty points as a discount on a payment.                       |
+| `set_loyalty_tiers(admin, tiers)`                       | **(Issue #971)** Set lifetime-volume tiers with accrual multipliers.    |
+| `get_customer_loyalty_tier(customer)`                   | **(Issue #971)** Return the customer's current `(tier_index, multiplier_bps)`. |
+
+**Loyalty tiers (Issue #971).** Points accrued by `complete_payment` are scaled by the customer's tier multiplier: `points = (amount / points_per_unit) * multiplier_bps / 10_000`. A customer's tier is chosen from their lifetime volume, the `total_volume` in `get_customer_analytics` (every payment created, including refunded ones; refunds do not reduce it). A customer below the lowest threshold, or any customer when no tiers are set, accrues at `10_000` bps (1x), so the existing behaviour is unchanged until tiers are configured.
+
+- `tiers`: `Vec<(i128, u32)>` of `(lifetime_volume_threshold, multiplier_bps)`. Thresholds must be non-negative and **strictly ascending**; each `multiplier_bps` must be greater than zero (`10_000` = 1x, `15_000` = 1.5x). Passing an empty list removes all tiers. Requires multi-sig admin authorization and fails with `ContractPaused` / `FunctionPaused` while paused.
+- `get_customer_loyalty_tier` returns `Some((tier_index, multiplier_bps))`, where `tier_index` is the zero-based position in the list passed to `set_loyalty_tiers`, or `None` when no tier applies. It reads the live lifetime volume, so it can differ from the tier used for a payment that completed earlier.
+- Tier changes are detected when a payment is created, because that is when lifetime volume grows. A `LoyaltyTierChanged` event fires only when the tier index actually changes. Reconfiguring tiers does not re-evaluate existing customers until their next payment is created.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | `set_loyalty_tiers`: caller is not a multisig admin |
+| `BasicError::MultiSigNotInitialized` | `111` | `set_loyalty_tiers`: the contract has no multisig config |
+| `FeatureExtError::InvalidLoyaltyTiers` | `553` | `set_loyalty_tiers`: a threshold is negative, thresholds are not strictly ascending, or a multiplier is `0` |
 
 ### Pause Controls
 
@@ -1847,6 +2222,8 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `MaxOpenRequestsSet`          | `max_open_requests_set`       | `max_open_requests`, `set_by`                             | `set_max_open_requests()` sets the open payment request cap                           |
 | `PaymentLinkCreated`          | `payment_link_created`        | `link_id`, `merchant`, `amount`, `usage_cap`              | `create_payment_link()` creates a link                                                |
 | `PaymentLinkUsed`             | `payment_link_used`           | `link_id`, `payment_id`, `customer`, `usage_count`        | `use_payment_link()` creates a payment                                                |
+| `MultiTokenPaymentLinkCreated` | `multi_token_payment_link_created` | `link_id`, `merchant`, `token_count`, `usage_cap`   | `create_multi_token_payment_link()` creates a link                                    |
+| `PaymentLinkTokenUsed`        | `payment_link_token_used`     | `link_id`, `token`, `payment_id`, `customer`, `usage_count`, `total_collected`, `unique_payers` | `use_payment_link()` creates a payment on a multi-token link |
 | `PaymentLinkDeactivated`      | `payment_link_deactivated`    | `link_id`, `merchant`                                     | `deactivate_payment_link()`                                                           |
 | `PaymentLinkReactivated`      | `payment_link_reactivated`    | `link_id`, `merchant`                                     | `reactivate_payment_link()`                                                           |
 
@@ -1886,6 +2263,9 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `RecurringPaymentFailed`   | `RecurringPaymentFailed`   | `subscription_id`, `retry_count`                                | `execute_recurring_payment()` fails and enters dunning  |
 | `SubscriptionCancelled`    | `SubscriptionCancelled`    | `subscription_id`, `cancelled_by`                               | `cancel_subscription()` terminates subscription         |
 | `SubscriptionQuantityChanged` | `subscription_quantity_changed` | `subscription_id`, `old_quantity`, `new_quantity`, `unit_amount`, `new_amount`, `proration_amount` | `update_subscription_quantity()` changes the seat count |
+| `QuantityChangeScheduled` | `quantity_change_scheduled` | `subscription_id`, `current_quantity`, `new_quantity`, `effective_at` | `schedule_quantity_change()` queues a seat change for renewal |
+| `QuantityChangeApplied` | `quantity_change_applied` | `subscription_id`, `old_quantity`, `new_quantity`, `new_amount` | A successful renewal applies a scheduled seat change |
+| `EarlyCancellationFeeCharged` | `early_cancellation_fee_charged` | `subscription_id`, `customer`, `merchant`, `fee_amount` | The customer cancels inside the minimum term and pays the fee (#968) |
 
 ### Subscription Trial & Pause Events
 
@@ -1907,6 +2287,7 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `UsageReported`          | `UsageReported`          | `subscription_id`, `units`, `accumulated`   | `report_usage()` records consumption                        |
 | `MeteredBillingExecuted` | `MeteredBillingExecuted` | `subscription_id`, `amount`, `units_billed` | `execute_metered_billing()` charges for accumulated usage   |
 | `BillingCapReached`      | `BillingCapReached`      | `subscription_id`, `cap`                    | `execute_metered_billing()` hits the configured billing cap |
+| `MeteredPriceTiersSet`   | `MeteredPriceTiersSet`   | `subscription_id`, `tier_count`             | `set_metered_price_tiers()` stores graduated pricing        |
 
 ### Dunning Events
 
@@ -1942,6 +2323,9 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `FeeWaiverGranted`     | `FeeWaiverGranted`     | `merchant`, `waiver_bps`, `valid_until`                             | `grant_fee_waiver()` creates waiver record                    |
 | `FeeWaiverRevoked`     | `FeeWaiverRevoked`     | `merchant`, `revoked_by`                                            | `revoke_fee_waiver()` removes waiver                          |
 | `FeeWaiverExpired`     | `FeeWaiverExpired`     | `merchant`                                                          | Fee waiver validity period expires                            |
+| `MerchantFeeOverrideSet` | `MerchantFeeOverrideSet` | `merchant`, `fee_bps`, `expires_at`                           | `set_merchant_fee_override()` sets a negotiated fee rate      |
+| `TokenFeeBpsSet`       | `TokenFeeBpsSet`       | `token`, `fee_bps`                                                  | `set_token_fee_bps()` sets a per-token fee rate               |
+| `TokenFeeBpsRemoved`   | `TokenFeeBpsRemoved`   | `token`                                                             | `remove_token_fee_bps()` clears a per-token fee rate          |
 | `FeeConfigUpdated`     | `FeeConfigUpdated`     | `fee_bps`, `treasury`                                               | `set_fee_config()` updates fee structure                      |
 | `FeePromotionScheduled` | `FeePromotionScheduled` | `fee_bps`, `starts_at`, `ends_at`, `scheduled_by`                  | `schedule_fee_promotion()` stores a promotion                 |
 | `FeePromotionCancelled` | `FeePromotionCancelled` | `cancelled_by`                                                     | `cancel_fee_promotion()` removes the promotion                |
@@ -2007,6 +2391,13 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `RollingReserveWithheld` | `rolling_reserve_withheld` | `merchant`, `token`, `amount`, `release_at` | A settlement is paid and part of it is withheld |
 | `RollingReserveReleased` | `rolling_reserve_released` | `merchant`, `token`, `amount` | `release_rolling_reserve()` pays out held funds (once per token) |
 
+### Merchant Payout Hold Events
+
+| Event | Topic Name | Payload Fields | Fires When |
+| --- | --- | --- | --- |
+| `MerchantPayoutsHeld` | `merchant_payouts_held` | `merchant`, `admin`, `reason_code` | `hold_merchant_payouts()` places a payout hold |
+| `MerchantPayoutsReleased` | `merchant_payouts_released` | `merchant`, `admin` | `release_merchant_payouts()` lifts a payout hold |
+
 ### Contract Control Events
 
 | Event                   | Topic Name              | Payload Fields                         | Fires When                                             |
@@ -2029,6 +2420,20 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `PaymentForwardConfigRemoved` | `PaymentForwardConfigRemoved` | `merchant`                                               | `remove_payment_forward()` removes forwarding               |
 | `PaymentForwarded`            | `PaymentForwarded`            | `payment_id`, `merchant`, `forward_to`, `forward_amount` | `complete_payment()` forwards portion to configured address |
 
+### Loyalty Events
+
+| Event                 | Topic Name            | Payload Fields                                              | Fires When                                                                                  |
+| --------------------- | --------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `LoyaltyTierChanged`  | `LoyaltyTierChanged`  | `customer`, `old_tier`, `new_tier`, `lifetime_volume`       | `create_payment()` moves a customer into a different tier (`old_tier` / `new_tier` are indices, or `None` below the first threshold) |
+
+---
+
+### Referral Commission Events (Issue #961)
+
+| Event                    | Topic Name               | Payload Fields                                                | Fires When                                                  |
+| ------------------------ | ------------------------ | ------------------------------------------------------------- | ----------------------------------------------------------- |
+| `ReferralCommissionPaid` | `ReferralCommissionPaid` | `payment_id`, `merchant`, `referrer`, `commission_amount`     | A payment with a referrer completes and commission is paid  |
+
 ---
 
 ## Error Codes
@@ -2041,7 +2446,8 @@ Errors are grouped into five ranges:
 | 200–249 | `PaymentError` — payment lifecycle, payment-request, payment-link, merchant-registry and refund-sync violations |
 | 300–320 | `SubscriptionError` — subscription, dunning, skip-cap and pause-limit violations |
 | 400–406 | `ProposalError` — multi-sig proposal violations                |
-| 500–548 | `FeatureError` — channels, splits, loyalty, escrow, escrow auto-completion, forwarding, open payment request cap |
+| 500–549 | `FeatureError` — channels, splits, loyalty, escrow, escrow auto-completion, forwarding |
+| 550–557 | `FeatureExtError` — open payment request cap, rolling reserve, loyalty tiers, payout holds, payout thresholds |
 
 See [`ERRORS.md`](./ERRORS.md) for the full list.
 
