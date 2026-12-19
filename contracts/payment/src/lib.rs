@@ -57,6 +57,8 @@ pub enum ConfigKey {
     RecurringPaymentBatchLimit,
     // Issue #903: cap on open payment requests per (merchant, customer)
     MaxOpenRequests,
+    // Issue #971: loyalty tiers as (lifetime_volume_threshold, multiplier_bps), ascending
+    LoyaltyTiers,
 }
 
 #[derive(Clone)]
@@ -503,7 +505,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (550..=552).contains(&code) {
+            if (550..=557).contains(&code) {
                 return Ok(Error::FeatureExt(unsafe {
                     core::mem::transmute::<u32, FeatureExtError>(code)
                 }));
@@ -599,6 +601,12 @@ pub enum MerchantDataKey {
     MerchantActiveSubscriptionCount(Address),
     ActiveSubscriptionIndex(u64),
     SkipCap(Address),
+    // Issue #963: admin payout hold; value is the reason code
+    PayoutHold(Address),
+    // Issue #956: payout split (merchant, token) -> [(recipient, share_bps)]
+    PayoutSplit(Address, Address),
+    // Issue #954: minimum accumulated amount for a scheduled payout (absent = 0)
+    PayoutMinAmount(Address),
     // Issue #680: merchant-level token allowlist for subscriptions
     MerchantAllowedTokens(Address),
     // Issue #681: refund the unused portion when a subscription is cancelled
@@ -1431,6 +1439,41 @@ pub struct MerchantReactivated {
 pub struct RequireRegisteredMerchantsSet {
     pub required: bool,
     pub admin: Address,
+}
+
+// Issue #963: admin payout hold for merchants under review
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantPayoutsHeld {
+    pub merchant: Address,
+    pub admin: Address,
+    pub reason_code: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantPayoutsReleased {
+    pub merchant: Address,
+    pub admin: Address,
+}
+
+// Issue #956: payout split across multiple addresses
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutSplitSet {
+    pub merchant: Address,
+    pub token: Address,
+    pub recipient_count: u32,
+}
+
+// Issue #954: scheduled payout skipped because the accumulated balance is below the threshold
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutDeferred {
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub min_payout_amount: i128,
 }
 
 // Reusable payment link events
@@ -2545,6 +2588,18 @@ pub struct CustomerLoyaltyBalance {
     pub points: u64,
     pub last_updated: u64,
     pub expires_at: u64,
+}
+
+/// Emitted when a customer's loyalty tier changes (Issue #971).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoyaltyTierChanged {
+    pub customer: Address,
+    /// Previous tier index into the configured tiers, or `None` if below the first threshold.
+    pub old_tier: Option<u32>,
+    /// New tier index into the configured tiers, or `None` if below the first threshold.
+    pub new_tier: Option<u32>,
+    pub lifetime_volume: i128,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -5418,14 +5473,18 @@ impl PaymentContract {
         let held = Self::withhold_rolling_reserve(env, &merchant, &token, amount);
         let amount = amount - held;
 
-        // If merchant has a payout schedule for this token and it's not Immediate, accumulate
+        // If merchant has a payout schedule for this token and it's not Immediate (or payouts
+        // are held, #963), accumulate
+        let payouts_held = Self::payouts_held(env, &merchant);
         if let Some(mut schedule) =
             env.store()
                 .get::<PayoutSchedule>(&DataKey::Merchant(MerchantDataKey::PayoutSchedule(
                     merchant.clone(),
                 )))
         {
-            if schedule.token == token && schedule.frequency != PayoutFrequency::Immediate {
+            if schedule.token == token
+                && (payouts_held || schedule.frequency != PayoutFrequency::Immediate)
+            {
                 schedule.accumulated += amount;
                 env.store().set(
                     &DataKey::Merchant(MerchantDataKey::PayoutSchedule(merchant.clone())),
@@ -5436,9 +5495,7 @@ impl PaymentContract {
         }
 
         // Otherwise perform immediate transfer
-        let token_client = token::Client::new(env, &token);
-        let contract_address = env.current_contract_address();
-        token_client.transfer(&contract_address, &merchant, &amount);
+        Self::transfer_merchant_payout(env, &merchant, &token, amount);
         Ok(held)
     }
 
@@ -5509,16 +5566,25 @@ impl PaymentContract {
     /// * `merchant` - The merchant configuring the payout schedule (must authorize)
     /// * `frequency` - How often payouts should occur (Immediate, Daily, Weekly, Monthly)
     /// * `token` - The SPL token address to accumulate for payouts
+    /// * `min_payout_amount` - Minimum accumulated amount a scheduled payout must reach
+    ///   to transfer; `0` disables the threshold (Issue #954)
     ///
     /// # Returns
     /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// * `InvalidMinPayoutAmount` - `min_payout_amount` is negative.
     pub fn set_payout_schedule(
         env: Env,
         merchant: Address,
         frequency: PayoutFrequency,
         token: Address,
+        min_payout_amount: i128,
     ) -> Result<(), Error> {
         merchant.require_auth();
+        if min_payout_amount < 0 {
+            return Err(Error::FeatureExt(FeatureExtError::InvalidMinPayoutAmount));
+        }
         let now = env.ledger().timestamp();
         let next = match frequency {
             PayoutFrequency::Immediate => now,
@@ -5534,10 +5600,30 @@ impl PaymentContract {
             accumulated: 0,
         };
         env.store().set(
+            &DataKey::Merchant(MerchantDataKey::PayoutMinAmount(merchant.clone())),
+            &min_payout_amount,
+        );
+        env.store().set(
             &DataKey::Merchant(MerchantDataKey::PayoutSchedule(merchant)),
             &schedule,
         );
         Ok(())
+    }
+
+    /// Returns the minimum accumulated amount a scheduled payout must reach (Issue #954).
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant address to query
+    ///
+    /// # Returns
+    /// The threshold in base token units, or 0 if none was set (including schedules
+    /// created before the threshold existed).
+    pub fn get_min_payout_amount(env: Env, merchant: Address) -> i128 {
+        env.store()
+            .get::<i128>(&DataKey::Merchant(MerchantDataKey::PayoutMinAmount(
+                merchant,
+            )))
+            .unwrap_or(0)
     }
 
     /// Retrieves the payout schedule configuration for a merchant.
@@ -5561,9 +5647,15 @@ impl PaymentContract {
     ///
     /// # Returns
     /// `Ok(())` on success, or an error if the payout schedule is not found, the payout
-    /// period has not elapsed, or there is nothing to settle.
+    /// period has not elapsed, or there is nothing to settle. If the accumulated balance
+    /// is below the merchant's minimum payout amount (Issue #954), nothing is transferred,
+    /// `PayoutDeferred` is emitted, the balance carries over and the schedule still rolls
+    /// forward; this returns `Ok(())`.
     pub fn trigger_scheduled_payout(env: Env, merchant: Address) -> Result<(), Error> {
         merchant.require_auth();
+        if Self::payouts_held(&env, &merchant) {
+            return Err(Error::FeatureExt(FeatureExtError::PayoutsHeld));
+        }
         let mut schedule: PayoutSchedule = env
             .store()
             .get(&DataKey::Merchant(MerchantDataKey::PayoutSchedule(
@@ -5577,10 +5669,19 @@ impl PaymentContract {
         if schedule.accumulated == 0 {
             return Err(Error::Payment(PaymentError::NothingToSettle));
         }
-        let token_client = token::Client::new(&env, &schedule.token);
-        let contract_address = env.current_contract_address();
-        token_client.transfer(&contract_address, &merchant, &schedule.accumulated);
-        schedule.accumulated = 0;
+        let min_payout_amount = Self::get_min_payout_amount(env.clone(), merchant.clone());
+        if schedule.accumulated < min_payout_amount {
+            (PayoutDeferred {
+                merchant: merchant.clone(),
+                token: schedule.token.clone(),
+                amount: schedule.accumulated,
+                min_payout_amount,
+            })
+            .publish(&env);
+        } else {
+            Self::transfer_merchant_payout(&env, &merchant, &schedule.token, schedule.accumulated);
+            schedule.accumulated = 0;
+        }
         let period = match schedule.frequency {
             PayoutFrequency::Immediate => SECONDS_PER_DAY,
             PayoutFrequency::Daily => SECONDS_PER_DAY,
@@ -5609,6 +5710,189 @@ impl PaymentContract {
             )))
             .map(|s: PayoutSchedule| s.accumulated)
             .unwrap_or(0)
+    }
+
+    /// Splits a merchant's payouts in `token` across several addresses (#956).
+    ///
+    /// Once set, every payout of `token` to the merchant (scheduled payouts,
+    /// immediate settlements and rolling reserve releases) is transferred to the
+    /// recipients in proportion to their shares instead. The last recipient receives
+    /// any rounding remainder so the full amount is paid out.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant configuring the split (must authorize)
+    /// * `token` - The payout token the split applies to
+    /// * `recipients` - `(address, share_bps)` pairs; at most 10, each share above zero
+    ///
+    /// # Errors
+    /// * `TooManyRecipients` - more than 10 recipients.
+    /// * `InvalidSplitShares` - no recipients, a zero share, or shares that do not sum to 10000.
+    ///
+    /// # Events
+    /// Emits `PayoutSplitSet`.
+    pub fn set_payout_split(
+        env: Env,
+        merchant: Address,
+        token: Address,
+        recipients: Vec<(Address, u32)>,
+    ) -> Result<(), Error> {
+        merchant.require_auth();
+        if recipients.len() > 10 {
+            return Err(Error::Feature(FeatureError::TooManyRecipients));
+        }
+        let mut total: u64 = 0;
+        for (_, share_bps) in recipients.iter() {
+            if share_bps == 0 {
+                return Err(Error::Feature(FeatureError::InvalidSplitShares));
+            }
+            total += share_bps as u64;
+        }
+        if recipients.is_empty() || total != 10_000 {
+            return Err(Error::Feature(FeatureError::InvalidSplitShares));
+        }
+        let key = DataKey::Merchant(MerchantDataKey::PayoutSplit(
+            merchant.clone(),
+            token.clone(),
+        ));
+        let recipient_count = recipients.len();
+        env.store().set(&key, &recipients);
+        (PayoutSplitSet {
+            merchant,
+            token,
+            recipient_count,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Returns the payout split configured for a merchant's `token` (#956).
+    ///
+    /// # Returns
+    /// `Some(recipients)` as `(address, share_bps)` pairs if a split is set, `None` otherwise.
+    pub fn get_payout_split(
+        env: Env,
+        merchant: Address,
+        token: Address,
+    ) -> Option<Vec<(Address, u32)>> {
+        env.store().get(&DataKey::Merchant(MerchantDataKey::PayoutSplit(
+            merchant, token,
+        )))
+    }
+
+    /// Transfers a merchant payout of `amount` in `token`, applying the merchant's
+    /// payout split if one is set (#956).
+    fn transfer_merchant_payout(env: &Env, merchant: &Address, token: &Address, amount: i128) {
+        let token_client = token::Client::new(env, token);
+        let contract_address = env.current_contract_address();
+        let split: Option<Vec<(Address, u32)>> =
+            env.store()
+                .get(&DataKey::Merchant(MerchantDataKey::PayoutSplit(
+                    merchant.clone(),
+                    token.clone(),
+                )));
+        let Some(recipients) = split else {
+            token_client.transfer(&contract_address, merchant, &amount);
+            return;
+        };
+        let last = recipients.len().saturating_sub(1);
+        let mut remaining = amount;
+        for (index, (recipient, share_bps)) in recipients.iter().enumerate() {
+            let share = if index as u32 == last {
+                remaining
+            } else {
+                amount * share_bps as i128 / 10_000
+            };
+            remaining -= share;
+            token_client.transfer(&contract_address, &recipient, &share);
+        }
+    }
+
+    /// Holds all payouts for a merchant under review (#963).
+    ///
+    /// Payments are still accepted. While held, settlements accumulate in the
+    /// merchant's payout schedule instead of being transferred (even for an
+    /// `Immediate` schedule), `trigger_scheduled_payout` returns `PayoutsHeld`,
+    /// forwarding is deferred, and `release_rolling_reserve` returns `PayoutsHeld`
+    /// leaving reserve slices in place. Held funds are visible through
+    /// `get_accumulated_balance`.
+    ///
+    /// # Arguments
+    /// * `admin` - A multi-sig admin (must authorize)
+    /// * `merchant` - The merchant whose payouts are held
+    /// * `reason_code` - Caller-defined code recording why the hold was placed
+    ///
+    /// # Errors
+    /// * `Unauthorized` - `admin` is not a multi-sig admin.
+    /// * `PayoutScheduleNotFound` - the merchant has no payout schedule to accumulate into.
+    /// * `PayoutsAlreadyHeld` - the merchant's payouts are already held.
+    ///
+    /// # Events
+    /// Emits `MerchantPayoutsHeld`.
+    pub fn hold_merchant_payouts(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+        reason_code: u32,
+    ) -> Result<(), Error> {
+        Self::require_registry_admin(&env, &admin)?;
+        if !env
+            .store()
+            .has(&DataKey::Merchant(MerchantDataKey::PayoutSchedule(
+                merchant.clone(),
+            )))
+        {
+            return Err(Error::Payment(PaymentError::PayoutScheduleNotFound));
+        }
+        let key = DataKey::Merchant(MerchantDataKey::PayoutHold(merchant.clone()));
+        if env.store().has(&key) {
+            return Err(Error::FeatureExt(FeatureExtError::PayoutsAlreadyHeld));
+        }
+        env.store().set(&key, &reason_code);
+        (MerchantPayoutsHeld {
+            merchant,
+            admin,
+            reason_code,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Releases a payout hold placed by `hold_merchant_payouts` (#963).
+    ///
+    /// Accumulated funds stay in the payout schedule and are paid out by the
+    /// normal payout paths afterwards.
+    ///
+    /// # Arguments
+    /// * `admin` - A multi-sig admin (must authorize)
+    /// * `merchant` - The merchant whose payouts are released
+    ///
+    /// # Errors
+    /// * `Unauthorized` - `admin` is not a multi-sig admin.
+    /// * `PayoutsNotHeld` - the merchant's payouts are not held.
+    ///
+    /// # Events
+    /// Emits `MerchantPayoutsReleased`.
+    pub fn release_merchant_payouts(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+    ) -> Result<(), Error> {
+        Self::require_registry_admin(&env, &admin)?;
+        let key = DataKey::Merchant(MerchantDataKey::PayoutHold(merchant.clone()));
+        if !env.store().has(&key) {
+            return Err(Error::FeatureExt(FeatureExtError::PayoutsNotHeld));
+        }
+        env.store().remove(&key);
+        (MerchantPayoutsReleased { merchant, admin }).publish(&env);
+        Ok(())
+    }
+
+    /// Returns `true` while a merchant's payouts are held (#963).
+    fn payouts_held(env: &Env, merchant: &Address) -> bool {
+        env.store()
+            .has(&DataKey::Merchant(MerchantDataKey::PayoutHold(
+                merchant.clone(),
+            )))
     }
 
     /// Creates the payment record.
@@ -5938,6 +6222,11 @@ impl PaymentContract {
         env.store().set(
             &DataKey::Customer(CustomerDataKey::Analytics(payment.customer.clone())),
             &c_analytics,
+        );
+        PaymentContract::sync_loyalty_tier(
+            env,
+            payment.customer.clone(),
+            c_analytics.total_volume,
         );
 
         PaymentContract::update_merchant_bucket(
@@ -7079,15 +7368,17 @@ impl PaymentContract {
         }
 
         // Forwarding only applies when funds were paid out immediately.
-        let payout_deferred = env
-            .store()
-            .get::<PayoutSchedule>(&DataKey::Merchant(MerchantDataKey::PayoutSchedule(
-                payment.merchant.clone(),
-            )))
-            .map(|schedule: PayoutSchedule| {
-                schedule.token == payment.token && schedule.frequency != PayoutFrequency::Immediate
-            })
-            .unwrap_or(false);
+        let payout_deferred = Self::payouts_held(env, &payment.merchant)
+            || env
+                .store()
+                .get::<PayoutSchedule>(&DataKey::Merchant(MerchantDataKey::PayoutSchedule(
+                    payment.merchant.clone(),
+                )))
+                .map(|schedule: PayoutSchedule| {
+                    schedule.token == payment.token
+                        && schedule.frequency != PayoutFrequency::Immediate
+                })
+                .unwrap_or(false);
 
         // Check if merchant has an active payment forward config
         if !payout_deferred {
@@ -7356,6 +7647,63 @@ impl PaymentContract {
         Ok(())
     }
 
+    /// Sets the loyalty accrual tiers (Issue #971). A customer's tier is chosen by
+    /// their lifetime payment volume; completed payments accrue points scaled by
+    /// the tier's multiplier. Customers below the first threshold accrue at 1x.
+    ///
+    /// # Arguments
+    /// * `admin` - The admin authorizing this change (must be in the multisig admin list)
+    /// * `tiers` - `(lifetime_volume_threshold, multiplier_bps)` pairs. Thresholds must be
+    ///   non-negative and strictly ascending; multipliers are in basis points (`10_000` = 1x).
+    ///   An empty list removes all tiers.
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or an error if the admin is unauthorized, the tiers are invalid
+    /// (`FeatureExtError::InvalidLoyaltyTiers`), or the contract is paused.
+    pub fn set_loyalty_tiers(
+        env: Env,
+        admin: Address,
+        tiers: Vec<(i128, u32)>,
+    ) -> Result<(), Error> {
+        Self::require_not_paused(&env, "set_loyalty_tiers")?;
+        admin.require_auth();
+
+        let multisig_config: MultiSigConfig = env
+            .store()
+            .get(&DataKey::Config(ConfigKey::MultiSigConfig))
+            .ok_or(Error::Basic(BasicError::MultiSigNotInitialized))?;
+        if !multisig_config.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        let mut previous: Option<i128> = None;
+        for (threshold, multiplier_bps) in tiers.iter() {
+            if threshold < 0 || multiplier_bps == 0 || previous.is_some_and(|p| threshold <= p) {
+                return Err(Error::FeatureExt(FeatureExtError::InvalidLoyaltyTiers));
+            }
+            previous = Some(threshold);
+        }
+
+        env.store()
+            .set(&DataKey::Config(ConfigKey::LoyaltyTiers), &tiers);
+        Ok(())
+    }
+
+    /// Returns the loyalty tier a customer currently qualifies for (Issue #971).
+    ///
+    /// # Arguments
+    /// * `customer` - The customer address to query
+    ///
+    /// # Returns
+    /// `Some((tier_index, multiplier_bps))` where `tier_index` is the position in the list
+    /// set by `set_loyalty_tiers`, or `None` if no tiers are configured or the customer's
+    /// lifetime volume is below the first threshold.
+    pub fn get_customer_loyalty_tier(env: Env, customer: Address) -> Option<(u32, u32)> {
+        let tiers = PaymentContract::get_loyalty_tiers(&env);
+        let volume = PaymentContract::customer_lifetime_volume(&env, &customer);
+        PaymentContract::loyalty_tier_for_volume(&tiers, volume)
+    }
+
     /// Returns the loyalty points balance for a customer.
     ///
     /// # Arguments
@@ -7464,6 +7812,59 @@ impl PaymentContract {
         env.store().get(&DataKey::Config(ConfigKey::LoyaltyConfig))
     }
 
+    fn get_loyalty_tiers(env: &Env) -> Vec<(i128, u32)> {
+        env.store()
+            .get(&DataKey::Config(ConfigKey::LoyaltyTiers))
+            .unwrap_or(Vec::new(env))
+    }
+
+    fn customer_lifetime_volume(env: &Env, customer: &Address) -> i128 {
+        env.store()
+            .get::<CustomerAnalytics>(&DataKey::Customer(CustomerDataKey::Analytics(
+                customer.clone(),
+            )))
+            .map(|analytics| analytics.total_volume)
+            .unwrap_or(0)
+    }
+
+    /// Returns `(tier_index, multiplier_bps)` for the highest tier whose threshold is
+    /// at or below `volume`, or `None` if no tier applies. Thresholds are ascending.
+    fn loyalty_tier_for_volume(tiers: &Vec<(i128, u32)>, volume: i128) -> Option<(u32, u32)> {
+        let mut tier = None;
+        for (index, (threshold, multiplier_bps)) in tiers.iter().enumerate() {
+            if volume < threshold {
+                break;
+            }
+            tier = Some((index as u32, multiplier_bps));
+        }
+        tier
+    }
+
+    /// Re-evaluates a customer's loyalty tier after their lifetime volume changed and
+    /// emits `LoyaltyTierChanged` if they crossed a threshold (Issue #971).
+    fn sync_loyalty_tier(env: &Env, customer: Address, lifetime_volume: i128) {
+        let tiers = PaymentContract::get_loyalty_tiers(env);
+        let key = DataKey::Feature(FeatureKey::CustomerLoyaltyTier(customer.clone()));
+        let old_tier: Option<u32> = env.store().get(&key);
+        let new_tier = PaymentContract::loyalty_tier_for_volume(&tiers, lifetime_volume)
+            .map(|(index, _)| index);
+        if old_tier == new_tier {
+            return;
+        }
+
+        match new_tier {
+            Some(index) => env.store().set(&key, &index),
+            None => env.store().remove(&key),
+        }
+        (LoyaltyTierChanged {
+            customer,
+            old_tier,
+            new_tier,
+            lifetime_volume,
+        })
+        .publish(env);
+    }
+
     fn maybe_accrue_loyalty_points(env: &Env, customer: Address, amount: i128) {
         if amount <= 0 {
             return;
@@ -7473,7 +7874,13 @@ impl PaymentContract {
             _ => return,
         };
 
-        let points = (amount / i128::from(config.points_per_unit)) as u64;
+        let tiers = PaymentContract::get_loyalty_tiers(env);
+        let volume = PaymentContract::customer_lifetime_volume(env, &customer);
+        let multiplier_bps = PaymentContract::loyalty_tier_for_volume(&tiers, volume)
+            .map_or(10_000, |(_, multiplier_bps)| multiplier_bps);
+
+        let base_points = amount / i128::from(config.points_per_unit);
+        let points = (base_points.saturating_mul(i128::from(multiplier_bps)) / 10_000) as u64;
         if points == 0 {
             return;
         }
@@ -18614,11 +19021,15 @@ impl PaymentContract {
     /// # Errors
     /// * `ContractPaused` / `FunctionPaused` - the contract or function is paused.
     /// * `NoReleasableReserve` - no held slice has reached its release time.
+    /// * `PayoutsHeld` - the merchant's payouts are held (#963); slices stay in place.
     ///
     /// # Events
     /// Emits one `RollingReserveReleased` per token released.
     pub fn release_rolling_reserve(env: Env, merchant: Address) -> Result<u32, Error> {
         Self::require_not_paused(&env, "release_rolling_reserve")?;
+        if Self::payouts_held(&env, &merchant) {
+            return Err(Error::FeatureExt(FeatureExtError::PayoutsHeld));
+        }
         let head_key = DataKey::Merchant(MerchantDataKey::RollingReserveHead(merchant.clone()));
         let head: u64 = env.store().get(&head_key).unwrap_or(0);
         let count: u64 = env
@@ -18653,7 +19064,6 @@ impl PaymentContract {
         }
         env.store().set(&head_key, &index);
 
-        let contract_address = env.current_contract_address();
         for (token, amount) in totals.iter() {
             let held_key = DataKey::Merchant(MerchantDataKey::RollingReserveHeld(
                 merchant.clone(),
@@ -18666,7 +19076,7 @@ impl PaymentContract {
             } else {
                 env.store().remove(&held_key);
             }
-            token::Client::new(&env, &token).transfer(&contract_address, &merchant, &amount);
+            Self::transfer_merchant_payout(&env, &merchant, &token, amount);
             (RollingReserveReleased {
                 merchant: merchant.clone(),
                 token,
@@ -20033,6 +20443,18 @@ mod test_payment_series;
 
 #[cfg(test)]
 mod test_merchant_registry;
+
+#[cfg(test)]
+mod test_loyalty_tiers;
+
+#[cfg(test)]
+mod test_merchant_payout_hold;
+
+#[cfg(test)]
+mod test_merchant_payout_split;
+
+#[cfg(test)]
+mod test_merchant_payout_threshold;
 
 #[cfg(test)]
 mod test_mandates;

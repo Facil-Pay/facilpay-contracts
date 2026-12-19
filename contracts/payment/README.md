@@ -1553,10 +1553,68 @@ Emits `MerchantRegistered`, `MerchantProfileUpdated`, `MerchantDeactivated`, `Me
 
 | Function                                                 | Description                                                          |
 | -------------------------------------------------------- | -------------------------------------------------------------------- |
-| `set_payout_schedule(admin, merchant, token, frequency)` | Configure how frequently accumulated merchant balances are paid out. |
+| `set_payout_schedule(merchant, frequency, token, min_payout_amount)` | Configure how frequently accumulated merchant balances are paid out, and the minimum balance a scheduled payout must reach (Issue #954). |
 | `get_payout_schedule(merchant)`                          | Return the `PayoutSchedule` for a merchant.                          |
+| `get_min_payout_amount(merchant)`                        | Return the minimum payout threshold for a merchant, `0` if none is set (Issue #954). |
 | `trigger_scheduled_payout(merchant)`                     | Execute a pending scheduled payout for a merchant.                   |
 | `get_accumulated_balance(merchant)`                      | Return a merchant's accumulated but not-yet-paid-out balance.        |
+| `hold_merchant_payouts(admin, merchant, reason_code)`    | Hold all payouts for a merchant under review (Issue #963). Payments are still accepted; settlements accumulate instead of transferring. |
+| `release_merchant_payouts(admin, merchant)`              | Release a payout hold placed by `hold_merchant_payouts` (Issue #963). |
+
+**Payout hold (Issue #963).** `hold_merchant_payouts` is admin-only (a multi-sig admin, like `pause_merchant`) and needs an existing payout schedule, because held funds accumulate in it. While held:
+
+- Settlements are added to `get_accumulated_balance` even when the schedule frequency is `Immediate`. The hold applies to the schedule's token; settlements in other tokens are not held.
+- `trigger_scheduled_payout` returns `PayoutsHeld`.
+- Payment forwarding is deferred, as for non-immediate schedules.
+- `release_rolling_reserve` returns `PayoutsHeld` and leaves reserve slices in place.
+
+`reason_code` is a caller-defined `u32` recording why the hold was placed. It is included in the `MerchantPayoutsHeld` event and is not otherwise interpreted.
+
+| Error | Code | Raised by |
+| --- | --- | --- |
+| `Basic(Unauthorized)` | `100` | `hold_merchant_payouts`, `release_merchant_payouts`: caller is not a multi-sig admin |
+| `Payment(PayoutScheduleNotFound)` | `218` | `hold_merchant_payouts`: the merchant has no payout schedule |
+| `FeatureExt(PayoutsHeld)` | `554` | `trigger_scheduled_payout`, `release_rolling_reserve`: the merchant's payouts are held |
+| `FeatureExt(PayoutsAlreadyHeld)` | `555` | `hold_merchant_payouts`: the merchant's payouts are already held |
+| `FeatureExt(PayoutsNotHeld)` | `556` | `release_merchant_payouts`: the merchant's payouts are not held |
+
+#### Minimum Payout Threshold (Issue #954)
+
+`set_payout_schedule` takes a `min_payout_amount` (base token units) that stops low-volume merchants from paying transaction fees on tiny scheduled payouts.
+
+- When `trigger_scheduled_payout` runs and the accumulated balance is below the threshold, nothing is transferred. The balance stays in `get_accumulated_balance`, the schedule rolls forward by one period, and the call returns `Ok(())`.
+- A balance equal to the threshold is paid out. A threshold of `0` disables the check, so the existing payout behaviour is unchanged.
+- Schedules created before this feature have no threshold and behave as `0`.
+- `min_payout_amount` must not be negative. Setting a schedule replaces the previous threshold.
+- Immediate settlements and `release_rolling_reserve` are not affected by the threshold.
+
+| Error | Code | Raised by |
+| --- | --- | --- |
+| `FeatureExt(InvalidMinPayoutAmount)` | `557` | `set_payout_schedule`: `min_payout_amount` is negative |
+
+`trigger_scheduled_payout` emits `PayoutDeferred` with the `merchant`, `token`, the deferred `amount` and the `min_payout_amount` when it skips a payout.
+
+#### Payout Splits (Issue #956)
+
+A merchant with partners or separate treasury wallets can split its payouts in a given token across several addresses, so funds no longer need to be moved manually after each payout.
+
+| Function                                          | Description                                                                 |
+| ------------------------------------------------- | --------------------------------------------------------------------------- |
+| `set_payout_split(merchant, token, recipients)`   | Split payouts of `token` across `recipients`, a `Vec<(Address, u32 bps)>`. |
+| `get_payout_split(merchant, token)`               | Return the `(address, share_bps)` recipients for a merchant's token, or `None`. |
+
+- `recipients` holds at most 10 entries. Each share must be above zero and the shares must sum to `10000` bps.
+- The split applies to every payout of that token to the merchant: `trigger_scheduled_payout`, immediate settlements and `release_rolling_reserve`. Each payout produces one token transfer per recipient.
+- The last recipient receives any rounding remainder, so the full amount is always paid out.
+- Setting a split replaces any previous split for the same merchant and token. The split is keyed by token, so other tokens still pay the merchant directly.
+- `set_payout_split` requires the merchant's authorization.
+
+| Error | Code | Raised by |
+| --- | --- | --- |
+| `Feature(TooManyRecipients)` | `519` | `set_payout_split`: more than 10 recipients |
+| `Feature(InvalidSplitShares)` | `518` | `set_payout_split`: no recipients, a zero share, or shares not summing to `10000` |
+
+`set_payout_split` emits `PayoutSplitSet` with the merchant, token and recipient count.
 
 ### Per-Merchant Default Payment Expiry (Issue #672)
 
@@ -1862,6 +1920,20 @@ assert_eq!(
 | `configure_loyalty(admin, config)`                      | Configure the loyalty points programme (accrual rate, redemption rate). |
 | `get_loyalty_balance(customer)`                         | Return a customer's current loyalty point balance.                      |
 | `redeem_points(customer, merchant, points, payment_id)` | Redeem loyalty points as a discount on a payment.                       |
+| `set_loyalty_tiers(admin, tiers)`                       | **(Issue #971)** Set lifetime-volume tiers with accrual multipliers.    |
+| `get_customer_loyalty_tier(customer)`                   | **(Issue #971)** Return the customer's current `(tier_index, multiplier_bps)`. |
+
+**Loyalty tiers (Issue #971).** Points accrued by `complete_payment` are scaled by the customer's tier multiplier: `points = (amount / points_per_unit) * multiplier_bps / 10_000`. A customer's tier is chosen from their lifetime volume, the `total_volume` in `get_customer_analytics` (every payment created, including refunded ones; refunds do not reduce it). A customer below the lowest threshold, or any customer when no tiers are set, accrues at `10_000` bps (1x), so the existing behaviour is unchanged until tiers are configured.
+
+- `tiers`: `Vec<(i128, u32)>` of `(lifetime_volume_threshold, multiplier_bps)`. Thresholds must be non-negative and **strictly ascending**; each `multiplier_bps` must be greater than zero (`10_000` = 1x, `15_000` = 1.5x). Passing an empty list removes all tiers. Requires multi-sig admin authorization and fails with `ContractPaused` / `FunctionPaused` while paused.
+- `get_customer_loyalty_tier` returns `Some((tier_index, multiplier_bps))`, where `tier_index` is the zero-based position in the list passed to `set_loyalty_tiers`, or `None` when no tier applies. It reads the live lifetime volume, so it can differ from the tier used for a payment that completed earlier.
+- Tier changes are detected when a payment is created, because that is when lifetime volume grows. A `LoyaltyTierChanged` event fires only when the tier index actually changes. Reconfiguring tiers does not re-evaluate existing customers until their next payment is created.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | `set_loyalty_tiers`: caller is not a multisig admin |
+| `BasicError::MultiSigNotInitialized` | `111` | `set_loyalty_tiers`: the contract has no multisig config |
+| `FeatureExtError::InvalidLoyaltyTiers` | `553` | `set_loyalty_tiers`: a threshold is negative, thresholds are not strictly ascending, or a multiplier is `0` |
 
 ### Pause Controls
 
@@ -2130,6 +2202,13 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `RollingReserveWithheld` | `rolling_reserve_withheld` | `merchant`, `token`, `amount`, `release_at` | A settlement is paid and part of it is withheld |
 | `RollingReserveReleased` | `rolling_reserve_released` | `merchant`, `token`, `amount` | `release_rolling_reserve()` pays out held funds (once per token) |
 
+### Merchant Payout Hold Events
+
+| Event | Topic Name | Payload Fields | Fires When |
+| --- | --- | --- | --- |
+| `MerchantPayoutsHeld` | `merchant_payouts_held` | `merchant`, `admin`, `reason_code` | `hold_merchant_payouts()` places a payout hold |
+| `MerchantPayoutsReleased` | `merchant_payouts_released` | `merchant`, `admin` | `release_merchant_payouts()` lifts a payout hold |
+
 ### Contract Control Events
 
 | Event                   | Topic Name              | Payload Fields                         | Fires When                                             |
@@ -2152,6 +2231,12 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `PaymentForwardConfigRemoved` | `PaymentForwardConfigRemoved` | `merchant`                                               | `remove_payment_forward()` removes forwarding               |
 | `PaymentForwarded`            | `PaymentForwarded`            | `payment_id`, `merchant`, `forward_to`, `forward_amount` | `complete_payment()` forwards portion to configured address |
 
+### Loyalty Events
+
+| Event                 | Topic Name            | Payload Fields                                              | Fires When                                                                                  |
+| --------------------- | --------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `LoyaltyTierChanged`  | `LoyaltyTierChanged`  | `customer`, `old_tier`, `new_tier`, `lifetime_volume`       | `create_payment()` moves a customer into a different tier (`old_tier` / `new_tier` are indices, or `None` below the first threshold) |
+
 ---
 
 ## Error Codes
@@ -2164,7 +2249,8 @@ Errors are grouped into five ranges:
 | 200–249 | `PaymentError` — payment lifecycle, payment-request, payment-link, merchant-registry and refund-sync violations |
 | 300–320 | `SubscriptionError` — subscription, dunning, skip-cap and pause-limit violations |
 | 400–406 | `ProposalError` — multi-sig proposal violations                |
-| 500–548 | `FeatureError` — channels, splits, loyalty, escrow, escrow auto-completion, forwarding, open payment request cap |
+| 500–549 | `FeatureError` — channels, splits, loyalty, escrow, escrow auto-completion, forwarding |
+| 550–557 | `FeatureExtError` — open payment request cap, rolling reserve, loyalty tiers, payout holds, payout thresholds |
 
 See [`ERRORS.md`](./ERRORS.md) for the full list.
 
