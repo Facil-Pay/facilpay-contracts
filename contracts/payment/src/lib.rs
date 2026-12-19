@@ -512,6 +512,11 @@ impl TryFrom<soroban_sdk::Error> for Error {
                     core::mem::transmute::<u32, FeatureExtError>(code)
                 }));
             }
+            if (349..=350).contains(&code) {
+                return Ok(Error::Plan(unsafe {
+                    core::mem::transmute::<u32, PlanError>(code)
+                }));
+            }
             if (500..=549).contains(&code) {
                 return Ok(Error::Feature(unsafe {
                     core::mem::transmute::<u32, FeatureError>(code)
@@ -629,6 +634,9 @@ pub enum MerchantDataKey {
     DailySettlement(Address, u64),
     // Issue #906: price lock for subscriptions created before a cutoff
     PriceLock(Address),
+    // Issue #951: plan ids per merchant (100 per page) and the total count
+    MerchantPlanPage(Address, u64),
+    MerchantPlanCount(Address),
     // Issue #901: rolling reserve config, held slices (merchant, index) with a
     // head/count cursor, and the total currently held per (merchant, token).
     RollingReserveConfig(Address),
@@ -705,6 +713,7 @@ impl DataKey {
                     | SubscriptionKey::MeteredCounter
                     | SubscriptionKey::GroupCounter
                     | SubscriptionKey::MandateCounter
+                    | SubscriptionKey::PlanCounter
             ),
             DataKey::Feature(k) => matches!(
                 k,
@@ -1797,6 +1806,8 @@ pub struct MeteredPriceTier {
 pub struct SplitRecipient {
     pub address: Address,
     pub share_bps: u32,
+    /// Issue #955: fixed amount paid before bps shares. When `Some`, `share_bps` must be 0.
+    pub fixed_amount: Option<i128>,
 }
 
 #[derive(Clone)]
@@ -2031,6 +2042,35 @@ pub struct SubscriptionSeatBoundsSet {
     pub merchant: Address,
     pub min_seats: Option<u32>,
     pub max_seats: Option<u32>,
+}
+
+// Issue #952: merchant set graduated seat price tiers on a subscription
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionSeatTiersSet {
+    pub subscription_id: u64,
+    pub merchant: Address,
+    pub tiers: Vec<(u32, i128)>,
+}
+
+// Issue #951: merchant created a subscription plan
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanCreated {
+    pub plan_id: u64,
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub interval: u64,
+    pub trial_seconds: u64,
+}
+
+// Issue #951: merchant deactivated a subscription plan
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanDeactivated {
+    pub plan_id: u64,
+    pub merchant: Address,
 }
 
 // issue #753: seat count changed mid-cycle
@@ -10068,6 +10108,36 @@ impl PaymentContract {
         Self::require_registered_merchant(&env, &merchant)?;
         customer.require_auth();
 
+        Self::insert_subscription(
+            env,
+            customer,
+            merchant,
+            amount,
+            token,
+            currency,
+            interval,
+            duration,
+            max_retries,
+            metadata,
+            trial_period_seconds,
+        )
+    }
+
+    /// Validates the terms and stores a new active subscription. Callers must
+    /// have checked pause/registry state and the customer's authorisation.
+    fn insert_subscription(
+        env: Env,
+        customer: Address,
+        merchant: Address,
+        amount: i128,
+        token: Address,
+        currency: Currency,
+        interval: u64,
+        duration: u64,
+        max_retries: u64,
+        metadata: String,
+        trial_period_seconds: u64,
+    ) -> Result<u64, Error> {
         if !PaymentContract::is_valid_currency(&currency) {
             return Err(Error::Basic(BasicError::InvalidCurrency));
         }
@@ -10212,6 +10282,198 @@ impl PaymentContract {
         }
 
         Ok(sub_id)
+    }
+
+    /// Create a subscription plan (#951): a merchant-defined recurring price that
+    /// customers subscribe to with `subscribe_to_plan`, so the amount, token and
+    /// interval are set once instead of on every subscription.
+    ///
+    /// `trial_seconds` is the free trial granted to each new subscriber (0 = none)
+    /// and may not exceed `MAX_TRIAL_DURATION`. Returns the new plan id.
+    ///
+    /// # Errors
+    /// `InvalidCurrency`, `InvalidAmount` if `amount` is not positive,
+    /// `InvalidInterval` if `interval` is 0, `MetadataTooLarge`,
+    /// `MaxTrialDurationExceeded`, or the merchant registry / pause errors.
+    pub fn create_plan(
+        env: Env,
+        merchant: Address,
+        token: Address,
+        currency: Currency,
+        amount: i128,
+        interval: u64,
+        trial_seconds: u64,
+        metadata: String,
+    ) -> Result<u64, Error> {
+        Self::require_not_paused(&env, "create_plan")?;
+        Self::require_merchant_not_paused(&env, &merchant)?;
+        Self::require_registered_merchant(&env, &merchant)?;
+        merchant.require_auth();
+
+        if !PaymentContract::is_valid_currency(&currency) {
+            return Err(Error::Basic(BasicError::InvalidCurrency));
+        }
+        if amount <= 0 {
+            return Err(Error::Basic(BasicError::InvalidAmount));
+        }
+        if interval == 0 {
+            return Err(Error::Basic(BasicError::InvalidInterval));
+        }
+        if metadata.len() > MAX_METADATA_SIZE {
+            return Err(Error::Basic(BasicError::MetadataTooLarge));
+        }
+        if trial_seconds > MAX_TRIAL_DURATION {
+            return Err(Error::Subscription(SubscriptionError::MaxTrialDurationExceeded));
+        }
+
+        let counter: u64 = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::PlanCounter))
+            .unwrap_or(0);
+        let plan_id = counter + 1;
+
+        let plan = SubscriptionPlan {
+            id: plan_id,
+            merchant: merchant.clone(),
+            token: token.clone(),
+            currency,
+            amount,
+            interval,
+            trial_seconds,
+            metadata,
+            active: true,
+            created_at: env.ledger().timestamp(),
+        };
+        env.store()
+            .set(&DataKey::Subscription(SubscriptionKey::Plan(plan_id)), &plan);
+        env.store()
+            .set(&DataKey::Subscription(SubscriptionKey::PlanCounter), &plan_id);
+
+        // Index by merchant
+        let count: u64 = env
+            .store()
+            .get(&DataKey::Merchant(MerchantDataKey::MerchantPlanCount(
+                merchant.clone(),
+            )))
+            .unwrap_or(0);
+        let page_key = DataKey::Merchant(MerchantDataKey::MerchantPlanPage(
+            merchant.clone(),
+            count / PLAN_PAGE_SIZE,
+        ));
+        let mut page: Vec<u64> = env
+            .store()
+            .get(&page_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        page.push_back(plan_id);
+        env.store().set(&page_key, &page);
+        env.store().set(
+            &DataKey::Merchant(MerchantDataKey::MerchantPlanCount(merchant.clone())),
+            &(count + 1),
+        );
+
+        (PlanCreated {
+            plan_id,
+            merchant,
+            token,
+            amount,
+            interval,
+            trial_seconds,
+        })
+        .publish(&env);
+
+        Ok(plan_id)
+    }
+
+    /// Returns the plan with `plan_id` (#951). Errors with `PlanNotFound`.
+    pub fn get_plan(env: Env, plan_id: u64) -> Result<SubscriptionPlan, Error> {
+        Self::load_plan(&env, plan_id)
+    }
+
+    /// Plan ids created by `merchant` on the requested page (100 per page, oldest
+    /// first). Deactivated plans remain listed (#951).
+    pub fn get_merchant_plans(env: Env, merchant: Address, page: u64) -> Vec<u64> {
+        env.store()
+            .get(&DataKey::Merchant(MerchantDataKey::MerchantPlanPage(
+                merchant, page,
+            )))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Deactivates a plan (#951). `subscribe_to_plan` then rejects new subscribers
+    /// with `PlanInactive`. Subscriptions already created from the plan are not
+    /// affected and keep billing.
+    ///
+    /// # Errors
+    /// `PlanNotFound` if the plan does not exist, `Unauthorized` if `merchant` did
+    /// not create it, `PlanInactive` if it is already deactivated.
+    pub fn deactivate_plan(env: Env, merchant: Address, plan_id: u64) -> Result<(), Error> {
+        merchant.require_auth();
+        let mut plan = Self::load_plan(&env, plan_id)?;
+        if plan.merchant != merchant {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if !plan.active {
+            return Err(Error::Plan(PlanError::PlanInactive));
+        }
+        plan.active = false;
+        env.store()
+            .set(&DataKey::Subscription(SubscriptionKey::Plan(plan_id)), &plan);
+        (PlanDeactivated { plan_id, merchant }).publish(&env);
+        Ok(())
+    }
+
+    /// Subscribes `customer` to an active plan (#951). The subscription takes the
+    /// plan's amount, token, interval, trial and metadata, and records `plan_id`
+    /// (see `get_subscription_plan`). Returns the new subscription id.
+    ///
+    /// # Errors
+    /// `PlanNotFound`, `PlanInactive` if the plan is deactivated, or the same
+    /// pause / registry / validation errors as `create_subscription`.
+    pub fn subscribe_to_plan(env: Env, customer: Address, plan_id: u64) -> Result<u64, Error> {
+        Self::require_not_paused(&env, "subscribe_to_plan")?;
+        let plan = Self::load_plan(&env, plan_id)?;
+        Self::require_merchant_not_paused(&env, &plan.merchant)?;
+        Self::require_registered_merchant(&env, &plan.merchant)?;
+        if !plan.active {
+            return Err(Error::Plan(PlanError::PlanInactive));
+        }
+        customer.require_auth();
+
+        let sub_id = Self::insert_subscription(
+            env.clone(),
+            customer,
+            plan.merchant,
+            plan.amount,
+            plan.token,
+            plan.currency,
+            plan.interval,
+            0,
+            0,
+            plan.metadata,
+            plan.trial_seconds,
+        )?;
+        env.store().set(
+            &DataKey::Subscription(SubscriptionKey::SubscriptionPlanId(sub_id)),
+            &plan_id,
+        );
+        Ok(sub_id)
+    }
+
+    /// The plan `subscription_id` was created from, or `None` if it was created
+    /// directly with `create_subscription` (#951).
+    pub fn get_subscription_plan(env: Env, subscription_id: u64) -> Option<u64> {
+        env.store()
+            .get(&DataKey::Subscription(SubscriptionKey::SubscriptionPlanId(
+                subscription_id,
+            )))
+    }
+
+    fn load_plan(env: &Env, plan_id: u64) -> Result<SubscriptionPlan, Error> {
+        let plan: SubscriptionPlan = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Plan(plan_id)))
+            .ok_or(Error::Plan(PlanError::PlanNotFound))?;
+        Ok(plan)
     }
 
     /// Extend the trial period for a subscription. Only callable by the merchant before the trial expires.
@@ -17906,6 +18168,88 @@ impl PaymentContract {
             )))
     }
 
+    /// Set or replace the graduated seat price tiers on a subscription (#952).
+    ///
+    /// Each tier is `(up_to, unit_price)`: seats above the previous tier's
+    /// `up_to` and up to this tier's `up_to` are priced at `unit_price`. For
+    /// example `[(10, 10), (50, 8)]` prices 20 seats at `10 * 10 + 10 * 8 = 180`.
+    /// Tiers are applied by `update_subscription_quantity`; the current charge
+    /// is unchanged until the next quantity update. Passing an empty list
+    /// removes the tiers, returning the subscription to flat per-seat pricing.
+    ///
+    /// # Errors
+    /// `NotFound` if the subscription does not exist, `Unauthorized` if the
+    /// caller is not its merchant, `InvalidSeatTiers` if the tiers are not
+    /// strictly ascending by `up_to` (starting above 0) or a price is not positive.
+    pub fn set_seat_price_tiers(
+        env: Env,
+        merchant: Address,
+        subscription_id: u64,
+        tiers: Vec<(u32, i128)>,
+    ) -> Result<(), Error> {
+        merchant.require_auth();
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+        if sub.merchant != merchant {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        let mut prev_up_to: u32 = 0;
+        for (up_to, unit_price) in tiers.iter() {
+            if up_to <= prev_up_to || unit_price <= 0 {
+                return Err(Error::Subscription(SubscriptionError::InvalidSeatTiers));
+            }
+            prev_up_to = up_to;
+        }
+        let key = DataKey::Subscription(SubscriptionKey::SeatTiers(subscription_id));
+        if tiers.is_empty() {
+            env.store().remove(&key);
+        } else {
+            env.store().set(&key, &tiers);
+        }
+        (SubscriptionSeatTiersSet {
+            subscription_id,
+            merchant,
+            tiers,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Graduated seat price tiers on a subscription, or `None` if it uses flat
+    /// per-seat pricing (#952).
+    pub fn get_seat_price_tiers(env: Env, subscription_id: u64) -> Option<Vec<(u32, i128)>> {
+        env.store()
+            .get(&DataKey::Subscription(SubscriptionKey::SeatTiers(
+                subscription_id,
+            )))
+    }
+
+    /// Total price for `quantity` seats under graduated `tiers` (#952).
+    ///
+    /// Errors with `SeatsOutOfBounds` if `quantity` is above the last tier's
+    /// `up_to`, since no tier prices those seats.
+    fn graduated_seat_amount(tiers: &Vec<(u32, i128)>, quantity: u32) -> Result<i128, Error> {
+        let mut total: i128 = 0;
+        let mut floor: u32 = 0;
+        for (up_to, unit_price) in tiers.iter() {
+            let seats_in_tier = quantity.min(up_to).saturating_sub(floor);
+            let amount = (seats_in_tier as i128)
+                .checked_mul(unit_price)
+                .and_then(|a| total.checked_add(a))
+                .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+            total = amount;
+            floor = up_to;
+        }
+        if quantity > floor {
+            return Err(Error::Subscription(SubscriptionError::SeatsOutOfBounds));
+        }
+        Ok(total)
+    }
+
     /// Seat record for a subscription, defaulting to one seat at the full
     /// amount for subscriptions that predate seats.
     fn load_subscription_seats(env: &Env, sub: &Subscription) -> SubscriptionSeats {
@@ -18829,7 +19173,9 @@ impl PaymentContract {
 
     /// Creates a split payment that distributes funds to multiple recipients.
     ///
-    /// Each recipient specifies their share in basis points; total shares must equal 10000.
+    /// Each recipient receives either a fixed amount (`fixed_amount: Some(..)`, `share_bps` 0)
+    /// or a share in basis points (`fixed_amount: None`). Fixed amounts are carved out of
+    /// `amount` first; bps shares are applied to the remainder. bps shares must total 10000.
     /// Up to 10 recipients are allowed. The payment is created in `Pending` status.
     ///
     /// # Arguments
@@ -18837,14 +19183,15 @@ impl PaymentContract {
     /// * `merchant` - The primary merchant for the payment.
     /// * `amount` - Total payment amount in base token units.
     /// * `token` - Address of the token contract.
-    /// * `recipients` - Vector of `SplitRecipient` with addresses and share_bps.
+    /// * `recipients` - Vector of `SplitRecipient` with addresses, share_bps and fixed_amount.
     ///
     /// # Returns
     /// The payment ID on success.
     ///
     /// # Errors
-    /// Returns an error if there are too many recipients, shares don't sum to 10000,
-    /// the customer is a recipient, a recipient share is below the minimum,
+    /// Returns an error if there are too many recipients, bps shares don't sum to 10000,
+    /// a fixed amount is non-positive or combined with a bps share, the fixed amounts
+    /// exceed `amount`, the customer is a recipient, a recipient share is below the minimum,
     /// or the customer's spend limit is exceeded.
     pub fn create_split_payment(
         env: Env,
@@ -18867,6 +19214,20 @@ impl PaymentContract {
             return Err(Error::Feature(FeatureError::InvalidSplitShares));
         }
 
+        let mut total_fixed: i128 = 0;
+        for r in recipients.iter() {
+            if let Some(fixed) = r.fixed_amount {
+                if fixed <= 0 || r.share_bps != 0 {
+                    return Err(Error::FeatureExt(FeatureExtError::InvalidFixedAmount));
+                }
+                if fixed > amount - total_fixed {
+                    return Err(Error::FeatureExt(FeatureExtError::FixedAmountsExceedTotal));
+                }
+                total_fixed += fixed;
+            }
+        }
+        let remainder = amount - total_fixed;
+
         for r in recipients.iter() {
             if r.address == customer {
                 return Err(Error::Feature(FeatureError::SenderIsRecipient));
@@ -18876,7 +19237,7 @@ impl PaymentContract {
         let min_split: Option<i128> = env.store().get(&DataKey::Config(ConfigKey::MinSplitAmount));
         if let Some(min_amount) = min_split {
             for r in recipients.iter() {
-                let share = (amount * r.share_bps as i128) / 10000;
+                let share = r.fixed_amount.unwrap_or((remainder * r.share_bps as i128) / 10000);
                 if share < min_amount {
                     return Err(Error::Feature(FeatureError::BelowMinSplitAmount));
                 }
@@ -19126,8 +19487,9 @@ impl PaymentContract {
 
     /// Executes the settlement of a split payment, distributing funds to recipients.
     ///
-    /// Only callable by an admin. Each recipient receives their pro-rata share
-    /// based on the `share_bps` values. The split config is marked as executed.
+    /// Only callable by an admin. Each fixed-amount recipient receives its `fixed_amount`;
+    /// each bps recipient receives its pro-rata share of the remainder (`amount` minus all
+    /// fixed amounts). The split config is marked as executed.
     ///
     /// # Arguments
     /// * `admin` - Admin address (must authorize).
@@ -19168,8 +19530,12 @@ impl PaymentContract {
         let token_client = token::Client::new(&env, &payment.token);
         let contract_address = env.current_contract_address();
 
+        let fixed_total: i128 = config.recipients.iter().filter_map(|r| r.fixed_amount).sum();
+        let remainder = payment.amount - fixed_total;
         for recipient in config.recipients.iter() {
-            let share = (payment.amount * recipient.share_bps as i128) / 10000;
+            let share = recipient
+                .fixed_amount
+                .unwrap_or((remainder * recipient.share_bps as i128) / 10000);
             token_client.transfer(&contract_address, &recipient.address, &share);
         }
 
@@ -21402,6 +21768,9 @@ mod test_payment_series;
 
 #[cfg(test)]
 mod test_quantity_quote;
+
+#[cfg(test)]
+mod test_seat_tiers;
 
 #[cfg(test)]
 mod test_merchant_registry;

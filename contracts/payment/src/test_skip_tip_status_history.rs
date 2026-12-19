@@ -324,6 +324,7 @@ fn tip_rejected_on_split_payment() {
     recipients.push_back(SplitRecipient {
         address: f.merchant.clone(),
         share_bps: 10_000,
+        fixed_amount: None,
     });
     let payment_id =
         f.client
