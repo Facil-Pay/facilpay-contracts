@@ -132,6 +132,8 @@ pub enum ArbitrationKey {
     MaxActiveCases,
     // Arbitration case evidence deadline config
     EvidenceDeadlineConfig,
+    // Issue #907: recusals recorded against a case, in recusal order
+    CaseRecusals(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -437,10 +439,24 @@ pub enum ExtError {
     RefundAlreadySynced = 84,
 }
 
+/// Third error group. `ExtError` holds 50 variants (the XDR spec limit) and
+/// `CoreError` is close to it, so new errors start here at code 101.
+#[contracterror]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AuxError {
+    // Issue #909: merchant-declared non-refundable reason codes
+    NonRefundableReason = 101,
+    ReasonCodeNotDeclarable = 102,
+    TooManyNonRefundableReasons = 103,
+    // Issue #907: arbitrator recusal
+    RecusalAfterVote = 104,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Error {
     Core(CoreError),
     Ext(ExtError),
+    Aux(AuxError),
 }
 
 impl Error {
@@ -448,6 +464,7 @@ impl Error {
         match self {
             Error::Core(e) => *e as u32,
             Error::Ext(e) => *e as u32,
+            Error::Aux(e) => *e as u32,
         }
     }
 }
@@ -472,6 +489,9 @@ impl TryFrom<soroban_sdk::Error> for Error {
         }
         if let Ok(e) = ExtError::try_from(error) {
             return Ok(Error::Ext(e));
+        }
+        if let Ok(e) = AuxError::try_from(error) {
+            return Ok(Error::Aux(e));
         }
         Err(error)
     }
@@ -707,6 +727,28 @@ pub struct ArbitratorScoreUpdated {
 pub struct ArbitratorDeregistered {
     pub arbitrator: Address,
     pub reason: String,
+}
+
+/// Issue #907: an arbitrator stepped off a case before voting. `replacement`
+/// is the arbitrator drawn from the available pool in their place, or `None`
+/// when no eligible arbitrator was left.
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct ArbitratorRecusal {
+    pub case_id: u64,
+    pub arbitrator: Address,
+    pub reason_hash: BytesN<32>,
+    pub recused_at: u64,
+    pub replacement: Option<Address>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArbitratorRecused {
+    pub case_id: u64,
+    pub arbitrator: Address,
+    pub reason_hash: BytesN<32>,
+    pub replacement: Option<Address>,
 }
 
 // Issue #144: Notification hook structures
@@ -945,6 +987,15 @@ pub struct PromotionalVouchersIssued {
 pub struct SingleOpenRequestSet {
     pub merchant: Address,
     pub enabled: bool,
+}
+
+// Issue #909: merchant replaces its list of non-refundable reason codes.
+// An empty `reasons` list means every reason code is accepted again.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NonRefundableReasonsSet {
+    pub merchant: Address,
+    pub reasons: Vec<RefundReasonCode>,
 }
 
 // Issue #914: admin sets or clears a merchant's outstanding voucher liability cap
@@ -2452,6 +2503,8 @@ impl RefundContract {
     /// fraud signals, eligibility blocks, or payment ownership mismatches.
     /// Returns `OpenRefundRequestExists` if the merchant enabled the single
     /// open request rule (#915) and the payment already has an open request.
+    /// Returns `NonRefundableReason` if the merchant declared `reason_code`
+    /// non-refundable with `set_non_refundable_reasons` (#909).
     pub fn request_refund(
         env: Env,
         merchant: Address,
@@ -2483,6 +2536,11 @@ impl RefundContract {
                 Some(t) if t.active => {}
                 _ => return Err(Error::Ext(ExtError::UnsupportedRefundToken)),
             }
+        }
+
+        // Issue #909: reason codes the merchant declared non-refundable.
+        if Self::get_non_refundable_reasons(env.clone(), merchant.clone()).contains(&reason_code) {
+            return Err(Error::Aux(AuxError::NonRefundableReason));
         }
 
         // Issue #915: optional one-open-request-per-payment rule.
@@ -3964,6 +4022,7 @@ impl RefundContract {
     /// Returns `RefundNotFound` if the case does not exist.
     /// Returns `InvalidStatus` if the case is not in `Open` status.
     /// Returns `NotArbitrator` if the address is not a registered arbitrator.
+    /// Returns `Unauthorized` if the arbitrator recused from this case (#907).
     pub fn assign_arbitrator(
         env: Env,
         admin: Address,
@@ -4009,6 +4068,10 @@ impl RefundContract {
             .unwrap_or(Vec::new(&env));
         if !arbitrators.contains(&arbitrator) {
             return Err(Error::Core(CoreError::NotArbitrator));
+        }
+        // An arbitrator who recused from this case (#907) can't be put back on it.
+        if Self::has_recused(&env, case_id, &arbitrator) {
+            return Err(Error::Core(CoreError::Unauthorized));
         }
         if !Self::is_arbitrator_available_inner(&env, &arbitrator) {
             return Err(Error::Ext(ExtError::ArbitratorUnavailable));
@@ -4300,6 +4363,164 @@ impl RefundContract {
         .publish(&env);
 
         Ok(())
+    }
+
+    /// Step off an open arbitration case before voting (#907).
+    ///
+    /// For an arbitrator with a conflict of interest. They are removed from
+    /// the case's panel and replaced by the next eligible arbitrator from the
+    /// available pool, using the same pool and rotation as
+    /// `auto_assign_arbitrators`: available, bonded when bonding is on, not on
+    /// the panel already, not recused from this case, and not the refund's
+    /// merchant, customer or rejecting party. The recusal is recorded (see
+    /// `get_case_recusals`) and does not change the arbitrator's reputation.
+    /// Emits `ArbitratorRecused`.
+    ///
+    /// # Arguments
+    /// * `arbitrator` - The assigned arbitrator stepping off (must authenticate).
+    /// * `case_id` - The arbitration case.
+    /// * `reason_hash` - SHA-256 hash of the off-chain recusal statement.
+    ///
+    /// # Returns
+    /// The replacement arbitrator, or `None` if nobody eligible was left in the
+    /// pool (the panel then shrinks by one).
+    ///
+    /// # Errors
+    /// Returns `RefundNotFound` if the case does not exist.
+    /// Returns `InvalidStatus` if the case is not open or its voting deadline has passed.
+    /// Returns `RecusalAfterVote` if the arbitrator already voted on the case.
+    /// Returns `NotArbitrator` if the arbitrator is not assigned to the case.
+    pub fn recuse_from_case(
+        env: Env,
+        arbitrator: Address,
+        case_id: u64,
+        reason_hash: BytesN<32>,
+    ) -> Result<Option<Address>, Error> {
+        arbitrator.require_auth();
+
+        let mut case: ArbitrationCase = env
+            .storage()
+            .instance()
+            .get(&ArbitrationKey::ArbitrationCase(case_id))
+            .ok_or(Error::Core(CoreError::RefundNotFound))?;
+        if case.status != ArbitrationStatus::Open {
+            return Err(Error::Core(CoreError::InvalidStatus));
+        }
+        // Past the deadline the case can only time out; recusing then would
+        // let a non-voter dodge the bond slash for missing the vote.
+        if env.ledger().timestamp() > case.deadline {
+            return Err(Error::Core(CoreError::InvalidStatus));
+        }
+        if env
+            .storage()
+            .instance()
+            .has(&ArbitrationKey::ArbitratorVote(case_id, arbitrator.clone()))
+        {
+            return Err(Error::Aux(AuxError::RecusalAfterVote));
+        }
+        let position = case
+            .arbitrators
+            .first_index_of(&arbitrator)
+            .ok_or(Error::Core(CoreError::NotArbitrator))?;
+
+        let refund: Refund = env
+            .storage()
+            .instance()
+            .get(&DataKey::Refund(case.refund_id))
+            .ok_or(Error::Core(CoreError::RefundNotFound))?;
+
+        // Picked while the recusing arbitrator is still on the panel, so they
+        // are never chosen as their own replacement.
+        let replacement = Self::pick_replacement_arbitrator(&env, &case, &refund);
+        case.arbitrators.remove(position);
+        if let Some(ref r) = replacement {
+            case.arbitrators.push_back(r.clone());
+        }
+        env.storage()
+            .instance()
+            .set(&ArbitrationKey::ArbitrationCase(case_id), &case);
+
+        let mut recusals = Self::get_case_recusals(env.clone(), case_id);
+        recusals.push_back(ArbitratorRecusal {
+            case_id,
+            arbitrator: arbitrator.clone(),
+            reason_hash: reason_hash.clone(),
+            recused_at: env.ledger().timestamp(),
+            replacement: replacement.clone(),
+        });
+        env.storage()
+            .instance()
+            .set(&ArbitrationKey::CaseRecusals(case_id), &recusals);
+
+        ArbitratorRecused {
+            case_id,
+            arbitrator,
+            reason_hash,
+            replacement: replacement.clone(),
+        }
+        .publish(&env);
+
+        Ok(replacement)
+    }
+
+    /// Recusals recorded on a case, oldest first (empty if none) (#907).
+    pub fn get_case_recusals(env: Env, case_id: u64) -> Vec<ArbitratorRecusal> {
+        env.storage()
+            .instance()
+            .get(&ArbitrationKey::CaseRecusals(case_id))
+            .unwrap_or(Vec::new(&env))
+    }
+
+    fn has_recused(env: &Env, case_id: u64, arbitrator: &Address) -> bool {
+        env.storage()
+            .instance()
+            .get::<ArbitrationKey, Vec<ArbitratorRecusal>>(&ArbitrationKey::CaseRecusals(case_id))
+            .map(|list| list.iter().any(|r| r.arbitrator == *arbitrator))
+            .unwrap_or(false)
+    }
+
+    /// Next eligible arbitrator for `case` from the available pool, in the
+    /// round-robin order `auto_assign_arbitrators` uses. When auto-assignment
+    /// is configured, the rotation index moves past the chosen arbitrator.
+    fn pick_replacement_arbitrator(
+        env: &Env,
+        case: &ArbitrationCase,
+        refund: &Refund,
+    ) -> Option<Address> {
+        let pool = Self::available_arbitrators(env);
+        let total = pool.len();
+        if total == 0 {
+            return None;
+        }
+        let mut config: Option<ArbitratorAssignmentConfig> = env
+            .storage()
+            .instance()
+            .get(&RefundExtKey::AssignmentConfig);
+        let start = config
+            .as_ref()
+            .map(|c| c.rotation_index % total)
+            .unwrap_or(0);
+
+        for i in 0..total {
+            let idx = (start + i) % total;
+            let candidate = pool.get(idx)?;
+            if case.arbitrators.contains(&candidate)
+                || Self::has_recused(env, case.case_id, &candidate)
+                || candidate == refund.merchant
+                || candidate == refund.customer
+                || refund.rejected_by.as_ref() == Some(&candidate)
+            {
+                continue;
+            }
+            if let Some(ref mut c) = config {
+                c.rotation_index = (idx + 1) % total;
+                env.storage()
+                    .instance()
+                    .set(&RefundExtKey::AssignmentConfig, c);
+            }
+            return Some(candidate);
+        }
+        None
     }
 
     /// Close an arbitration case once quorum has been reached and tally votes.
@@ -7017,7 +7238,13 @@ impl RefundContract {
             .get(&DataKey::Refund(refund_id))
             .ok_or(Error::Core(CoreError::RefundNotFound))?;
 
-        // Apply override
+        // Apply override, keeping the per-status index in step so the refund
+        // can move on from its new status (e.g. `process_refund` after an
+        // override to `Approved`).
+        if refund.status != new_status {
+            Self::remove_from_status_index(&env, refund.status.clone(), refund_id)?;
+            Self::add_to_status_index(&env, new_status.clone(), refund_id);
+        }
         refund.status = new_status.clone();
         refund.amount = new_amount;
         env.storage()
@@ -10745,7 +10972,13 @@ impl RefundContract {
             .get(&RefundExtKey::AssignmentConfig)
             .ok_or(Error::Core(CoreError::PolicyNotFound))?;
 
-        let arbitrators = Self::available_arbitrators(&env);
+        // Arbitrators who recused from this case (#907) are not drawn again.
+        let mut arbitrators = Vec::new(&env);
+        for a in Self::available_arbitrators(&env).iter() {
+            if !Self::has_recused(&env, case_id, &a) {
+                arbitrators.push_back(a);
+            }
+        }
 
         if arbitrators.is_empty() {
             return Err(Error::Ext(ExtError::ArbitratorNotFound));
@@ -11339,6 +11572,8 @@ impl RefundContract {
     /// Returns `InvalidAmount` if `new_amount` is not positive.
     /// Returns `AmendmentIncreasesAmount` if `new_amount` exceeds the current amount.
     /// Returns `AmendmentLimitReached` if the refund was already amended the maximum number of times.
+    /// Returns `NonRefundableReason` if `new_reason_code` differs from the current
+    /// code and the merchant declared it non-refundable (#909).
     pub fn amend_refund_request(
         env: Env,
         merchant: Address,
@@ -11372,6 +11607,13 @@ impl RefundContract {
         }
         if new_amount > refund.amount {
             return Err(Error::Ext(ExtError::AmendmentIncreasesAmount));
+        }
+        // Issue #909: an amendment can't switch to a non-refundable reason code.
+        if refund.reason_code != new_reason_code
+            && Self::get_non_refundable_reasons(env.clone(), merchant.clone())
+                .contains(&new_reason_code)
+        {
+            return Err(Error::Aux(AuxError::NonRefundableReason));
         }
 
         let amendment_count: u32 = env
@@ -13078,6 +13320,86 @@ impl RefundContract {
             .has(&RefundExtKey::SingleOpenRequest(merchant))
     }
 
+    // ── Issue #909: Merchant-declared non-refundable reason codes ─────────
+
+    /// Most reason codes a merchant may declare non-refundable at once.
+    pub const MAX_NON_REFUNDABLE_REASONS: u32 = 16;
+
+    /// Reason codes that always stay refundable: a customer must be able to
+    /// seek a refund for a defective item, a missing delivery or a charge
+    /// they never made, whatever the merchant's policy says.
+    fn is_protected_reason_code(code: &RefundReasonCode) -> bool {
+        matches!(
+            code,
+            RefundReasonCode::ProductDefect
+                | RefundReasonCode::NonDelivery
+                | RefundReasonCode::Unauthorized
+        )
+    }
+
+    /// Replace the merchant's list of non-refundable reason codes.
+    ///
+    /// While a code is on the list, `request_refund` (and an amendment that
+    /// switches to it) fails with `NonRefundableReason`. Duplicates are dropped
+    /// and an empty list clears the declaration. Refunds that already exist are
+    /// not touched, and `admin_override_policy` is never blocked by the list.
+    /// Emits `NonRefundableReasonsSet`.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant (must authenticate).
+    /// * `reasons` - The reason codes to reject, built-in or `Custom(id)`.
+    ///
+    /// # Errors
+    /// Returns `ReasonCodeNotDeclarable` if the list contains `ProductDefect`,
+    /// `NonDelivery` or `Unauthorized`.
+    /// Returns `TooManyNonRefundableReasons` if more than
+    /// `MAX_NON_REFUNDABLE_REASONS` distinct codes are given.
+    /// Returns `ContractPaused` / `FunctionPaused` if the contract or this
+    /// function is paused.
+    pub fn set_non_refundable_reasons(
+        env: Env,
+        merchant: Address,
+        reasons: Vec<RefundReasonCode>,
+    ) -> Result<(), Error> {
+        Self::require_not_paused(&env, "set_non_refundable_reasons")?;
+        merchant.require_auth();
+
+        let mut unique: Vec<RefundReasonCode> = Vec::new(&env);
+        for code in reasons.iter() {
+            if Self::is_protected_reason_code(&code) {
+                return Err(Error::Aux(AuxError::ReasonCodeNotDeclarable));
+            }
+            if !unique.contains(&code) {
+                unique.push_back(code);
+            }
+        }
+        if unique.len() > Self::MAX_NON_REFUNDABLE_REASONS {
+            return Err(Error::Aux(AuxError::TooManyNonRefundableReasons));
+        }
+
+        let key = RefundExtKey::NonRefundableReasons(merchant.clone());
+        if unique.is_empty() {
+            env.storage().instance().remove(&key);
+        } else {
+            env.storage().instance().set(&key, &unique);
+        }
+
+        NonRefundableReasonsSet {
+            merchant,
+            reasons: unique,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// The reason codes the merchant declared non-refundable (empty if none).
+    pub fn get_non_refundable_reasons(env: Env, merchant: Address) -> Vec<RefundReasonCode> {
+        env.storage()
+            .instance()
+            .get(&RefundExtKey::NonRefundableReasons(merchant))
+            .unwrap_or(Vec::new(&env))
+    }
+
     // ── Issue #914: Outstanding voucher liability ─────────────────────────
 
     /// Cap the total outstanding voucher value a merchant may have in `token`.
@@ -13534,10 +13856,13 @@ impl RefundContract {
             .instance()
             .get(&ArbitrationKey::SeniorArbitratorList)
             .unwrap_or(Vec::new(&env));
-        // Skip senior arbitrators who have opted out of new cases.
+        // Skip senior arbitrators who have opted out of new cases or who
+        // recused themselves from this one (#907).
         let mut senior_list: Vec<Address> = Vec::new(&env);
         for a in all_seniors.iter() {
-            if Self::is_arbitrator_available_inner(&env, &a) {
+            if Self::is_arbitrator_available_inner(&env, &a)
+                && !Self::has_recused(&env, case_id, &a)
+            {
                 senior_list.push_back(a);
             }
         }
@@ -14191,3 +14516,9 @@ mod test_response_sla;
 
 #[cfg(test)]
 mod test_scheduled_policy;
+
+#[cfg(test)]
+mod test_non_refundable_reasons;
+
+#[cfg(test)]
+mod test_arbitrator_recusal;

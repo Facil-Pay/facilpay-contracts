@@ -20,6 +20,15 @@ cargo test -p refund
 
 The refund contract defines a set of numeric error codes in [src/lib.rs](src/lib.rs). For a complete reference of every error variant, see [ERRORS.md](ERRORS.md).
 
+Errors are split into three groups because a Soroban error enum can hold at most 50 variants: `CoreError` (codes 1–33 and 85–100), `ExtError` (34–84) and `AuxError` (101 and up). Clients see them as `Error::Core(..)`, `Error::Ext(..)` and `Error::Aux(..)`.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `AuxError::NonRefundableReason` | `101` | `request_refund` / `amend_refund_request` use a reason code the merchant declared non-refundable |
+| `AuxError::ReasonCodeNotDeclarable` | `102` | `set_non_refundable_reasons` includes `ProductDefect`, `NonDelivery` or `Unauthorized` |
+| `AuxError::TooManyNonRefundableReasons` | `103` | `set_non_refundable_reasons` gets more than 16 distinct codes |
+| `AuxError::RecusalAfterVote` | `104` | `recuse_from_case` is called by an arbitrator who already voted on the case |
+
 ## 🏷️ Refund Reason Codes
 
 The `request_refund()` function requires a type-safe `RefundReasonCode` enum variant to categorize refund requests for structured querying and analytics (`get_reason_code_analytics()`).
@@ -32,6 +41,8 @@ The `request_refund()` function requires a type-safe `RefundReasonCode` enum var
 | `Unauthorized`    | Transaction was initiated without the account owner's knowledge or consent (fraudulent activity).    | Compromised account, stolen credentials, or unapproved charge.                            |
 | `CustomerRequest` | Buyer requested cancellation, return, or exchange under standard buyer's remorse or return policy.   | Customer changed their mind, ordered wrong size, or no longer needed the item.            |
 | `Other`           | Fallback or unclassified refund reason that does not fit standard variants, or legacy backfills.     | Custom agreements, edge cases, or initial code migrations for unknown historical reasons. |
+
+Merchants can declare some reason codes non-refundable, except `ProductDefect`, `NonDelivery` and `Unauthorized`, which always stay refundable. See [Non-Refundable Reason Codes](#non-refundable-reason-codes).
 
 ## 📂 Public Functions
 
@@ -145,6 +156,7 @@ stellar contract invoke \
 - `process_refund()` — Processes an approved refund, deducting platform fees.
 - `withdraw_refund_request()` — Customer withdraws a refund still in `Requested` status. See [Withdrawing a Refund Request](#withdrawing-a-refund-request).
 - `set_single_open_request()` / `get_single_open_request()` — Merchant opt-in rule allowing only one open request per payment. See [One Open Request per Payment](#one-open-request-per-payment).
+- `set_non_refundable_reasons()` / `get_non_refundable_reasons()` — Merchant declares reason codes that `request_refund` rejects. See [Non-Refundable Reason Codes](#non-refundable-reason-codes).
 - `counter_offer()` — Merchant offers a smaller refund than requested. See [Counter-Offers](#counter-offers).
 - `accept_counter_offer()` — Customer accepts the merchant's counter-offer, approving the refund at the offered amount.
 - `reject_counter_offer()` — Customer rejects the merchant's counter-offer; the refund goes back to review.
@@ -174,6 +186,51 @@ By default, only the total-refunded cap limits how many requests a payment can h
 | Event | Fields | Emitted |
 | --- | --- | --- |
 | `SingleOpenRequestSet` | `merchant`, `enabled` | `set_single_open_request()` turns the rule on or off |
+
+### Non-Refundable Reason Codes
+
+Merchants with a clear policy, such as no refunds for `CustomerRequest` on digital goods, can declare those reason codes non-refundable. `request_refund` then rejects matching requests straight away, so they don't have to be rejected one by one.
+
+| Function | Parameters | Returns |
+| --- | --- | --- |
+| `set_non_refundable_reasons` | `merchant: Address` (must authorize), `reasons: Vec<RefundReasonCode>` | `Result<(), Error>` |
+| `get_non_refundable_reasons` | `merchant: Address` | `Vec<RefundReasonCode>` (empty if none declared) |
+
+```rust
+// No refunds for buyer's remorse or for the merchant's custom code 7.
+client.set_non_refundable_reasons(
+    &merchant,
+    &vec![&env, RefundReasonCode::CustomerRequest, RefundReasonCode::Custom(7)],
+);
+
+// Fails with Error::Aux(AuxError::NonRefundableReason).
+client.try_request_refund(
+    &merchant, &payment_id, &customer, &amount, &original_amount,
+    &token, &reason, &RefundReasonCode::CustomerRequest, &payment_created_at,
+);
+
+// Clear the declaration.
+client.set_non_refundable_reasons(&merchant, &Vec::new(&env));
+```
+
+- **Off by default.** Every reason code is accepted until the merchant declares a list.
+- **Protected codes.** `ProductDefect`, `NonDelivery` and `Unauthorized` can never be declared. A list containing any of them fails with `ReasonCodeNotDeclarable` and the previous list stays in place.
+- **Replace, not append.** Each call replaces the merchant's whole list. Duplicates are dropped, at most 16 distinct codes are allowed, and an empty list clears the declaration. Built-in and `Custom(id)` codes can both be declared.
+- **Where it applies.** `request_refund` rejects a declared code with `NonRefundableReason`. `amend_refund_request` rejects a change *to* a declared code; amendments that keep a refund's current code still work. Existing refunds are never touched, and refunds created by auto-refund triggers (`evaluate_auto_refund`) are not affected.
+- **Scope.** The list is per merchant and is checked against the merchant on the request.
+- **Admin override.** The list never binds the admin. `admin_override_policy` can still approve or reinstate a refund with a declared reason code, for example one the merchant rejected, and the refund can then be processed as usual. See [Admin Override](#admin-override).
+- `set_non_refundable_reasons` can be paused on its own with `pause_function("set_non_refundable_reasons")`.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `AuxError::NonRefundableReason` | `101` | `request_refund`: `reason_code` is on the merchant's list. `amend_refund_request`: `new_reason_code` is on the list and differs from the current code |
+| `AuxError::ReasonCodeNotDeclarable` | `102` | `reasons` contains `ProductDefect`, `NonDelivery` or `Unauthorized` |
+| `AuxError::TooManyNonRefundableReasons` | `103` | `reasons` has more than 16 distinct codes |
+| `CoreError::FunctionPaused` / `ContractPaused` | `18` / `17` | The contract or `set_non_refundable_reasons` is paused |
+
+| Event | Fields | Emitted |
+| --- | --- | --- |
+| `NonRefundableReasonsSet` | `merchant`, `reasons` (the de-duplicated list; empty when cleared) | `set_non_refundable_reasons()` replaces the list |
 
 ### Withdrawing a Refund Request
 
@@ -283,6 +340,8 @@ Emits `CounterOfferMade` from `counter_offer`. Emits `CounterOfferAccepted` and 
 - `set_arbitration_tier_config()` — Admin sets tiered arbitration escalation config.
 - `escalate_arbitration_case()` — Escalates a case from junior to senior panel.
 - `get_arbitration_tier()` — Returns Senior or Junior tier for a case.
+- `recuse_from_case()` — Assigned arbitrator steps off a case before voting. See [Arbitrator Recusal](#arbitrator-recusal-issue-907).
+- `get_case_recusals()` — Lists the recusals recorded on a case.
 
 #### Arbitrator Bonds (Issue #908)
 
@@ -321,6 +380,37 @@ Notes:
 | `ArbitratorBondAlreadyPosted` | `90` | Bond already meets the requirement, or is held in a different token |
 
 Events: `ArbitratorBondConfigured { token, amount, slash_bps }`, `ArbitratorBondPosted { arbitrator, token, amount, total }`, `ArbitratorBondSlashed { case_id, arbitrator, token, amount, remaining }`, `ArbitratorBondWithdrawn { arbitrator, token, amount }`.
+
+#### Arbitrator Recusal (Issue #907)
+
+An arbitrator with a conflict of interest can step off a case before voting. They are taken off the panel and replaced from the available pool.
+
+| Function | Parameters | Returns |
+| --- | --- | --- |
+| `recuse_from_case` | `arbitrator: Address` (must authorize), `case_id: u64`, `reason_hash: BytesN<32>` (SHA-256 of the off-chain recusal statement) | `Result<Option<Address>, Error>`: the replacement, or `None` if nobody was eligible |
+| `get_case_recusals` | `case_id: u64` | `Vec<ArbitratorRecusal { case_id, arbitrator, reason_hash, recused_at, replacement }>`, oldest first |
+
+```rust
+let replacement = client.recuse_from_case(&arbitrator, &case_id, &statement_hash);
+let recusals = client.get_case_recusals(&case_id);
+```
+
+- **Before voting only.** Once the arbitrator has voted, recusal fails with `RecusalAfterVote`. It also fails once the case is no longer `Open` or its voting deadline has passed, so a non-voter can't use it to avoid a bond slash at timeout.
+- **Replacement.** The replacement is drawn with the same pool and order as `auto_assign_arbitrators`: registered, available, bonded when bonding is on. It skips arbitrators already on the panel, arbitrators who recused from this case, and the refund's merchant, customer and rejecting party. When auto-assignment is configured, the search starts at the rotation index, and the index then moves past the chosen arbitrator. Without that configuration it starts at the beginning of the pool.
+- **No replacement.** If nobody is eligible (for example, escalation already put every available arbitrator on the panel), the recusal still goes through, the panel shrinks by one, and the result is `None`.
+- **Stays off the case.** A recused arbitrator can't vote on the case (`NotArbitrator`). `assign_arbitrator` refuses to put them back (`Unauthorized`), and `auto_assign_arbitrators` and senior escalation (`escalate_arbitration_case`) skip them for that case.
+- **Reputation.** Recusal doesn't change the arbitrator's reputation. Scores only change for arbitrators who voted when a case closes. A recused arbitrator is no longer on the panel, so they are not slashed if the case times out either.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `CoreError::RefundNotFound` | `2` | The case (or its refund) does not exist |
+| `CoreError::InvalidStatus` | `7` | The case is not `Open`, or its voting deadline has passed |
+| `CoreError::NotArbitrator` | `16` | The caller is not on the case's panel (including after recusing) |
+| `AuxError::RecusalAfterVote` | `104` | The caller already voted on the case |
+
+| Event | Fields | Emitted |
+| --- | --- | --- |
+| `ArbitratorRecused` | `case_id`, `arbitrator`, `reason_hash`, `replacement` (`Option<Address>`) | `recuse_from_case()` records a recusal |
 
 ### Policy Templates
 
@@ -775,7 +865,7 @@ to request again.
 
 ### Admin Override
 
-- `admin_override_policy()` — Admin overrides a refund decision with audit logging.
+- `admin_override_policy()` — Admin overrides a refund decision with audit logging. The refund moves to the new status in the per-status index too, so an override to `Approved` can be processed with `process_refund`. Merchant-declared [non-refundable reason codes](#non-refundable-reason-codes) don't apply to overrides.
 - `get_admin_override_history()` — Gets an admin override audit log entry by ID.
 - `get_admin_override_history_count()` — Gets total count of admin override audit log entries.
 
@@ -1357,6 +1447,7 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `ProcessingDeadlineMissed` | `processing_deadline_missed` | `refund_id`, `approved_at`, `deadline`, `current_time` | `check_processing_deadline()` or `enforce_processing_deadline()` finds an approved refund past its processing deadline |
 | `RefundWithdrawn` | `refund_withdrawn` | `refund_id`, `payment_id`, `customer`, `amount`, `withdrawn_at` | `withdraw_refund_request()` moves refund to `Withdrawn` status |
 | `SingleOpenRequestSet` | `single_open_request_set` | `merchant`, `enabled` | `set_single_open_request()` turns the one-open-request-per-payment rule on or off |
+| `NonRefundableReasonsSet` | `non_refundable_reasons_set` | `merchant`, `reasons` | `set_non_refundable_reasons()` replaces the merchant's non-refundable reason codes |
 | `CounterOfferMade` | `counter_offer_made` | `refund_id`, `merchant`, `requested_amount`, `offered_amount`, `expires_at` | `counter_offer()` records a merchant counter-offer |
 | `CounterOfferAccepted` | `counter_offer_accepted` | `refund_id`, `customer`, `requested_amount`, `accepted_amount` | `accept_counter_offer()` approves the refund at the offered amount |
 | `RefundReserveLow` | `refund_reserve_low` | `merchant`, `token`, `balance`, `warning_level` | A withdrawal or refund drops the merchant's reserve below its warning level (fires once per crossing) |
@@ -1424,6 +1515,7 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | ------------------------ | ------------------------ | -------------------------------------- | ------------------------------------------------------------------------------ |
 | `ArbitratorScoreUpdated` | `ArbitratorScoreUpdated` | `arbitrator`, `old_score`, `new_score` | Vote outcome recorded; arbitrator reputation score adjusted                    |
 | `ArbitratorDeregistered` | `ArbitratorDeregistered` | `arbitrator`, `reason`                 | `deregister_low_performers()` removes arbitrator below minimum score threshold |
+| `ArbitratorRecused` | `arbitrator_recused` | `case_id`, `arbitrator`, `reason_hash`, `replacement` | `recuse_from_case()` takes an arbitrator off a case before they vote |
 
 ### Policy Events
 

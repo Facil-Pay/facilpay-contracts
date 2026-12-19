@@ -644,6 +644,9 @@ The cross-contract verification flow is exercised by `test_cross_contract_escrow
 | `get_subscription_seats(subscription_id)` / `get_subscription_seat_credit(subscription_id)`                                         | **(Issue #753)** Seat count and per-seat price; unused proration credit from seat decreases. |
 | `grant_subscription_credit(merchant, subscription_id, amount, reason_code)` / `get_subscription_credit(subscription_id)` | **(Issue #975)** Merchant grants a service credit that reduces the next renewal charges until used up; read the remaining balance. See [Subscription Service Credits](#subscription-service-credits-issue-975). |
 | `get_subscriptions_due_before(timestamp, offset, limit)`                                                                            | **(Issue #775)** Paginated list of **active** subscriptions whose `next_payment_at <= timestamp`, read from a due-date index instead of scanning every subscription. See below. |
+| `transfer_subscription(caller, subscription_id, new_customer)`                                                                      | Move an `Active` or `Paused` subscription to another customer. See [Subscription Transfers](#subscription-transfers). |
+| `execute_recurring_payments_batch(subscription_ids)`                                                                                | **(Issue #772)** Run `execute_recurring_payment` for several subscriptions in one transaction and return one result per id. See [Batch Recurring Execution](#batch-recurring-execution-issue-772). |
+| `set_recurring_batch_limit(admin, limit)` / `get_recurring_batch_limit()`                                                           | **(Issue #772)** Set or read the maximum number of ids accepted by `execute_recurring_payments_batch` (default `50`, at most `100`). |
 
 **`get_subscriptions_due_before(env: Env, timestamp: u64, offset: u64, limit: u64) -> Vec<Subscription>`**
 
@@ -1432,6 +1435,7 @@ client.cancel_subscription(&customer, &sub_id_1);
 | `close_channel_cooperative(channel_id, customer_amount, merchant_amount, nonce)`                      | **(Issue #766)** — Close the channel immediately when both parties agree on the final balance. Requires auth from the customer *and* the merchant.                    |
 | `settle_channel(channel_id, merchant_amount, nonce, signature)`                                     | Legacy direct settlement (no challenge window). Kept for backward compatibility.                                                                                               |
 | `close_channel_expired(caller, channel_id)`                                                         | Anyone can close an expired channel, refunding the deposited balance to the customer.                                                                                          |
+| `top_up_channel(customer, channel_id, amount)`                                                      | Add funds to an open channel's deposit instead of closing and reopening it. See [Channel Top-Ups](#channel-top-ups).                                                         |
 | `get_channel(channel_id)`                                                                           | Retrieve the `PaymentChannel` record.                                                                                                                                          |
 | `get_pending_settlement(channel_id)`                                                                | Retrieve the `PendingChannelSettlement` record if a settlement has been initiated but not yet finalized.                                                                        |
 
@@ -1475,6 +1479,52 @@ elapse. `close_channel_cooperative` settles the channel right away.
   `BasicError::InvalidAmount` (121) and `BasicError::ContractPaused` / `FunctionPaused` (116 / 117).
 
 Emits `ChannelClosedCooperatively { channel_id, merchant_amount, customer_refund, nonce }`.
+
+#### Channel Top-Ups
+
+**`top_up_channel(env: Env, customer: Address, channel_id: u64, amount: i128) -> Result<(), Error>`**
+
+Lets the customer add funds to a channel that has been drawn down, so micropayments can continue without closing it and opening a new one.
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `customer` | `Address` | The channel's customer. Must authorize; `amount` is transferred from this address. |
+| `channel_id` | `u64` | The channel to top up. |
+| `amount` | `i128` | Amount to add, in the channel's token. Must be `> 0`. |
+
+- `amount` of the channel's `token` moves from the customer to the contract, and `channel.deposited` grows by `amount`. `settled`, `settled_nonce`, `expires_at` and `challenge_window_seconds` are unchanged.
+- Allowed only while the channel is open and not expired. Topping up does not extend `expires_at`.
+
+Effect on pending settlements:
+
+- A top-up does not cancel or change a pending settlement from `initiate_settlement`. The pending `merchant_amount`, `nonce` and `window_ends_at` stay as they were.
+- `finalize_settlement` splits the channel's **current** deposit. The merchant receives the pending `merchant_amount`, and the customer gets back `deposited - merchant_amount`. That means a top-up made while a settlement is pending is returned to the customer when the settlement finalizes, and the channel closes.
+- To let the merchant claim against the larger deposit, submit a higher-nonce signed state with `challenge_settlement` while the window is open. Its `merchant_amount` is checked against the new `deposited`. The challenge resets the window.
+- `close_channel_cooperative` must split `deposited - settled`, so the top-up is part of that total. `close_channel_expired` refunds the whole deposit, including top-ups, to the customer.
+
+Errors:
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::InvalidAmount` | 121 | `amount <= 0` |
+| `FeatureError::ChannelNotFound` | 512 | `channel_id` does not exist |
+| `BasicError::Unauthorized` | 100 | `customer` is not the channel's customer |
+| `FeatureError::ChannelClosed` | 515 | The channel was already settled or closed |
+| `FeatureError::ChannelExpired` | 516 | The ledger time is past the channel's non-zero `expires_at` |
+| `BasicError::ContractPaused` / `FunctionPaused` | 116 / 117 | The contract or `top_up_channel` is paused |
+
+The token transfer itself can also fail, for example on insufficient balance, and that reverts the call.
+
+Emits `ChannelToppedUp { channel_id, amount, new_deposited }`.
+
+```bash
+# Customer adds 5 USDC to channel 2
+stellar contract invoke --id $CONTRACT_ID --source $CUSTOMER_KEY \
+  -- top_up_channel \
+  --customer $CUSTOMER_ADDRESS \
+  --channel_id 2 \
+  --amount 5000000
+```
 
 ### Split Payments
 
@@ -1553,13 +1603,32 @@ completion — integrators do not need to do anything special when calling `comp
 Admin-only. Requires `admin.require_auth()` and `admin` to be a member of the
 `MultiSigConfig` admin set (`Error::Basic(BasicError::Unauthorized)` otherwise;
 `Error::Basic(BasicError::MultiSigNotInitialized)` if multi-sig was never configured).
-Also fails with the contract's "function paused" error if `set_max_forward_depth` is
-individually paused. Stores `max_depth` as the new `MaxForwardDepth` config value used by
-the loop guard above. Emits no event.
+Also fails with `BasicError::ContractPaused` (116) or `FunctionPaused` (117) if the
+contract or `set_max_forward_depth` is paused. Stores `max_depth` as the new
+`MaxForwardDepth` config value used by the loop guard above. Emits no event.
 
-**`get_max_forward_depth() -> u32`**
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `admin` | `Address` | A member of the multi-sig admin set. Must authorize. |
+| `max_depth` | `u32` | Number of forward hops `set_payment_forward` walks before treating the chain as too long. Any value is accepted. |
+
+- The depth is only checked when `set_payment_forward` runs. Forwards that already exist are not re-checked when the limit changes.
+- `max_depth = 0` skips the chain walk. Only `forward_to`'s own config is checked, so a merchant forwarding to itself is no longer caught. Use at least `1`.
+- When the walk hits the limit, or finds the configuring merchant in the chain, `set_payment_forward` fails with `FeatureError::ForwardLoop` (536).
+
+**`get_max_forward_depth(env: Env) -> u32`**
 
 No parameters, no auth. Returns the stored `MaxForwardDepth`, or `5` if it was never set.
+
+```bash
+stellar contract invoke --id $CONTRACT_ID --source $ADMIN_KEY \
+  -- set_max_forward_depth \
+  --admin $ADMIN_ADDRESS \
+  --max_depth 3
+
+stellar contract invoke --id $CONTRACT_ID -- get_max_forward_depth
+# → 3
+```
 
 **Do fees apply to forwarding?**
 
@@ -2201,7 +2270,21 @@ assert_eq!(
 
 **`trigger_auto_escrow(env: &Env, payment_id: u64) -> Result<(), Error>`**
 
-Internal function (not a Soroban contract entry point — it takes `&Env`, not `Env`, and has no client binding). `complete_payment()` calls it automatically after a payment completes, and ignores its result so a missing/inactive rule never blocks the payment:
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `payment_id` | `u64` | The payment to escrow a share of, under its merchant's auto-escrow rule. |
+
+`complete_payment()` calls this automatically after a payment completes, and ignores its result so a missing or inactive rule never blocks the payment. When the rule applies, `complete_payment` pays the merchant only `net_amount - escrow_amount`, and this call routes the carved-out share to the escrow contract.
+
+It is also a public contract entry point: taking `&Env` doesn't stop it being exported, and it has a client binding. On its own it checks no authorization, and it doesn't check the payment's status. The escrow contract's `create_escrow`, though, requires the payment's **customer** to authorize, so in practice a direct call needs the customer's signature. It runs at most once per payment: after `complete_payment` has triggered it, a direct call fails with `AutoEscrowAlreadyTriggered`. If it is called before the payment completes, `complete_payment` finds it already triggered and carves nothing out, so the merchant is paid in full.
+
+```bash
+stellar contract invoke --id $CONTRACT_ID --source $CUSTOMER_KEY \
+  -- trigger_auto_escrow \
+  --payment_id 42
+```
+
+Results:
 
 - Returns `Error::Payment(PaymentError::NotFound)` if the payment doesn't exist, or if the payment's token does not match the rule's `token`.
 - Returns `Error::Feature(FeatureError::AutoEscrowAlreadyTriggered)` if auto-escrow has already fired for this payment.
@@ -2257,6 +2340,7 @@ Key types referenced by the functions above:
 - **`PaymentStatusEntry`** — `status`, `timestamp`, `actor`; one entry per payment status change.
 - **`SubscriptionSkipUsage`** — `window_start`, `count`; skips used in the current rolling year.
 - **`SubscriptionSeats`** — `quantity`, `unit_amount`; a subscription's seat count and per-seat price (`amount = unit_amount * quantity`).
+- **`BatchRecurringPaymentResult`** — `subscription_id`, `success`, `error_code`; one entry per id from `execute_recurring_payments_batch` (see [Batch Recurring Execution](#batch-recurring-execution-issue-772)).
 
 ---
 
@@ -2368,6 +2452,7 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `ChannelSettled`       | `ChannelSettled`       | `channel_id`, `merchant_amount`, `customer_refund` | `settle_channel()` finalizes settlement on-chain          |
 | `ChannelExpiredClosed` | `ChannelExpiredClosed` | `channel_id`, `refunded_to`                        | `close_channel_expired()` refunds expired channel balance |
 | `ChannelClosedCooperatively` | `ChannelClosedCooperatively` | `channel_id`, `merchant_amount`, `customer_refund`, `nonce` | `close_channel_cooperative()` settles a channel agreed by both parties (Issue #766) |
+| `ChannelToppedUp` | `channel_topped_up` | `channel_id`, `amount`, `new_deposited` | `top_up_channel()` adds funds to an open channel |
 
 ### Split Payment Events
 
@@ -2412,7 +2497,7 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 
 | Event                 | Topic Name            | Payload Fields                                                   | Fires When                                                                 |
 | --------------------- | --------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `AutoEscrowTriggered` | `AutoEscrowTriggered` | `payment_id`, `merchant`, `escrow_id`, `amount`, `escrow_amount` | Payment exceeds merchant's auto-escrow threshold during `create_payment()` |
+| `AutoEscrowTriggered` | `AutoEscrowTriggered` | `payment_id`, `merchant`, `escrow_id`, `amount`, `escrow_amount` | `trigger_auto_escrow()` creates an escrow, normally from `complete_payment()` when the payment meets the merchant's auto-escrow rule |
 
 ### Large Payment Multi-sig Events
 
@@ -2504,14 +2589,37 @@ Errors are grouped into five ranges:
 
 | Range   | Category                                                       |
 | ------- | -------------------------------------------------------------- |
-| 100–126 | `BasicError` — auth, metadata, rate limits, multi-sig setup    |
+| 100–128 | `BasicError` — auth, metadata, rate limits, multi-sig setup, generic input errors |
 | 200–249 | `PaymentError` — payment lifecycle, payment-request, payment-link, merchant-registry and refund-sync violations |
-| 300–320 | `SubscriptionError` — subscription, dunning, skip-cap and pause-limit violations |
+| 300–336 | `SubscriptionError` — subscription, dunning, skip-cap, pause-limit, mandate, seat, transfer and price-lock violations |
 | 400–406 | `ProposalError` — multi-sig proposal violations                |
 | 500–549 | `FeatureError` — channels, splits, loyalty, escrow, escrow auto-completion, forwarding |
 | 550–557 | `FeatureExtError` — open payment request cap, rolling reserve, loyalty tiers, payout holds, payout thresholds |
 
 See [`ERRORS.md`](./ERRORS.md) for the full list.
+
+Errors returned by subscription transfers, batch recurring execution, channel top-ups, forward-depth configuration and auto-escrow:
+
+| Error | Code | Returned by |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | 100 | `transfer_subscription`, `top_up_channel`, `set_recurring_batch_limit`, `set_max_forward_depth` |
+| `BasicError::MultiSigNotInitialized` | 111 | `set_recurring_batch_limit`, `set_max_forward_depth` |
+| `BasicError::ContractPaused` / `FunctionPaused` | 116 / 117 | `top_up_channel`, `set_max_forward_depth` |
+| `BasicError::InvalidAmount` | 121 | `top_up_channel` |
+| `BasicError::InvalidInput` | 127 | `execute_recurring_payments_batch`, `set_recurring_batch_limit` |
+| `PaymentError::NotFound` | 200 | `trigger_auto_escrow` |
+| `PaymentError::InvalidStatus` | 201 | `transfer_subscription` |
+| `SubscriptionError::NotFound` | 300 | `transfer_subscription` |
+| `SubscriptionError::SubscriptionNotTransferable` | 329 | `transfer_subscription` (subscription is `InDunning` or `Suspended`) |
+| `SubscriptionError::InvalidTransferRecipient` | 330 | `transfer_subscription` (`new_customer` is the current customer) |
+| `FeatureError::AutoEscrowRuleNotFound` | 506 | `trigger_auto_escrow` |
+| `FeatureError::AutoEscrowAlreadyTriggered` | 508 | `trigger_auto_escrow` |
+| `FeatureError::ChannelNotFound` | 512 | `top_up_channel` |
+| `FeatureError::ChannelClosed` | 515 | `top_up_channel` |
+| `FeatureError::ChannelExpired` | 516 | `top_up_channel` |
+| `FeatureError::ForwardLoop` | 536 | `set_payment_forward` (chain longer than `get_max_forward_depth()`) |
+
+`execute_recurring_payments_batch` reports per-item failures as compact batch codes, not these numbers. See [Batch Recurring Execution](#batch-recurring-execution-issue-772).
 
 ---
 
