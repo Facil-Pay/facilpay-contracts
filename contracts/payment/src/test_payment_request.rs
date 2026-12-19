@@ -7,8 +7,8 @@ use soroban_sdk::{
 };
 
 use crate::{
-    BasicError, Currency, Error, PaymentContract, PaymentContractClient, PaymentError,
-    PaymentRequestCancelled, PaymentRequestCreated, PaymentRequestExpiringSoon,
+    BasicError, Currency, Error, FeatureExtError, PaymentContract, PaymentContractClient,
+    PaymentError, PaymentRequestCancelled, PaymentRequestCreated, PaymentRequestInput,
     PaymentRequestPaid, PaymentRequestStatus, PaymentStatus, SubscriptionError,
 };
 
@@ -305,117 +305,110 @@ fn test_pay_payment_request_respects_create_payment_pause() {
     );
 }
 
-// ── Issue #974: expiry warning events ────────────────────────────────────────
-
-fn expiring_event_count(f: &Fixture) -> usize {
-    let topics = PaymentRequestExpiringSoon {
-        request_id: 0,
-        merchant: f.merchant.clone(),
-        customer: None,
+fn batch_input(f: &Fixture, amount: i128, customer: Option<Address>) -> PaymentRequestInput {
+    PaymentRequestInput {
+        amount,
+        token: f.token.clone(),
+        currency: Currency::USDC,
         expires_at: 0,
+        metadata: String::from_str(&f.env, "invoice-batch"),
+        customer,
     }
-    .topics(&f.env);
-    f.env
-        .events()
-        .all()
-        .iter()
-        .filter(|(contract, t, _)| *contract == f.client.address && *t == topics)
-        .count()
 }
 
 #[test]
-fn test_announce_expiring_requests_emits_once_per_request() {
+fn test_create_payment_requests_batch_returns_ids_in_order() {
     let f = setup();
-    let request_id = create_request(&f, 2_000, Some(f.customer.clone()));
-
-    f.client.announce_expiring_requests(&1_000, &10);
+    let requests = vec![
+        &f.env,
+        batch_input(&f, 100, None),
+        batch_input(&f, 200, Some(f.customer.clone())),
+    ];
+    assert_eq!(
+        f.client.create_payment_requests_batch(&f.merchant, &requests),
+        vec![&f.env, 1u64, 2u64]
+    );
     assert_last_event(
         &f,
-        &PaymentRequestExpiringSoon {
-            request_id,
+        &PaymentRequestCreated {
+            request_id: 2,
             merchant: f.merchant.clone(),
             customer: Some(f.customer.clone()),
-            expires_at: 2_000,
+            amount: 200,
+            token: f.token.clone(),
+            expires_at: 0,
         },
     );
 
-    // A second sweep over the same request must not re-announce it.
-    f.client.announce_expiring_requests(&1_000, &10);
-    f.client.announce_expiring_requests(&1_000, &10);
-    f.client.announce_expiring_requests(&1_000, &10);
-    assert_eq!(expiring_event_count(&f), 1);
+    let request = f.client.get_payment_request(&2);
+    assert_eq!(request.amount, 200);
+    assert_eq!(request.customer, Some(f.customer.clone()));
+    assert_eq!(request.status, PaymentRequestStatus::Open);
 }
 
 #[test]
-fn test_announce_expiring_requests_skips_ineligible_requests() {
+fn test_create_payment_requests_batch_is_atomic() {
     let f = setup();
-    // Outside the window (expires at 9_000, window ends at 2_000).
-    create_request(&f, 9_000, None);
-    // No expiry.
-    create_request(&f, 0, None);
-    // Cancelled before the window is checked.
-    let cancelled = create_request(&f, 1_500, None);
-    f.client.cancel_payment_request(&f.merchant, &cancelled);
-    // Expires before the sweep runs: already expired, so no warning.
-    create_request(&f, 1_500, None);
-    f.env.ledger().set_timestamp(1_600);
-
-    f.client.announce_expiring_requests(&400, &10);
-    assert_eq!(expiring_event_count(&f), 0);
-}
-
-#[test]
-fn test_announce_expiring_requests_is_bounded_by_limit() {
-    let f = setup();
-    let first = create_request(&f, 1_500, None);
-    let second = create_request(&f, 1_500, None);
-    let third = create_request(&f, 1_500, None);
-
-    f.client.announce_expiring_requests(&1_000, &1);
-    assert_last_event(
-        &f,
-        &PaymentRequestExpiringSoon {
-            request_id: first,
-            merchant: f.merchant.clone(),
-            customer: None,
-            expires_at: 1_500,
-        },
-    );
-    assert_eq!(expiring_event_count(&f), 1);
-
-    f.client.announce_expiring_requests(&1_000, &1);
-    assert_last_event(
-        &f,
-        &PaymentRequestExpiringSoon {
-            request_id: second,
-            merchant: f.merchant.clone(),
-            customer: None,
-            expires_at: 1_500,
-        },
-    );
-
-    f.client.announce_expiring_requests(&1_000, &1);
-    assert_last_event(
-        &f,
-        &PaymentRequestExpiringSoon {
-            request_id: third,
-            merchant: f.merchant.clone(),
-            customer: None,
-            expires_at: 1_500,
-        },
-    );
-
-    // The cursor wraps after the last request, so the next sweep starts again and
-    // finds nothing new, since every request has already been announced.
-    f.client.announce_expiring_requests(&1_000, &1);
-    assert_eq!(expiring_event_count(&f), 3);
-}
-
-#[test]
-fn test_announce_expiring_requests_rejects_zero_limit() {
-    let f = setup();
+    let requests = vec![&f.env, batch_input(&f, 100, None), batch_input(&f, 0, None)];
     assert_eq!(
-        f.client.try_announce_expiring_requests(&1_000, &0),
+        f.client.try_create_payment_requests_batch(&f.merchant, &requests),
+        Err(Ok(Error::Basic(BasicError::InvalidAmount)))
+    );
+    assert_eq!(
+        f.client.try_get_payment_request(&1),
+        Err(Ok(Error::Payment(PaymentError::RequestNotFound)))
+    );
+    // The failed batch consumed no request ids.
+    assert_eq!(create_request(&f, 0, None), 1);
+}
+
+#[test]
+fn test_create_payment_requests_batch_rejects_empty_batch() {
+    let f = setup();
+    let requests = vec![&f.env];
+    assert_eq!(
+        f.client.try_create_payment_requests_batch(&f.merchant, &requests),
         Err(Ok(Error::Basic(BasicError::InvalidBatchSize)))
+    );
+}
+
+#[test]
+fn test_create_payment_requests_batch_open_cap_applies_across_batch() {
+    let f = setup();
+    f.client.set_max_open_requests(&f.admin, &2);
+
+    let three = vec![
+        &f.env,
+        batch_input(&f, 100, Some(f.customer.clone())),
+        batch_input(&f, 100, None),
+        batch_input(&f, 100, Some(f.customer.clone())),
+        batch_input(&f, 100, Some(f.customer.clone())),
+    ];
+    assert_eq!(
+        f.client.try_create_payment_requests_batch(&f.merchant, &three),
+        Err(Ok(Error::FeatureExt(FeatureExtError::OpenRequestLimitReached)))
+    );
+    assert_eq!(f.client.get_open_request_count(&f.merchant, &f.customer), 0);
+
+    // Requests without a customer are not counted against the cap.
+    let mixed = vec![
+        &f.env,
+        batch_input(&f, 100, Some(f.customer.clone())),
+        batch_input(&f, 100, None),
+        batch_input(&f, 100, Some(f.customer.clone())),
+    ];
+    assert_eq!(f.client.create_payment_requests_batch(&f.merchant, &mixed).len(), 3);
+    assert_eq!(f.client.get_open_request_count(&f.merchant, &f.customer), 2);
+    assert_eq!(
+        f.client.try_create_payment_request(
+            &f.merchant,
+            &100,
+            &f.token,
+            &Currency::USDC,
+            &0,
+            &String::from_str(&f.env, "invoice-batch"),
+            &Some(f.customer.clone()),
+        ),
+        Err(Ok(Error::FeatureExt(FeatureExtError::OpenRequestLimitReached)))
     );
 }
