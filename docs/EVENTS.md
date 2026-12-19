@@ -315,6 +315,7 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `SubscriptionResumed` | `subscription_resumed` | `subscription_id: u64`<br>`next_payment_at: u64` | `execute_recurring_payment`, `resume_subscription` |
 | `SubscriptionResumedProrated` | `subscription_resumed_prorated` | `subscription_id: u64`<br>`pause_duration: u64`<br>`new_next_billing_date: u64`<br>`prorated_amount: i128` | `resume_subscription` |
 | `SubscriptionSeatBoundsSet` | `subscription_seat_bounds_set` | `subscription_id: u64`<br>`merchant: Address`<br>`min_seats: Option<u32>`<br>`max_seats: Option<u32>` | `set_subscription_seat_bounds` |
+| `SubscriptionSeatTiersSet` | `subscription_seat_tiers_set` | `subscription_id: u64`<br>`merchant: Address`<br>`tiers: Vec<(u32, i128)>` | `set_seat_price_tiers` |
 | `SubscriptionSuspended` | `subscription_suspended` | `subscription_id: u64`<br>`reason: String` | `execute_recurring_payment`, `retry_failed_payment` |
 | `SubscriptionTokenChanged` | `subscription_token_changed` | `subscription_id: u64`<br>`new_token: Address` | `change_subscription_token` |
 | `SubscriptionTransferred` | `subscription_transferred` | `subscription_id: u64`<br>`from_customer: Address`<br>`to_customer: Address`<br>`transferred_by: Address`<br>`transferred_at: u64` | `transfer_subscription` |

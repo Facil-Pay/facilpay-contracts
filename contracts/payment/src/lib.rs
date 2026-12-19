@@ -138,6 +138,8 @@ pub enum SubscriptionKey {
     SeatCredit(u64),
     // Issue #902: merchant-set min/max seat bounds
     SeatBounds(u64),
+    // Issue #952: merchant-set graduated seat price tiers
+    SeatTiers(u64),
     // Issue #770: churn reason recorded on cancellation
     CancellationReason(u64),
 }
@@ -322,6 +324,8 @@ pub enum SubscriptionError {
     // Issue #902: seat bounds on seat-based subscriptions
     SeatsOutOfBounds = 335,
     InvalidSeatBounds = 336,
+    // Issue #952: seat price tiers must be ascending with positive prices
+    InvalidSeatTiers = 337,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1799,6 +1803,15 @@ pub struct SubscriptionSeatBoundsSet {
     pub merchant: Address,
     pub min_seats: Option<u32>,
     pub max_seats: Option<u32>,
+}
+
+// Issue #952: merchant set graduated seat price tiers on a subscription
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionSeatTiersSet {
+    pub subscription_id: u64,
+    pub merchant: Address,
+    pub tiers: Vec<(u32, i128)>,
 }
 
 // issue #753: seat count changed mid-cycle
@@ -15044,10 +15057,13 @@ impl PaymentContract {
 
         let mut seats = Self::load_subscription_seats(&env, &sub);
         let old_quantity = seats.quantity;
-        let new_amount = seats
-            .unit_amount
-            .checked_mul(new_quantity as i128)
-            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+        let new_amount = match Self::get_seat_price_tiers(env.clone(), subscription_id) {
+            Some(tiers) => Self::graduated_seat_amount(&tiers, new_quantity)?,
+            None => seats
+                .unit_amount
+                .checked_mul(new_quantity as i128)
+                .ok_or(Error::Payment(PaymentError::BillingOverflow))?,
+        };
 
         let now = env.ledger().timestamp();
         let in_trial = sub.trial_data.ends_at > 0 && now < sub.trial_data.ends_at;
@@ -15190,6 +15206,88 @@ impl PaymentContract {
             .get(&DataKey::Subscription(SubscriptionKey::SeatBounds(
                 subscription_id,
             )))
+    }
+
+    /// Set or replace the graduated seat price tiers on a subscription (#952).
+    ///
+    /// Each tier is `(up_to, unit_price)`: seats above the previous tier's
+    /// `up_to` and up to this tier's `up_to` are priced at `unit_price`. For
+    /// example `[(10, 10), (50, 8)]` prices 20 seats at `10 * 10 + 10 * 8 = 180`.
+    /// Tiers are applied by `update_subscription_quantity`; the current charge
+    /// is unchanged until the next quantity update. Passing an empty list
+    /// removes the tiers, returning the subscription to flat per-seat pricing.
+    ///
+    /// # Errors
+    /// `NotFound` if the subscription does not exist, `Unauthorized` if the
+    /// caller is not its merchant, `InvalidSeatTiers` if the tiers are not
+    /// strictly ascending by `up_to` (starting above 0) or a price is not positive.
+    pub fn set_seat_price_tiers(
+        env: Env,
+        merchant: Address,
+        subscription_id: u64,
+        tiers: Vec<(u32, i128)>,
+    ) -> Result<(), Error> {
+        merchant.require_auth();
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+        if sub.merchant != merchant {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        let mut prev_up_to: u32 = 0;
+        for (up_to, unit_price) in tiers.iter() {
+            if up_to <= prev_up_to || unit_price <= 0 {
+                return Err(Error::Subscription(SubscriptionError::InvalidSeatTiers));
+            }
+            prev_up_to = up_to;
+        }
+        let key = DataKey::Subscription(SubscriptionKey::SeatTiers(subscription_id));
+        if tiers.is_empty() {
+            env.store().remove(&key);
+        } else {
+            env.store().set(&key, &tiers);
+        }
+        (SubscriptionSeatTiersSet {
+            subscription_id,
+            merchant,
+            tiers,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Graduated seat price tiers on a subscription, or `None` if it uses flat
+    /// per-seat pricing (#952).
+    pub fn get_seat_price_tiers(env: Env, subscription_id: u64) -> Option<Vec<(u32, i128)>> {
+        env.store()
+            .get(&DataKey::Subscription(SubscriptionKey::SeatTiers(
+                subscription_id,
+            )))
+    }
+
+    /// Total price for `quantity` seats under graduated `tiers` (#952).
+    ///
+    /// Errors with `SeatsOutOfBounds` if `quantity` is above the last tier's
+    /// `up_to`, since no tier prices those seats.
+    fn graduated_seat_amount(tiers: &Vec<(u32, i128)>, quantity: u32) -> Result<i128, Error> {
+        let mut total: i128 = 0;
+        let mut floor: u32 = 0;
+        for (up_to, unit_price) in tiers.iter() {
+            let seats_in_tier = quantity.min(up_to).saturating_sub(floor);
+            let amount = (seats_in_tier as i128)
+                .checked_mul(unit_price)
+                .and_then(|a| total.checked_add(a))
+                .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+            total = amount;
+            floor = up_to;
+        }
+        if quantity > floor {
+            return Err(Error::Subscription(SubscriptionError::SeatsOutOfBounds));
+        }
+        Ok(total)
     }
 
     /// Seat record for a subscription, defaulting to one seat at the full
@@ -18660,6 +18758,9 @@ mod test_partial_payment_request;
 
 #[cfg(test)]
 mod test_seat_bounds;
+
+#[cfg(test)]
+mod test_seat_tiers;
 
 #[cfg(test)]
 mod test_merchant_registry;

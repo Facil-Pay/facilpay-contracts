@@ -746,6 +746,8 @@ A subscription bills `unit_amount * quantity` per cycle, so merchants can bill p
 | `get_subscription_seat_credit(subscription_id)` | Returns the unused proration credit (`0` if none) that will be deducted from the next recurring charges. |
 | `set_subscription_seat_bounds(merchant, subscription_id, min_seats, max_seats)` | **(Issue #902)** Merchant (must authorize) sets or updates optional seat bounds. See [Seat Bounds](#seat-bounds-issue-902). |
 | `get_subscription_seat_bounds(subscription_id)` | **(Issue #902)** Returns `Option<SeatBounds { min_seats: Option<u32>, max_seats: Option<u32> }>`; `None` if unbounded. |
+| `set_seat_price_tiers(merchant, subscription_id, tiers)` | **(Issue #952)** Merchant (must authorize) sets or replaces graduated seat price tiers `Vec<(up_to: u32, unit_price: i128)>`. An empty list removes them. See [Seat Price Tiers](#seat-price-tiers-issue-952). |
+| `get_seat_price_tiers(subscription_id)` | **(Issue #952)** Returns `Option<Vec<(u32, i128)>>`; `None` if the subscription uses flat per-seat pricing. |
 
 | Parameter | Type | Rule |
 | --- | --- | --- |
@@ -764,6 +766,16 @@ How it works:
 
 Example: a 30-day subscription at 10 per seat, 5 seats (`amount = 50`), with proration enabled. Ten days before the next billing date the customer calls `update_subscription_quantity(customer, id, 8)`: `amount` becomes 80 and `(80 - 50) * 10 / 30 = 10` is charged now. Calling it again with `2` the same day sets `amount = 20` and stores a credit of `(20 - 80) * 10 / 30 = -20`, so the next charge of 20 is fully covered.
 
+#### Seat Price Tiers (Issue #952)
+
+With tiers set, the seat price is graduated rather than flat: seats within each tier's band are priced at that tier's `unit_price`. For tiers `[(10, 10), (50, 8)]`, 1–10 seats cost 10 each and 11–50 seats cost 8 each, so 20 seats cost `10 * 10 + 10 * 8 = 180`.
+
+- **Validation.** Tiers must be strictly ascending by `up_to` (the first `up_to` must be at least 1) and every `unit_price` must be positive. Otherwise `set_seat_price_tiers` returns `InvalidSeatTiers`.
+- **Range.** Quantities above the last tier's `up_to` are rejected by `update_subscription_quantity` with `SeatsOutOfBounds`.
+- **When applied.** `update_subscription_quantity` computes the new `amount` and the proration from the tiers. Setting tiers does not change the current charge; the next quantity update does.
+- **Flat pricing.** Subscriptions without tiers keep `unit_amount * quantity`. `SubscriptionSeats.unit_amount` is not used for billing while tiers are set.
+- **Price proposals.** Applying a price proposal to a tiered subscription sets `amount = new_price * quantity` and does not apply the tiers.
+
 | Error | Code | When |
 | --- | --- | --- |
 | `BasicError::Unauthorized` | `100` | Caller is not the subscription's customer |
@@ -773,7 +785,8 @@ Example: a 30-day subscription at 10 per seat, 5 seats (`amount = 50`), with pro
 | `SubscriptionError::NotActive` | `301` | The subscription is not `Active` (paused, in dunning, cancelled, …) |
 | `SubscriptionError::MerchantPaused` | `317` | A prorated charge is due but the merchant is paused |
 | `SubscriptionError::InvalidQuantity` | `328` | `new_quantity` is `0` |
-| `SubscriptionError::SeatsOutOfBounds` | `335` | `new_quantity` is below `min_seats` or above `max_seats` (#902) |
+| `SubscriptionError::SeatsOutOfBounds` | `335` | `new_quantity` is below `min_seats` or above `max_seats` (#902), or above the last seat price tier's `up_to` (#952) |
+| `SubscriptionError::InvalidSeatTiers` | `337` | `set_seat_price_tiers`: tiers are not strictly ascending by `up_to`, or a price is not positive (#952) |
 | `FeatureError::SpendLimitExceeded` | `527` | The prorated charge would exceed the customer's spend limit |
 
 Emits `SubscriptionQuantityChanged { subscription_id, old_quantity, new_quantity, unit_amount, new_amount, proration_amount }`. `proration_amount` is positive when charged, negative when credited, and `0` when nothing was prorated.
@@ -1814,6 +1827,7 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `RecurringPaymentFailed`   | `RecurringPaymentFailed`   | `subscription_id`, `retry_count`                                | `execute_recurring_payment()` fails and enters dunning  |
 | `SubscriptionCancelled`    | `SubscriptionCancelled`    | `subscription_id`, `cancelled_by`                               | `cancel_subscription()` terminates subscription         |
 | `SubscriptionQuantityChanged` | `subscription_quantity_changed` | `subscription_id`, `old_quantity`, `new_quantity`, `unit_amount`, `new_amount`, `proration_amount` | `update_subscription_quantity()` changes the seat count |
+| `SubscriptionSeatTiersSet` | `subscription_seat_tiers_set` | `subscription_id`, `merchant`, `tiers` (`Vec<(u32, i128)>`) | `set_seat_price_tiers()` sets or clears tiers (#952) |
 
 ### Subscription Trial & Pause Events
 
