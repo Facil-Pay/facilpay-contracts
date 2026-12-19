@@ -94,10 +94,11 @@ The private `weighted_auto_resolve` function sums evidence weights separately fo
 - create_escrow: Initializes a new escrow agreement with locked funds, terms, and designated participants.
 - create_escrow_with_reference: Same as create_escrow, but links the escrow to an off-chain order reference that is unique per merchant. See [Order References](#order-references).
 - create_hashlock_escrow: Creates an escrow released by revealing a SHA-256 preimage; see [Hashlock Escrows](#hashlock-escrows-issue-877).
-- claim_hashlock_escrow: Merchant reveals the preimage to release a hashlock escrow.
+- claim_hashlock_escrow: Any relayer reveals the preimage to release a hashlock escrow to the merchant, optionally earning a tip.
 - refund_hashlock_escrow: Customer reclaims funds from an unclaimed hashlock escrow after its timeout.
 - set_merchant_cooling_off: Admin-only. Sets a per-merchant customer cooling-off window; see [Merchant Cooling-Off](#merchant-cooling-off-issue-878).
 - cancel_within_cooling_off: Customer cancels an unaccepted escrow during the cooling-off window for a full refund.
+- set_escrow_payout_address: Merchant sets the address that releases of its future escrows are paid to; see [Merchant escrow payout address](#merchant-escrow-payout-address-issue-988).
 - get_escrow_by_reference: Looks up an escrow by merchant and order reference.
 - get_escrow_reference: Returns the order reference an escrow was created with, if any.
 - release_escrow: Releases the held funds to the recipient once the agreed-upon conditions are successfully met.
@@ -192,6 +193,45 @@ Fees are **not** charged when `get_effective_escrow_fee_config` is called — th
 4. The escrow is released via `release_escrow`. The fee is computed from the escrow's own snapshot: `fee_amount = 1_000 * 250 / 10_000 = 25` USDC. The merchant receives `1_000 - 25 = 975` USDC. `EscrowFeeCollected { escrow_id, fee_amount: 25_0000000, recipient: <contract address> }` is emitted.
 5. Because `fee_recipient` resolved to the contract's own address, the 25 USDC is not transferred anywhere yet — it is added to the running total returned by `get_accumulated_escrow_fees(env, <USDC address>)`.
 6. Later, an admin calls `withdraw_escrow_fees(env, admin, <USDC address>, <treasury address>)`, which transfers the full accumulated balance (25 USDC, plus whatever else has accumulated from other released escrows since the last withdrawal) to the treasury address, zeroes the accumulated balance, and emits `EscrowFeesWithdrawn { amount: 25_0000000, withdrawn_by: admin }`.
+
+### Volume-based fee rebates (Issue #990)
+
+Merchants with high settled volume can earn back part of the escrow fees they generate. The programme is configured per contract and tracked per merchant and per token.
+
+#### Configuration
+
+- `EscrowFeeRebateConfig { volume_threshold: i128, rebate_bps: u32, period_seconds: u64 }` is stored by `configure_escrow_fee_rebate`. Once configured, it stays active; to turn rebates off, set `rebate_bps` to `0`.
+- A merchant's settled volume is counted per token in a rolling window of `period_seconds`. The window resets once `period_seconds` has elapsed since `period_start`.
+- When a fee is retained by the contract (see *When fees are charged* above) and the merchant's `period_volume` in that window is **strictly greater** than `volume_threshold`, the merchant accrues `fee_amount * rebate_bps / 10000`. Volume at or below the threshold earns nothing.
+
+#### Functions
+
+| Function | Parameters | Returns | Auth | Errors |
+| --- | --- | --- | --- | --- |
+| `configure_escrow_fee_rebate` | `env: Env`, `admin: Address`, `volume_threshold: i128`, `rebate_bps: u32`, `period_seconds: u64` | `Result<(), Error>` | `admin` must authorize and be a multisig admin | `Error::Basic(BasicError::NotAnAdmin)`; `Error::Basic(BasicError::InvalidBps)` if `rebate_bps > 10000`; `Error::Action(ActionError::InvalidFeeRebateConfig)` if `volume_threshold < 0` or `period_seconds == 0`; `ContractPaused`. |
+| `get_escrow_rebate_accrual` | `env: Env`, `merchant: Address`, `token: Address` | `Option<EscrowFeeRebateAccrual>` (`period_start: u64`, `period_volume: i128`, `accrued_rebate: i128`) | None | None. `None` if the merchant has never settled an escrow in `token` while the programme was configured. |
+| `claim_escrow_fee_rebate` | `env: Env`, `merchant: Address`, `token: Address` | `Result<i128, Error>`: the amount paid | `merchant` must authorize | `Error::Action(ActionError::EscrowFeeRebateNotConfigured)` if the programme was never configured; `Error::Action(ActionError::NoEscrowFeeRebateAvailable)` if nothing is claimable in `token`; `ContractPaused`. |
+
+#### Claim semantics
+
+- Rebates are paid out of `AccumulatedFees(token)`, the same pool `withdraw_escrow_fees` drains. A claim transfers `min(accrued_rebate, accumulated fees)`, so a payout never exceeds the fees the contract holds. Any remainder stays accrued for a later claim.
+- A claim reduces both the accumulated fee balance and the merchant's `accrued_rebate` by the paid amount. It does not reset the volume window.
+- Unclaimed rebates survive period rollovers. Only `period_start` and `period_volume` reset.
+- Because `rebate_bps` is capped at `10000`, a single accrual never exceeds the fee it came from.
+
+### Fee rebate events
+
+| Event | Fields | Emitted by |
+| --- | --- | --- |
+| `EscrowFeeRebateClaimed` | `merchant: Address`, `token: Address`, `amount: i128` | `claim_escrow_fee_rebate`, only when the payout is non-zero |
+
+### Fee rebate errors
+
+| Error | Code | When |
+| --- | --- | --- |
+| `ActionError::InvalidFeeRebateConfig` | `349` | `configure_escrow_fee_rebate`: negative `volume_threshold` or zero `period_seconds` |
+| `ActionError::EscrowFeeRebateNotConfigured` | `350` | `claim_escrow_fee_rebate` before `configure_escrow_fee_rebate` has run |
+| `ActionError::NoEscrowFeeRebateAvailable` | `351` | `claim_escrow_fee_rebate`: no accrual, zero accrual, or no fees left in `token` to pay it from |
 
 ---
 
@@ -1337,11 +1377,11 @@ Hashlock escrows support atomic cross-chain or off-chain-delivery flows: funds a
 
 | Function | Parameters | Description |
 |---|---|---|
-| `create_hashlock_escrow(customer, merchant, amount, token, hash, timeout)` | `hash: BytesN<32>` = expected `sha256(preimage)`; `timeout: u64` = absolute ledger timestamp after which the customer may reclaim. | Customer must authorize. Funds are locked in a standard `Locked` escrow, with `timeout` used as the expiry. Emits `HashlockEscrowCreated { escrow_id, hash, timeout }`. |
-| `claim_hashlock_escrow(merchant, escrow_id, preimage)` | `preimage: Bytes` | Merchant must authorize and the escrow must be `Locked`. Verifies `sha256(preimage) == hash`, marks the escrow `Released`, transfers the full amount to the merchant and emits `HashlockEscrowClaimed { escrow_id, merchant, preimage }` — the revealed preimage is included in the event. |
+| `create_hashlock_escrow(customer, merchant, amount, token, hash, timeout, relayer_tip)` | `hash: BytesN<32>` = expected `sha256(preimage)`; `timeout: u64` = absolute ledger timestamp after which the customer may reclaim; `relayer_tip: i128` = fixed tip paid to the claim submitter out of `amount` (`0` for none, must satisfy `0 <= relayer_tip <= amount`). | Customer must authorize. Funds are locked in a standard `Locked` escrow, with `timeout` used as the expiry. Emits `HashlockEscrowCreated { escrow_id, hash, timeout }`. |
+| `claim_hashlock_escrow(relayer, escrow_id, preimage)` | `relayer: Address` = the caller submitting the claim (receives the tip); `preimage: Bytes` | `relayer` must authorize (any address may submit) and the escrow must be `Locked`. Verifies `sha256(preimage) == hash`, marks the escrow `Released`, transfers `amount - relayer_tip` to the stored merchant and `relayer_tip` to `relayer` (skipped when the tip is `0`). Emits `HashlockEscrowClaimed { escrow_id, merchant, relayer, preimage }` — the revealed preimage is included in the event. |
 | `refund_hashlock_escrow(customer, escrow_id)` | — | Customer must authorize. Allowed only at/after `timeout` while the escrow is still `Locked`; marks it `Cancelled`, refunds the customer in full and emits `HashlockEscrowRefunded { escrow_id, customer, amount }`. |
 
-**Errors:** `InvalidPreimage` (236) for a wrong preimage — no state or funds change; `NotFound` (200) when no hashlock parameters exist; `InvalidStatus` (201) if the escrow is not Locked or the caller is not the expected party; `TimeoutNotReached` (204) for a claim after the timeout or a refund before it. Creation also uses the standard `create_escrow` validation errors. **Events:** `HashlockEscrowCreated`, `HashlockEscrowClaimed` (includes the preimage), `HashlockEscrowRefunded`, plus the normal escrow status-index update.
+**Errors:** `InvalidPreimage` (236) for a wrong preimage — no state or funds change; `NotFound` (200) when no hashlock parameters exist; `InvalidStatus` (201) if the escrow is not Locked or the caller is not the expected party; `TimeoutNotReached` (204) for a claim after the timeout or a refund before it; `InvalidRelayerTip` (352) when `relayer_tip` is negative or exceeds the escrow `amount`. Creation also uses the standard `create_escrow` validation errors. **Events:** `HashlockEscrowCreated`, `HashlockEscrowClaimed` (includes the preimage), `HashlockEscrowRefunded`, plus the normal escrow status-index update.
 
 ## Merchant Cooling-Off (issue #878)
 
@@ -1353,6 +1393,34 @@ An admin can give customers a window to undo a mistaken payment before the merch
 | `cancel_within_cooling_off(customer, escrow_id)` | — | Customer must authorize. Refunds the full amount and marks the escrow `Cancelled` only while `now < created_at + cooling_off_seconds` and the merchant has not accepted the escrow. Emits `CancelledWithinCoolingOff { escrow_id, customer, amount }`. |
 
 **Errors:** `CoolingOffNotConfigured` (237) when the merchant has no configured window, `CoolingOffWindowEnded` (238) at/after the deadline, `CoolingOffMerchantAccepted` (239) once the merchant has accepted, plus `NotFound`/`InvalidStatus` for unknown or non-Locked escrows and `NotAnAdmin` for a non-admin setter. **Events:** `CoolingOffConfigUpdated`, `CancelledWithinCoolingOff`.
+
+## Merchant escrow payout address (issue #988)
+
+A merchant that receives into a cold wallet can have releases paid there directly, instead of sweeping each escrow by hand.
+
+| Function | Parameters | Description |
+|---|---|---|
+| `set_escrow_payout_address(merchant, payout_address)` | `merchant: Address`, `payout_address: Address` | Merchant must authorize. Stores `payout_address` as the merchant's payout destination and emits `EscrowPayoutAddressSet { merchant, payout_address }`. |
+
+**Snapshot semantics:** each escrow records the payout address that is current when it is created. Changing the address later does not affect escrows that already exist, so in-flight transfers are never redirected. Escrows created before any address was set pay the merchant. If an escrow's merchant is later changed (`change_merchant` or the beneficiary transfer), the release pays the new merchant directly.
+
+**Release paths** that pay the merchant use the snapshotted address: `release_escrow` (and delegated or queued releases that call it), `release_partial`, `release_milestone`, `release_vested_amount`, `release_multi_token_escrow`, `release_sub_account`, and `claim_hashlock_escrow`. The `EscrowReleased` and `EscrowPartiallyReleased` `recipient` fields report the address that was paid. Dispute resolutions and refunds are unchanged and still go to the merchant.
+
+**Errors:** `ActionError::InvalidPayoutAddress` (353) when `payout_address` is this contract's own address, since funds sent there could never be released. `ContractPaused` when paused.
+
+## Merchant-scoped escrow hooks (issue #987)
+
+`register_escrow_hook` (see the hook errors in `ActionError codes 317–338`) fires for every escrow on the platform. A merchant-scoped hook fires only for escrows whose merchant is the scoped merchant. Unscoped hooks are unchanged.
+
+| Function | Parameters | Description |
+|---|---|---|
+| `register_merchant_escrow_hook(caller, subscriber, merchant, events)` | `caller: Address`, `subscriber: Address`, `merchant: Address`, `events: Vec<EscrowEventType>` | `caller` must authorize and must be `merchant` or a multisig admin. `subscriber` must answer the `ping` check. Returns the new `hook_id`. Each event in `events` is delivered to `subscriber` via `on_escrow_event` only for escrows whose merchant is `merchant`. |
+
+**Behaviour:** the scope is checked when an event fires, against the escrow's current merchant. Only the subscriber can deregister the hook (`deregister_escrow_hook`), as for unscoped hooks. The per-event limit (`MaxHooksPerEventReached`) counts scoped and unscoped hooks together.
+
+**Errors:** `BasicError::Unauthorized` (100) when `caller` is neither `merchant` nor a multisig admin. `ContractPaused` when paused. The `register_escrow_hook` errors `InvalidStatus`, `InvalidHookAddress` (322) and `MaxHooksPerEventReached` (321) also apply.
+
+**Events:** `MerchantEscrowHookRegistered { hook_id, subscriber, merchant, event_count }` (topic `merchant_escrow_hook_registered`) on success. It is emitted instead of `EscrowHookRegistered`. Deregistration emits `EscrowHookDeregistered` as before.
 
 ## Partial release (issue #687)
 

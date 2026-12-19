@@ -113,6 +113,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `EscrowHookDeregistered` | `escrow_hook_deregistered` | `hook_id: u64`<br>`subscriber: Address` | `deregister_escrow_hook` |
 | `EscrowHookInvocationFailed` | `escrow_hook_invocation_failed` | `hook_id: u64`<br>`subscriber: Address`<br>`event_type: EscrowEventType`<br>`escrow_id: u64` | `invoke_escrow_hooks` (internal, used by `approve_release_as_delegate`, `auto_resolve_with_oracle`, `batch_release_escrows`, `create_child_escrow`, `create_escrow`, `create_escrow_with_beneficiaries`, `create_escrow_with_multisig`, `create_escrow_with_reference`, `create_hashlock_escrow`, `dispute_escrow_with_reason`, `execute_queued_action`, `refund_escrow`, `refund_escrow_to`, `release_escrow`, `request_mutual_cancel`, `resolve_dispute`, `resolve_dispute_split`) |
 | `EscrowHookRegistered` | `escrow_hook_registered` | `hook_id: u64`<br>`subscriber: Address`<br>`event_count: u32` | `register_escrow_hook` |
+| `MerchantEscrowHookRegistered` | `merchant_escrow_hook_registered` | `hook_id: u64`<br>`subscriber: Address`<br>`merchant: Address`<br>`event_count: u32` | `register_merchant_escrow_hook` |
 | `EscrowNoteAdded` | `escrow_note_added` | `escrow_id: u64`<br>`author: Address`<br>`content_hash: BytesN<32>` | `add_escrow_note` |
 | `EscrowPartiallyDisputed` | `escrow_partially_disputed` | `escrow_id: u64`<br>`disputed_by: Address`<br>`disputed_amount: i128`<br>`released_amount: i128`<br>`reason: u32` | `dispute_escrow_partial` |
 | `EscrowPartiallyReleased` | `escrow_partially_released` | `escrow_id: u64`<br>`recipient: Address`<br>`amount: i128`<br>`released_total: i128`<br>`token: Address` | `release_partial` |
@@ -129,7 +130,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `EvidenceSubmitted` | `evidence_submitted` | `escrow_id: u64`<br>`submitter: Address`<br>`ipfs_hash: String` | `append_evidence_entry` (internal, used by `submit_evidence`, `submit_evidence_with_proof`) |
 | `FunctionPausedEvent` | `function_paused_event` | `function_name: String`<br>`paused_by: Address`<br>`reason: String` | `pause_function` |
 | `FunctionUnpausedEvent` | `function_unpaused_event` | `function_name: String`<br>`unpaused_by: Address` | `unpause_function` |
-| `HashlockEscrowClaimed` | `hashlock_escrow_claimed` | `escrow_id: u64`<br>`merchant: Address`<br>`preimage: Bytes` | `claim_hashlock_escrow` |
+| `HashlockEscrowClaimed` | `hashlock_escrow_claimed` | `escrow_id: u64`<br>`merchant: Address`<br>`relayer: Address`<br>`preimage: Bytes` | `claim_hashlock_escrow` |
 | `HashlockEscrowCreated` | `hashlock_escrow_created` | `escrow_id: u64`<br>`hash: BytesN<32>`<br>`timeout: u64` | `create_hashlock_escrow` |
 | `HashlockEscrowRefunded` | `hashlock_escrow_refunded` | `escrow_id: u64`<br>`customer: Address`<br>`amount: i128` | `refund_hashlock_escrow` |
 | `KeeperReward` | `keeper_reward` | `escrow_id: u64`<br>`keeper: Address`<br>`reward_amount: i128`<br>`trigger_type: String` | `expire_escrow`, `trigger_watchdog_release` |
