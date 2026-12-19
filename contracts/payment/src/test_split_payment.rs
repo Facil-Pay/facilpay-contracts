@@ -36,10 +36,12 @@ fn test_valid_split_payment() {
     let r1 = SplitRecipient {
         address: merchant.clone(),
         share_bps: 7000,
+        fixed_amount: None,
     };
     let r2 = SplitRecipient {
         address: admin.clone(),
         share_bps: 3000,
+        fixed_amount: None,
     };
     let mut recipients = Vec::new(&env);
     recipients.push_back(r1);
@@ -77,10 +79,12 @@ fn test_invalid_split_shares() {
     recipients.push_back(SplitRecipient {
         address: merchant.clone(),
         share_bps: 5000,
+        fixed_amount: None,
     });
     recipients.push_back(SplitRecipient {
         address: admin.clone(),
         share_bps: 4000,
+        fixed_amount: None,
     }); // total = 9000, not 10000
 
     let result = client.try_create_split_payment(&customer, &merchant, &1000, &token, &recipients);
@@ -106,6 +110,7 @@ fn test_too_many_recipients() {
         recipients.push_back(SplitRecipient {
             address: Address::generate(&env),
             share_bps: if i < 10 { 900 } else { 1000 },
+            fixed_amount: None,
         });
     }
 
@@ -131,6 +136,7 @@ fn test_double_execution_rejected() {
     recipients.push_back(SplitRecipient {
         address: merchant.clone(),
         share_bps: 10000,
+        fixed_amount: None,
     });
 
     let payment_id = client.create_split_payment(&customer, &merchant, &1000, &token, &recipients);
@@ -165,6 +171,7 @@ fn test_split_with_sender_as_recipient_is_rejected() {
     recipients.push_back(SplitRecipient {
         address: customer.clone(),
         share_bps: 10000,
+        fixed_amount: None,
     });
 
     let result = client.try_create_split_payment(&customer, &merchant, &1000, &token, &recipients);
@@ -193,10 +200,12 @@ fn test_split_with_sender_as_partial_recipient_is_rejected() {
     recipients.push_back(SplitRecipient {
         address: merchant.clone(),
         share_bps: 9900,
+        fixed_amount: None,
     });
     recipients.push_back(SplitRecipient {
         address: customer.clone(), // sender sneaks in as a recipient
         share_bps: 100,
+        fixed_amount: None,
     });
     let _ = other;
 
@@ -224,10 +233,12 @@ fn test_valid_split_with_distinct_recipients_succeeds() {
     recipients.push_back(SplitRecipient {
         address: recipient_a.clone(),
         share_bps: 6000,
+        fixed_amount: None,
     });
     recipients.push_back(SplitRecipient {
         address: recipient_b.clone(),
         share_bps: 4000,
+        fixed_amount: None,
     });
 
     let payment_id =
@@ -265,10 +276,12 @@ fn test_split_below_min_amount_rejected() {
     recipients.push_back(SplitRecipient {
         address: merchant.clone(),
         share_bps: 9900,
+        fixed_amount: None,
     });
     recipients.push_back(SplitRecipient {
         address: other.clone(),
         share_bps: 100,
+        fixed_amount: None,
     });
 
     let result = client.try_create_split_payment(&customer, &merchant, &1000, &token, &recipients);
@@ -299,10 +312,12 @@ fn test_split_meeting_min_amount_succeeds() {
     recipients.push_back(SplitRecipient {
         address: merchant.clone(),
         share_bps: 8000,
+        fixed_amount: None,
     });
     recipients.push_back(SplitRecipient {
         address: other.clone(),
         share_bps: 2000,
+        fixed_amount: None,
     });
 
     let payment_id = client.create_split_payment(&customer, &merchant, &10000, &token, &recipients);
@@ -333,12 +348,136 @@ fn test_split_without_min_amount_allows_tiny_shares() {
     recipients.push_back(SplitRecipient {
         address: merchant.clone(),
         share_bps: 9999,
+        fixed_amount: None,
     });
     recipients.push_back(SplitRecipient {
         address: other.clone(),
         share_bps: 1,
+        fixed_amount: None,
     });
 
     let payment_id = client.create_split_payment(&customer, &merchant, &10000, &token, &recipients);
     assert_eq!(payment_id, 1);
+}
+
+#[test]
+fn test_fixed_amount_recipient_paid_before_bps_shares() {
+    let env = Env::default();
+    let (client, admin, _) = setup(&env);
+
+    let customer = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let other = Address::generate(&env);
+    let token = make_token(&env, &admin);
+
+    fund(&env, &token, &admin, &customer, 1000);
+
+    // Platform fee of 100 is carved out first; the 900 remainder is split 90/10.
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(SplitRecipient {
+        address: admin.clone(),
+        share_bps: 0,
+        fixed_amount: Some(100),
+    });
+    recipients.push_back(SplitRecipient {
+        address: merchant.clone(),
+        share_bps: 9000,
+        fixed_amount: None,
+    });
+    recipients.push_back(SplitRecipient {
+        address: other.clone(),
+        share_bps: 1000,
+        fixed_amount: None,
+    });
+
+    let payment_id = client.create_split_payment(&customer, &merchant, &1000, &token, &recipients);
+    client.execute_split_settlement(&admin, &payment_id);
+
+    let token_client = token::Client::new(&env, &token);
+    assert_eq!(token_client.balance(&admin), 100);
+    assert_eq!(token_client.balance(&merchant), 810);
+    assert_eq!(token_client.balance(&other), 90);
+}
+
+#[test]
+fn test_fixed_amounts_exceeding_total_rejected() {
+    let env = Env::default();
+    let (client, admin, _) = setup(&env);
+
+    let customer = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token = make_token(&env, &admin);
+
+    fund(&env, &token, &admin, &customer, 1000);
+
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(SplitRecipient {
+        address: admin.clone(),
+        share_bps: 0,
+        fixed_amount: Some(600),
+    });
+    recipients.push_back(SplitRecipient {
+        address: Address::generate(&env),
+        share_bps: 0,
+        fixed_amount: Some(500),
+    });
+    recipients.push_back(SplitRecipient {
+        address: merchant.clone(),
+        share_bps: 10000,
+        fixed_amount: None,
+    });
+
+    let result = client.try_create_split_payment(&customer, &merchant, &1000, &token, &recipients);
+    assert_eq!(
+        result,
+        Err(Ok(Error::FeatureExt(FeatureExtError::FixedAmountsExceedTotal)))
+    );
+}
+
+#[test]
+fn test_fixed_amount_with_bps_or_non_positive_rejected() {
+    let env = Env::default();
+    let (client, admin, _) = setup(&env);
+
+    let customer = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token = make_token(&env, &admin);
+
+    fund(&env, &token, &admin, &customer, 1000);
+
+    // Fixed amount combined with a bps share is ambiguous.
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(SplitRecipient {
+        address: admin.clone(),
+        share_bps: 100,
+        fixed_amount: Some(100),
+    });
+    recipients.push_back(SplitRecipient {
+        address: merchant.clone(),
+        share_bps: 9900,
+        fixed_amount: None,
+    });
+    let result = client.try_create_split_payment(&customer, &merchant, &1000, &token, &recipients);
+    assert_eq!(
+        result,
+        Err(Ok(Error::FeatureExt(FeatureExtError::InvalidFixedAmount)))
+    );
+
+    // Zero fixed amount is rejected.
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(SplitRecipient {
+        address: admin.clone(),
+        share_bps: 0,
+        fixed_amount: Some(0),
+    });
+    recipients.push_back(SplitRecipient {
+        address: merchant.clone(),
+        share_bps: 10000,
+        fixed_amount: None,
+    });
+    let result = client.try_create_split_payment(&customer, &merchant, &1000, &token, &recipients);
+    assert_eq!(
+        result,
+        Err(Ok(Error::FeatureExt(FeatureExtError::InvalidFixedAmount)))
+    );
 }

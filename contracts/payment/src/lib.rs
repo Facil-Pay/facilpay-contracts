@@ -408,6 +408,9 @@ pub enum FeatureExtError {
     // Issue #901: rolling reserve on merchant payouts
     InvalidRollingReserve = 551,
     NoReleasableReserve = 552,
+    // Issue #955: fixed-amount split recipients
+    InvalidFixedAmount = 553,
+    FixedAmountsExceedTotal = 554,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -455,7 +458,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
     fn try_from(error: soroban_sdk::Error) -> Result<Self, Self::Error> {
         if error.is_type(soroban_sdk::xdr::ScErrorType::Contract) {
             let code = error.get_code();
-            if (550..=552).contains(&code) {
+            if (550..=554).contains(&code) {
                 return Ok(Error::FeatureExt(unsafe {
                     core::mem::transmute::<u32, FeatureExtError>(code)
                 }));
@@ -1592,6 +1595,8 @@ pub struct MeteredSubscription {
 pub struct SplitRecipient {
     pub address: Address,
     pub share_bps: u32,
+    /// Issue #955: fixed amount paid before bps shares. When `Some`, `share_bps` must be 0.
+    pub fixed_amount: Option<i128>,
 }
 
 #[derive(Clone)]
@@ -16089,7 +16094,9 @@ impl PaymentContract {
 
     /// Creates a split payment that distributes funds to multiple recipients.
     ///
-    /// Each recipient specifies their share in basis points; total shares must equal 10000.
+    /// Each recipient receives either a fixed amount (`fixed_amount: Some(..)`, `share_bps` 0)
+    /// or a share in basis points (`fixed_amount: None`). Fixed amounts are carved out of
+    /// `amount` first; bps shares are applied to the remainder. bps shares must total 10000.
     /// Up to 10 recipients are allowed. The payment is created in `Pending` status.
     ///
     /// # Arguments
@@ -16097,14 +16104,15 @@ impl PaymentContract {
     /// * `merchant` - The primary merchant for the payment.
     /// * `amount` - Total payment amount in base token units.
     /// * `token` - Address of the token contract.
-    /// * `recipients` - Vector of `SplitRecipient` with addresses and share_bps.
+    /// * `recipients` - Vector of `SplitRecipient` with addresses, share_bps and fixed_amount.
     ///
     /// # Returns
     /// The payment ID on success.
     ///
     /// # Errors
-    /// Returns an error if there are too many recipients, shares don't sum to 10000,
-    /// the customer is a recipient, a recipient share is below the minimum,
+    /// Returns an error if there are too many recipients, bps shares don't sum to 10000,
+    /// a fixed amount is non-positive or combined with a bps share, the fixed amounts
+    /// exceed `amount`, the customer is a recipient, a recipient share is below the minimum,
     /// or the customer's spend limit is exceeded.
     pub fn create_split_payment(
         env: Env,
@@ -16127,6 +16135,20 @@ impl PaymentContract {
             return Err(Error::Feature(FeatureError::InvalidSplitShares));
         }
 
+        let mut total_fixed: i128 = 0;
+        for r in recipients.iter() {
+            if let Some(fixed) = r.fixed_amount {
+                if fixed <= 0 || r.share_bps != 0 {
+                    return Err(Error::FeatureExt(FeatureExtError::InvalidFixedAmount));
+                }
+                if fixed > amount - total_fixed {
+                    return Err(Error::FeatureExt(FeatureExtError::FixedAmountsExceedTotal));
+                }
+                total_fixed += fixed;
+            }
+        }
+        let remainder = amount - total_fixed;
+
         for r in recipients.iter() {
             if r.address == customer {
                 return Err(Error::Feature(FeatureError::SenderIsRecipient));
@@ -16136,7 +16158,7 @@ impl PaymentContract {
         let min_split: Option<i128> = env.store().get(&DataKey::Config(ConfigKey::MinSplitAmount));
         if let Some(min_amount) = min_split {
             for r in recipients.iter() {
-                let share = (amount * r.share_bps as i128) / 10000;
+                let share = r.fixed_amount.unwrap_or((remainder * r.share_bps as i128) / 10000);
                 if share < min_amount {
                     return Err(Error::Feature(FeatureError::BelowMinSplitAmount));
                 }
@@ -16386,8 +16408,9 @@ impl PaymentContract {
 
     /// Executes the settlement of a split payment, distributing funds to recipients.
     ///
-    /// Only callable by an admin. Each recipient receives their pro-rata share
-    /// based on the `share_bps` values. The split config is marked as executed.
+    /// Only callable by an admin. Each fixed-amount recipient receives its `fixed_amount`;
+    /// each bps recipient receives its pro-rata share of the remainder (`amount` minus all
+    /// fixed amounts). The split config is marked as executed.
     ///
     /// # Arguments
     /// * `admin` - Admin address (must authorize).
@@ -16428,8 +16451,12 @@ impl PaymentContract {
         let token_client = token::Client::new(&env, &payment.token);
         let contract_address = env.current_contract_address();
 
+        let fixed_total: i128 = config.recipients.iter().filter_map(|r| r.fixed_amount).sum();
+        let remainder = payment.amount - fixed_total;
         for recipient in config.recipients.iter() {
-            let share = (payment.amount * recipient.share_bps as i128) / 10000;
+            let share = recipient
+                .fixed_amount
+                .unwrap_or((remainder * recipient.share_bps as i128) / 10000);
             token_client.transfer(&contract_address, &recipient.address, &share);
         }
 

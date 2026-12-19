@@ -1171,11 +1171,25 @@ Emits `ChannelClosedCooperatively { channel_id, merchant_amount, customer_refund
 
 | Function                                                                              | Description                                                                                         |
 | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `create_split_payment(customer, recipients, token, total_amount, currency, metadata)` | Create a payment that will be distributed among multiple recipients according to their `share_bps`. |
+| `create_split_payment(customer, merchant, amount, token, recipients)`                 | Create a payment that will be distributed among multiple recipients by `fixed_amount` and/or `share_bps`. |
 | `execute_split_settlement(admin, payment_id)`                                         | Distribute a completed split payment's funds to all recipients.                                     |
 | `get_split_config(payment_id)`                                                        | Retrieve the `PaymentSplitConfig` for a split payment.                                              |
 | `set_min_split_amount(admin, min_amount)`                                             | Set the minimum amount required to create a split payment.                                          |
 | `get_min_split_amount()`                                                              | Return the current minimum split payment amount.                                                    |
+
+**`SplitRecipient` fields**
+
+| Field          | Type          | Description                                                                                                                 |
+| -------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `address`      | `Address`     | Recipient address. The customer cannot be a recipient.                                                                      |
+| `share_bps`    | `u32`         | Share of the remainder in basis points. bps shares across all recipients must total 10000. Must be `0` for fixed recipients. |
+| `fixed_amount` | `Option<i128>` | `Some(amount)` for a fixed-amount recipient (paid first, must be `> 0`); `None` for a bps recipient.                        |
+
+Fixed amounts are carved out of `amount` first and their total must not exceed `amount`. bps shares are then applied to the remainder (`amount` minus the fixed total). Rounding dust from the bps calculation is not transferred, as before. Bps-only splits (`fixed_amount: None` everywhere) behave exactly as before.
+
+Errors specific to fixed amounts (`FeatureExtError`): `InvalidFixedAmount` (553) when a fixed amount is `<= 0` or combined with a non-zero `share_bps`; `FixedAmountsExceedTotal` (554) when the fixed amounts exceed `amount`.
+
+Split payments emit no dedicated events; see [Split Payment Events](#split-payment-events).
 
 ### Batch Payments
 
@@ -1415,6 +1429,8 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | `BasicError::MultiSigNotInitialized` | `111` | `set_rolling_reserve`: the contract has no multisig config |
 | `FeatureExtError::InvalidRollingReserve` | `551` | `set_rolling_reserve`: `bps > 10_000`, or `bps > 0` with `hold_seconds == 0` |
 | `FeatureExtError::NoReleasableReserve` | `552` | `release_rolling_reserve`: no held slice has reached its release time |
+| `FeatureExtError::InvalidFixedAmount` | `553` | `create_split_payment`: a recipient's `fixed_amount` is `<= 0`, or combined with a non-zero `share_bps` |
+| `FeatureExtError::FixedAmountsExceedTotal` | `554` | `create_split_payment`: the sum of fixed amounts exceeds `amount` |
 
 `release_rolling_reserve` also fails with `ContractPaused` / `FunctionPaused` while the contract or the function is paused.
 
@@ -1951,6 +1967,7 @@ Errors are grouped into five ranges:
 | 300–320 | `SubscriptionError` — subscription, dunning, skip-cap and pause-limit violations |
 | 400–406 | `ProposalError` — multi-sig proposal violations                |
 | 500–548 | `FeatureError` — channels, splits, loyalty, escrow, escrow auto-completion, forwarding, open payment request cap |
+| 550–554 | `FeatureExtError` — open payment request cap, rolling reserve, fixed-amount split recipients |
 
 See [`ERRORS.md`](./ERRORS.md) for the full list.
 
