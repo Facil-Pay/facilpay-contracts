@@ -84,11 +84,11 @@ fn test_token_config_takes_precedence_over_global() {
     assert_eq!(s.client.get_escrow(&usdc_escrow).fee_bps, 250);
     assert_eq!(s.client.get_escrow(&xlm_escrow).fee_bps, 100);
     assert_eq!(
-        s.client.get_effective_escrow_fee_config(&s.usdc).fee_bps,
+        s.client.get_effective_escrow_fee_config(&s.usdc, &None).fee_bps,
         250
     );
     assert_eq!(
-        s.client.get_effective_escrow_fee_config(&s.xlm).fee_bps,
+        s.client.get_effective_escrow_fee_config(&s.xlm, &None).fee_bps,
         100
     );
 }
@@ -197,7 +197,7 @@ fn test_remove_token_config_falls_back_to_global() {
 
     assert!(s.client.get_token_escrow_fee_config(&s.usdc).is_none());
     assert_eq!(
-        s.client.get_effective_escrow_fee_config(&s.usdc).fee_bps,
+        s.client.get_effective_escrow_fee_config(&s.usdc, &None).fee_bps,
         100
     );
     assert_eq!(

@@ -641,6 +641,7 @@ The cross-contract verification flow is exercised by `test_cross_contract_escrow
 | `schedule_quantity_change(customer, subscription_id, new_quantity)`                                                                | **(Issue #973)** Apply a seat count at the next successful renewal instead of now. See [Scheduled Seat Changes](#scheduled-seat-changes-issue-973). |
 | `cancel_scheduled_quantity_change(customer, subscription_id)`                                                                      | **(Issue #973)** Cancel the seat change waiting for the next renewal. |
 | `get_subscription_seats(subscription_id)` / `get_subscription_seat_credit(subscription_id)`                                         | **(Issue #753)** Seat count and per-seat price; unused proration credit from seat decreases. |
+| `grant_subscription_credit(merchant, subscription_id, amount, reason_code)` / `get_subscription_credit(subscription_id)` | **(Issue #975)** Merchant grants a service credit that reduces the next renewal charges until used up; read the remaining balance. See [Subscription Service Credits](#subscription-service-credits-issue-975). |
 | `get_subscriptions_due_before(timestamp, offset, limit)`                                                                            | **(Issue #775)** Paginated list of **active** subscriptions whose `next_payment_at <= timestamp`, read from a due-date index instead of scanning every subscription. See below. |
 
 **`get_subscriptions_due_before(env: Env, timestamp: u64, offset: u64, limit: u64) -> Vec<Subscription>`**

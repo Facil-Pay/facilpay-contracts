@@ -10093,7 +10093,12 @@ impl PaymentContract {
             );
             // issue #753: deduct any seat-proration credit
             let seat_credit = Self::get_subscription_seat_credit(env.clone(), subscription_id);
-            let credit_used = seat_credit.min(gross_amount).max(0);
+            let seat_used = seat_credit.min(gross_amount).max(0);
+            // issue #975: then any merchant-issued service credit
+            let merchant_used = Self::get_subscription_credit(env.clone(), subscription_id)
+                .min(gross_amount - seat_used)
+                .max(0);
+            let credit_used = seat_used + merchant_used;
             let charge_amount = gross_amount - credit_used;
             if PaymentContract::check_and_update_spend_limit(&env, &sub.customer, charge_amount)
                 .is_err()
@@ -10256,7 +10261,12 @@ impl PaymentContract {
         );
         // issue #753: deduct any seat-proration credit
         let seat_credit = Self::get_subscription_seat_credit(env.clone(), subscription_id);
-        let credit_used = seat_credit.min(gross_amount).max(0);
+        let seat_used = seat_credit.min(gross_amount).max(0);
+        // issue #975: then any merchant-issued service credit
+        let merchant_used = Self::get_subscription_credit(env.clone(), subscription_id)
+            .min(gross_amount - seat_used)
+            .max(0);
+        let credit_used = seat_used + merchant_used;
         let charge_amount = gross_amount - credit_used;
 
         // Issue #967: hold a renewal above the customer's ceiling until it is approved
@@ -11801,9 +11811,13 @@ impl PaymentContract {
             return Err(Error::Subscription(SubscriptionError::RetryTooEarly));
         }
 
-        // Attempt the payment
-        let charge_amount =
+        // Attempt the payment (issue #975: merchant-issued credit is applied first)
+        let gross_amount =
             PaymentContract::get_discounted_subscription_amount(&env, subscription_id, sub.amount);
+        let merchant_used = Self::get_subscription_credit(env.clone(), subscription_id)
+            .min(gross_amount)
+            .max(0);
+        let charge_amount = gross_amount - merchant_used;
         let token_client = token::Client::new(&env, &sub.token);
         let contract_address = env.current_contract_address();
 
@@ -11819,6 +11833,7 @@ impl PaymentContract {
                 .is_ok();
 
         if transfer_ok {
+            Self::consume_subscription_credit(&env, subscription_id, merchant_used);
             sub.payment_count += 1;
             sub.retry_count = 0;
             let old_next_payment_at = sub.next_payment_at;
@@ -16974,6 +16989,74 @@ impl PaymentContract {
         Ok(())
     }
 
+    /// Grant a service credit on a subscription (#975), e.g. after an outage.
+    ///
+    /// Credits accumulate and are deducted from the subscription's next
+    /// renewal charges (after seat credit and any group discount) until used
+    /// up. No funds move at grant time. Emits `SubscriptionCreditGranted`.
+    ///
+    /// # Arguments
+    /// * `merchant` - The subscription's merchant (must authorize).
+    /// * `subscription_id` - The subscription to credit.
+    /// * `amount` - Credit to add; must be positive.
+    /// * `reason_code` - Short code recording why the credit was granted.
+    ///
+    /// # Errors
+    /// `NotFound` if the subscription does not exist, `Unauthorized` if the
+    /// caller is not its merchant, `NotActive` if it is cancelled or expired,
+    /// `InvalidAmount` if `amount <= 0`, `BillingOverflow` if the balance overflows.
+    pub fn grant_subscription_credit(
+        env: Env,
+        merchant: Address,
+        subscription_id: u64,
+        amount: i128,
+        reason_code: Symbol,
+    ) -> Result<(), Error> {
+        merchant.require_auth();
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+        if sub.merchant != merchant {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if matches!(
+            sub.status,
+            SubscriptionStatus::Cancelled | SubscriptionStatus::Expired
+        ) {
+            return Err(Error::Subscription(SubscriptionError::NotActive));
+        }
+        if amount <= 0 {
+            return Err(Error::Basic(BasicError::InvalidAmount));
+        }
+        let balance = Self::get_subscription_credit(env.clone(), subscription_id)
+            .checked_add(amount)
+            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+        let key = DataKey::Subscription(SubscriptionKey::MerchantCredit(subscription_id));
+        env.store().set(&key, &balance);
+        (SubscriptionCreditGranted {
+            subscription_id,
+            merchant,
+            amount,
+            reason_code,
+            balance,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Unused merchant-issued service credit on a subscription (#975), or `0`
+    /// if none. It is deducted from the subscription's next renewal charges.
+    pub fn get_subscription_credit(env: Env, subscription_id: u64) -> i128 {
+        env.store()
+            .get(&DataKey::Subscription(SubscriptionKey::MerchantCredit(
+                subscription_id,
+            )))
+            .unwrap_or(0)
+    }
+
     /// Seat bounds on a subscription, or `None` if unbounded (#902).
     pub fn get_subscription_seat_bounds(env: Env, subscription_id: u64) -> Option<SeatBounds> {
         env.store()
@@ -17000,6 +17083,27 @@ impl PaymentContract {
         } else {
             env.store().remove(&key);
         }
+    }
+
+    /// Deduct `used` from a subscription's merchant-issued credit after a
+    /// successful renewal charge (#975). Emits `SubscriptionCreditApplied`.
+    fn consume_subscription_credit(env: &Env, subscription_id: u64, used: i128) {
+        if used <= 0 {
+            return;
+        }
+        let remaining = Self::get_subscription_credit(env.clone(), subscription_id) - used;
+        let key = DataKey::Subscription(SubscriptionKey::MerchantCredit(subscription_id));
+        if remaining > 0 {
+            env.store().set(&key, &remaining);
+        } else {
+            env.store().remove(&key);
+        }
+        (SubscriptionCreditApplied {
+            subscription_id,
+            amount: used,
+            remaining,
+        })
+        .publish(env);
     }
 
     // ── PAYMENT CHANNEL METHODS (#125) ──────────────────────────────────────
@@ -20434,6 +20538,8 @@ mod test_partial_payment_request;
 
 #[cfg(test)]
 mod test_seat_bounds;
+#[cfg(test)]
+mod test_subscription_credit;
 
 #[cfg(test)]
 mod test_scheduled_quantity;

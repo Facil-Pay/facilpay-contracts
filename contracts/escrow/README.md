@@ -150,7 +150,9 @@ pub struct EscrowFeeConfig {
 | `set_token_escrow_fee_config` | `env: Env`, `admin: Address`, `token: Address`, `config: EscrowFeeConfig` | `Result<(), Error>` | `admin` must authorize and be a multisig admin | `Error::Basic(BasicError::NotAnAdmin)`; `Error::Basic(BasicError::InvalidBps)` if `config.fee_bps` is outside `0..=10000`. |
 | `get_token_escrow_fee_config` | `env: Env`, `token: Address` | `Option<EscrowFeeConfig>` | None | None. `None` if no override is set for `token`. |
 | `remove_token_escrow_fee_config` | `env: Env`, `admin: Address`, `token: Address` | `Result<(), Error>` | `admin` must authorize and be a multisig admin | `Error::Basic(BasicError::NotAnAdmin)`. |
-| `get_effective_escrow_fee_config` | `env: Env`, `token: Address` | `EscrowFeeConfig` | None | None. |
+| `get_effective_escrow_fee_config` | `env: Env`, `token: Address`, `merchant: Option<Address>` | `EscrowFeeConfig` | None | None. If `merchant` is `Some`, `fee_bps` is reduced by that merchant's reputation discount tier; pass `None` for the undiscounted config. |
+| `set_reputation_fee_discounts` | `env: Env`, `admin: Address`, `tiers: Vec<(u32, u32)>` | `Result<(), Error>` | `admin` must authorize and be a multisig admin | `Error::Basic(BasicError::NotAnAdmin)`; `Error::Basic(BasicError::InvalidBps)` if any `discount_bps` is above `10000`; `Error::Basic(BasicError::DuplicateReputationTier)` if two tiers share a `min_score`. Tiers are `(min_score, discount_bps)`, stored sorted by `min_score`. An empty list removes all discounts. Emits `ReputationFeeDiscountsUpdated` (`tiers`). |
+| `get_reputation_fee_discounts` | `env: Env` | `Vec<(u32, u32)>` | None | None. Empty if never set. |
 | `get_accumulated_escrow_fees` | `env: Env`, `token: Address` | `i128` | None | None. Defaults to `0`. |
 | `withdraw_escrow_fees` | `env: Env`, `admin: Address`, `token: Address`, `to: Address` | `Result<i128, Error>` | `admin` must authorize and be a multisig admin | `Error::Basic(BasicError::NotAnAdmin)`. Returns `Ok(0)` with no transfer and no event if the accumulated balance for `token` is already `0`. |
 
@@ -164,6 +166,10 @@ All of the above also require the contract not be paused for that specific funct
 2. Otherwise, the global config from `get_escrow_fee_config()` is returned.
 
 `remove_token_escrow_fee_config(token)` deletes the override, so a subsequent `get_effective_escrow_fee_config(token)` call falls back to the global config again.
+
+### Reputation fee discounts
+
+`set_reputation_fee_discounts` configures tiers of `(min_score, discount_bps)`. When an escrow's fee is computed at release, the merchant's effective reputation (`get_effective_reputation`) is matched against the tiers. The highest tier whose `min_score` the merchant meets applies, and `discount_bps` is subtracted from the escrow's snapshotted `fee_bps`. Passing the merchant to `get_effective_escrow_fee_config(token, Some(merchant))` shows the discounted rate. Discounts are capped at `10000` bps.
 
 ### When fees are charged
 
@@ -1739,6 +1745,33 @@ Either party can propose new terms for one milestone of the escrow's vesting sch
 | `MilestoneAmendmentProposed` | `milestone_amendment_proposed` | `escrow_id`, `milestone_id`, `proposed_by`, `new_amount`, `new_deadline`, `proposed_at` | `propose_milestone_amendment` succeeds |
 | `MilestoneAmendmentAccepted` | `milestone_amendment_accepted` | `escrow_id`, `milestone_id`, `accepted_by`, `new_amount`, `new_deadline`, `accepted_at` | `accept_milestone_amendment` applies the amendment |
 | `MilestoneAmendmentRejected` | `milestone_amendment_rejected` | `escrow_id`, `milestone_id`, `rejected_by`, `rejected_at` | `reject_milestone_amendment` discards the amendment |
+
+### Milestone Deliverables (issue #978)
+
+The merchant can record a 32-byte hash of what was delivered for each milestone, so a later dispute can be checked against an on-chain record. The customer can opt an escrow in so that `approve_milestone` refuses milestones with no submitted deliverable.
+
+| Function | Parameters | Returns | Who may call | Required state |
+| --- | --- | --- | --- | --- |
+| `submit_milestone_deliverable` | `merchant: Address`, `escrow_id: u64`, `milestone_id: u64`, `deliverable_hash: BytesN<32>` | `Result<(), Error>` | The escrow's merchant | The milestone exists, is not released, and is not yet approved |
+| `require_milestone_deliverable` | `customer: Address`, `escrow_id: u64` | `Result<(), Error>` | The escrow's customer | The escrow has a vesting schedule |
+
+- Submitting stores the hash on the milestone as `VestingMilestone.deliverable_hash: Option<BytesN<32>>`. A later submission for the same milestone replaces the hash until the milestone is approved.
+- `get_pending_milestones` returns the stored hash in each milestone's `deliverable_hash`.
+- The opt-in is one-way and per escrow. Once set, `approve_milestone` fails with `MilestoneDeliverableMissing` for any milestone whose `deliverable_hash` is `None`. Escrows that have not opted in approve as before.
+- `deliverable_hash` is ignored when a vesting schedule is created or a milestone is added, so it can only be set by `submit_milestone_deliverable`.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | `submit_milestone_deliverable`: caller is not the merchant. `require_milestone_deliverable`: caller is not the customer |
+| `EscrowError::NotFound` | `200` | No escrow, or the escrow has no vesting schedule |
+| `EscrowError::MilestoneAlreadyReleased` | `208` | `submit_milestone_deliverable`: the milestone was already released |
+| `EscrowError::InvalidStatus` | `201` | `submit_milestone_deliverable`: the milestone was already approved |
+| `ActionError::MilestoneNotFound` | `335` | `submit_milestone_deliverable`: no milestone with this ID in the schedule |
+| `ActionError::MilestoneDeliverableMissing` | `349` | `approve_milestone`: the escrow opted in and the milestone has no deliverable hash |
+
+| Event | Topic | Payload fields | Fires when |
+| --- | --- | --- | --- |
+| `MilestoneDeliverableSubmitted` | `milestone_deliverable_submitted` | `escrow_id`, `milestone_id`, `merchant`, `deliverable_hash` | `submit_milestone_deliverable` succeeds |
 
 ### Settlement Offers
 
