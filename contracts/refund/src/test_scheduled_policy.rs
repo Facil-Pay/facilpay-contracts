@@ -111,7 +111,10 @@ fn test_activation_fails_before_effective_time_and_succeeds_after() {
 
     env.ledger().set_timestamp(4_999);
     let still_early = client.try_activate_scheduled_refund_policy(&merchant);
-    assert_eq!(still_early, Err(Ok(Error::Ext(ExtError::ScheduledPolicyNotDue))));
+    assert_eq!(
+        still_early,
+        Err(Ok(Error::Ext(ExtError::ScheduledPolicyNotDue)))
+    );
 
     // The pending change is untouched and the old policy still applies.
     assert!(client.get_scheduled_refund_policy(&merchant).is_some());
@@ -131,7 +134,10 @@ fn test_activation_fails_before_effective_time_and_succeeds_after() {
 
     // Nothing is left to activate.
     let again = client.try_activate_scheduled_refund_policy(&merchant);
-    assert_eq!(again, Err(Ok(Error::Ext(ExtError::ScheduledPolicyNotFound))));
+    assert_eq!(
+        again,
+        Err(Ok(Error::Ext(ExtError::ScheduledPolicyNotFound)))
+    );
 }
 
 #[test]
@@ -140,7 +146,10 @@ fn test_activation_without_schedule_fails() {
     let (client, merchant) = setup(&env);
 
     let result = client.try_activate_scheduled_refund_policy(&merchant);
-    assert_eq!(result, Err(Ok(Error::Ext(ExtError::ScheduledPolicyNotFound))));
+    assert_eq!(
+        result,
+        Err(Ok(Error::Ext(ExtError::ScheduledPolicyNotFound)))
+    );
 }
 
 #[test]
@@ -156,7 +165,10 @@ fn test_cancelled_schedule_cannot_activate() {
 
     env.ledger().set_timestamp(6_000);
     let result = client.try_activate_scheduled_refund_policy(&merchant);
-    assert_eq!(result, Err(Ok(Error::Ext(ExtError::ScheduledPolicyNotFound))));
+    assert_eq!(
+        result,
+        Err(Ok(Error::Ext(ExtError::ScheduledPolicyNotFound)))
+    );
 
     // The original policy is still in force and no new version was written.
     let current = client.get_refund_policy(&merchant).unwrap();
@@ -170,7 +182,10 @@ fn test_cancel_without_schedule_fails() {
     let (client, merchant) = setup(&env);
 
     let result = client.try_cancel_scheduled_refund_policy(&merchant);
-    assert_eq!(result, Err(Ok(Error::Ext(ExtError::ScheduledPolicyNotFound))));
+    assert_eq!(
+        result,
+        Err(Ok(Error::Ext(ExtError::ScheduledPolicyNotFound)))
+    );
 }
 
 #[test]
@@ -183,7 +198,10 @@ fn test_cancel_after_effective_time_fails_and_applies_change() {
 
     env.ledger().set_timestamp(5_000);
     let result = client.try_cancel_scheduled_refund_policy(&merchant);
-    assert_eq!(result, Err(Ok(Error::Ext(ExtError::ScheduledPolicyNotFound))));
+    assert_eq!(
+        result,
+        Err(Ok(Error::Ext(ExtError::ScheduledPolicyNotFound)))
+    );
 
     // A due change cannot be cancelled; it is already the policy in effect.
     let current = client.get_refund_policy(&merchant).unwrap();
@@ -241,8 +259,20 @@ fn test_activation_increments_version_and_history() {
     assert_eq!(stored.created_at, 5_000);
 
     // Point-in-time lookups reflect when the change really applied.
-    assert_eq!(client.get_refund_policy_at_time(&merchant, &4_999).unwrap().version, 1);
-    assert_eq!(client.get_refund_policy_at_time(&merchant, &5_000).unwrap().version, 2);
+    assert_eq!(
+        client
+            .get_refund_policy_at_time(&merchant, &4_999)
+            .unwrap()
+            .version,
+        1
+    );
+    assert_eq!(
+        client
+            .get_refund_policy_at_time(&merchant, &5_000)
+            .unwrap()
+            .version,
+        2
+    );
 
     // A second scheduled change bumps the version again.
     client.schedule_refund_policy_change(&merchant, &initial_tiers(&env), &9_000);
