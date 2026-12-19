@@ -286,6 +286,8 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `PaymentTipReturned` | `payment_tip_returned` | `payment_id: u64`<br>`customer: Address`<br>`tip_amount: i128` | `refund_completed_payment`, `return_tip` (internal, used by `cancel_batch_payment`, `cancel_payment`, `execute_action`, `expire_payment`, `partial_refund`, `refund_payment`) |
 | `PaymentTipSettled` | `payment_tip_settled` | `payment_id: u64`<br>`merchant: Address`<br>`tip_amount: i128` | `do_complete_payment` (internal, used by `complete_batch_payment`, `complete_conditional_payment`, `complete_payment`, `create_payment_batch_optimized`, `execute_action`, `execute_if_condition_met`, `execute_large_payment`), `do_finalize_installment_payment` (internal, used by `finalize_installment_payment`, `pay_installment`) |
 | `RateLimitBreached` | `rate_limit_breached` | `address: Address`<br>`payment_count: u32` | `check_rate_limit_internal` (internal, used by `create_batch_payment`, `create_conditional_payment`, `create_payment`, `create_payment_batch_optimized`, `create_payment_for`, `pay_payment_request`, `pay_payment_request_partial`) |
+| `PlanCreated` | `plan_created` | `plan_id: u64`<br>`merchant: Address`<br>`token: Address`<br>`amount: i128`<br>`interval: u64`<br>`trial_seconds: u64` | `create_plan` |
+| `PlanDeactivated` | `plan_deactivated` | `plan_id: u64`<br>`merchant: Address` | `deactivate_plan` |
 | `RecurringPaymentExecuted` | `recurring_payment_executed` | `subscription_id: u64`<br>`payment_count: u64`<br>`amount: i128`<br>`next_payment_at: u64` | `execute_recurring_payment`, `retry_failed_payment` |
 | `RecurringPaymentFailed` | `recurring_payment_failed` | `subscription_id: u64`<br>`retry_count: u64` | `execute_recurring_payment`, `retry_failed_payment` |
 | `RefundContractSet` | `refund_contract_set` | `refund_contract: Address`<br>`set_by: Address` | `set_refund_contract` |
@@ -315,6 +317,7 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `SubscriptionResumed` | `subscription_resumed` | `subscription_id: u64`<br>`next_payment_at: u64` | `execute_recurring_payment`, `resume_subscription` |
 | `SubscriptionResumedProrated` | `subscription_resumed_prorated` | `subscription_id: u64`<br>`pause_duration: u64`<br>`new_next_billing_date: u64`<br>`prorated_amount: i128` | `resume_subscription` |
 | `SubscriptionSeatBoundsSet` | `subscription_seat_bounds_set` | `subscription_id: u64`<br>`merchant: Address`<br>`min_seats: Option<u32>`<br>`max_seats: Option<u32>` | `set_subscription_seat_bounds` |
+| `SubscriptionSeatTiersSet` | `subscription_seat_tiers_set` | `subscription_id: u64`<br>`merchant: Address`<br>`tiers: Vec<(u32, i128)>` | `set_seat_price_tiers` |
 | `SubscriptionSuspended` | `subscription_suspended` | `subscription_id: u64`<br>`reason: String` | `execute_recurring_payment`, `retry_failed_payment` |
 | `SubscriptionTokenChanged` | `subscription_token_changed` | `subscription_id: u64`<br>`new_token: Address` | `change_subscription_token` |
 | `SubscriptionTransferred` | `subscription_transferred` | `subscription_id: u64`<br>`from_customer: Address`<br>`to_customer: Address`<br>`transferred_by: Address`<br>`transferred_at: u64` | `transfer_subscription` |

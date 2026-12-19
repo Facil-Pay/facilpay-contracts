@@ -42,7 +42,7 @@ Instance storage is a single ledger entry that is loaded in full on every call a
 
 | Tier | Keys |
 | --- | --- |
-| Instance | All `ConfigKey` values (admin, multi-sig config, fee config, pause state, allowed tokens, schema version, …); global counters (`PaymentKey::Counter`, `RequestCounter`, `NotificationHookCounter`, `LargePaymentCounter`, `AccumulatedFees`, `SubscriptionKey::Counter` / `MeteredCounter` / `GroupCounter`, `FeatureKey::PaymentChannelCounter` / `SweepCounter`, `StateDataKey::PauseHistoryCount` / `ScheduledPaymentCounter`); platform `PaymentAnalytics`; `SweepRecipient`; per-currency `ConversionRate` / `OracleRateConfig`; per-level `VerificationTierLimit`; per-event-type `HooksByEventCount` |
+| Instance | All `ConfigKey` values (admin, multi-sig config, fee config, pause state, allowed tokens, schema version, …); global counters (`PaymentKey::Counter`, `RequestCounter`, `NotificationHookCounter`, `LargePaymentCounter`, `AccumulatedFees`, `SubscriptionKey::Counter` / `MeteredCounter` / `GroupCounter` / `PlanCounter`, `FeatureKey::PaymentChannelCounter` / `SweepCounter`, `StateDataKey::PauseHistoryCount` / `ScheduledPaymentCounter`); platform `PaymentAnalytics`; `SweepRecipient`; per-currency `ConversionRate` / `OracleRateConfig`; per-level `VerificationTierLimit`; per-event-type `HooksByEventCount` |
 | Persistent | Every other key: payment, subscription, request, channel, split, proposal and schedule records; all per-customer and per-merchant data and indexes; tags, invoices and `InvoiceCounter` |
 
 `DataKey::is_instance()` in [src/lib.rs](src/lib.rs) is the single source of truth. All contract code goes through the `env.store()` accessor, which routes each key to its tier, so call sites never name the storage type.
@@ -746,6 +746,8 @@ A subscription bills `unit_amount * quantity` per cycle, so merchants can bill p
 | `get_subscription_seat_credit(subscription_id)` | Returns the unused proration credit (`0` if none) that will be deducted from the next recurring charges. |
 | `set_subscription_seat_bounds(merchant, subscription_id, min_seats, max_seats)` | **(Issue #902)** Merchant (must authorize) sets or updates optional seat bounds. See [Seat Bounds](#seat-bounds-issue-902). |
 | `get_subscription_seat_bounds(subscription_id)` | **(Issue #902)** Returns `Option<SeatBounds { min_seats: Option<u32>, max_seats: Option<u32> }>`; `None` if unbounded. |
+| `set_seat_price_tiers(merchant, subscription_id, tiers)` | **(Issue #952)** Merchant (must authorize) sets or replaces graduated seat price tiers `Vec<(up_to: u32, unit_price: i128)>`. An empty list removes them. See [Seat Price Tiers](#seat-price-tiers-issue-952). |
+| `get_seat_price_tiers(subscription_id)` | **(Issue #952)** Returns `Option<Vec<(u32, i128)>>`; `None` if the subscription uses flat per-seat pricing. |
 
 | Parameter | Type | Rule |
 | --- | --- | --- |
@@ -764,6 +766,16 @@ How it works:
 
 Example: a 30-day subscription at 10 per seat, 5 seats (`amount = 50`), with proration enabled. Ten days before the next billing date the customer calls `update_subscription_quantity(customer, id, 8)`: `amount` becomes 80 and `(80 - 50) * 10 / 30 = 10` is charged now. Calling it again with `2` the same day sets `amount = 20` and stores a credit of `(20 - 80) * 10 / 30 = -20`, so the next charge of 20 is fully covered.
 
+#### Seat Price Tiers (Issue #952)
+
+With tiers set, the seat price is graduated rather than flat: seats within each tier's band are priced at that tier's `unit_price`. For tiers `[(10, 10), (50, 8)]`, 1–10 seats cost 10 each and 11–50 seats cost 8 each, so 20 seats cost `10 * 10 + 10 * 8 = 180`.
+
+- **Validation.** Tiers must be strictly ascending by `up_to` (the first `up_to` must be at least 1) and every `unit_price` must be positive. Otherwise `set_seat_price_tiers` returns `InvalidSeatTiers`.
+- **Range.** Quantities above the last tier's `up_to` are rejected by `update_subscription_quantity` with `SeatsOutOfBounds`.
+- **When applied.** `update_subscription_quantity` computes the new `amount` and the proration from the tiers. Setting tiers does not change the current charge; the next quantity update does.
+- **Flat pricing.** Subscriptions without tiers keep `unit_amount * quantity`. `SubscriptionSeats.unit_amount` is not used for billing while tiers are set.
+- **Price proposals.** Applying a price proposal to a tiered subscription sets `amount = new_price * quantity` and does not apply the tiers.
+
 | Error | Code | When |
 | --- | --- | --- |
 | `BasicError::Unauthorized` | `100` | Caller is not the subscription's customer |
@@ -773,7 +785,8 @@ Example: a 30-day subscription at 10 per seat, 5 seats (`amount = 50`), with pro
 | `SubscriptionError::NotActive` | `301` | The subscription is not `Active` (paused, in dunning, cancelled, …) |
 | `SubscriptionError::MerchantPaused` | `317` | A prorated charge is due but the merchant is paused |
 | `SubscriptionError::InvalidQuantity` | `328` | `new_quantity` is `0` |
-| `SubscriptionError::SeatsOutOfBounds` | `335` | `new_quantity` is below `min_seats` or above `max_seats` (#902) |
+| `SubscriptionError::SeatsOutOfBounds` | `335` | `new_quantity` is below `min_seats` or above `max_seats` (#902), or above the last seat price tier's `up_to` (#952) |
+| `SubscriptionError::InvalidSeatTiers` | `337` | `set_seat_price_tiers`: tiers are not strictly ascending by `up_to`, or a price is not positive (#952) |
 | `FeatureError::SpendLimitExceeded` | `527` | The prorated charge would exceed the customer's spend limit |
 
 Emits `SubscriptionQuantityChanged { subscription_id, old_quantity, new_quantity, unit_amount, new_amount, proration_amount }`. `proration_amount` is positive when charged, negative when credited, and `0` when nothing was prorated.
@@ -814,6 +827,41 @@ How it works:
 | `SubscriptionError::InvalidPriceLock` | `334` | `created_before` is in the future, or `lock_until` is non-zero and not in the future |
 
 Events: `SubscriptionPriceLockSet { merchant, created_before, lock_until }` (also emitted when clearing, with `lock_until = 0`), `SubscriptionPriceProposed { subscription_id, new_amount, effective_from }`, `SubscriptionPriceAccepted { subscription_id, new_amount, effective_from }`.
+
+#### Subscription Plan Catalogue (Issue #951)
+
+A plan holds the amount, token, interval and trial once, so merchants no longer re-send them on every `create_subscription` call. Customers subscribe to a plan with `subscribe_to_plan`.
+
+| Function | Description |
+| --- | --- |
+| `create_plan(merchant, token, currency, amount, interval, trial_seconds, metadata)` | Merchant (must authorize) creates a plan and returns its `plan_id`. `trial_seconds` is the free trial each new subscriber gets (`0` = none). |
+| `get_plan(plan_id)` | Returns the `SubscriptionPlan` (`id`, `merchant`, `token`, `currency`, `amount`, `interval`, `trial_seconds`, `metadata`, `active`, `created_at`). |
+| `get_merchant_plans(merchant, page)` | Returns the plan IDs the merchant created on `page` (100 per page, oldest first). Deactivated plans remain listed. |
+| `deactivate_plan(merchant, plan_id)` | Merchant (must authorize) deactivates one of its plans. |
+| `subscribe_to_plan(customer, plan_id)` | Customer (must authorize) subscribes to an active plan and returns the new `subscription_id`. |
+| `get_subscription_plan(subscription_id)` | Returns `Option<plan_id>`: the plan the subscription was created from, or `None` for a direct `create_subscription`. |
+
+`currency` is an addition to the parameters in the original proposal: subscriptions carry a currency, so a plan must store one too.
+
+How it works:
+
+- **Terms are copied.** `subscribe_to_plan` creates an ordinary subscription with the plan's `amount`, `token`, `interval`, `trial_seconds` and `metadata`. The subscription then bills independently of the plan.
+- **Deactivation only blocks new subscribers.** `deactivate_plan` makes `subscribe_to_plan` fail with `PlanInactive`. Subscriptions already created from the plan keep billing, and `get_plan` still returns them.
+- **Validation.** `amount` must be positive, `interval` must be non-zero, `metadata` is limited to the usual size, and `trial_seconds` may not exceed the 90-day maximum trial.
+- **Registry and pause checks** apply as for `create_subscription`: a paused contract, a paused merchant, or (when enforced) an unregistered or deactivated merchant is rejected.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | `deactivate_plan` caller did not create the plan |
+| `BasicError::InvalidCurrency` | `103` | `currency` is not supported |
+| `BasicError::InvalidAmount` | `121` | `amount <= 0` |
+| `BasicError::InvalidInterval` | `124` | `interval == 0` |
+| `BasicError::MetadataTooLarge` | `101` | `metadata` exceeds the size limit |
+| `SubscriptionError::MaxTrialDurationExceeded` | `316` | `trial_seconds` is above the maximum trial length |
+| `PlanError::PlanNotFound` | `349` | No plan with this ID |
+| `PlanError::PlanInactive` | `350` | `subscribe_to_plan` or `deactivate_plan` on a plan that is already deactivated |
+
+Events: `PlanCreated { plan_id, merchant, token, amount, interval, trial_seconds }` from `create_plan`, and `PlanDeactivated { plan_id, merchant }` from `deactivate_plan`. Subscribing emits the usual `SubscriptionCreated` (and `TrialStarted` when a trial is set).
 
 ### Metered Billing
 
@@ -1171,11 +1219,25 @@ Emits `ChannelClosedCooperatively { channel_id, merchant_amount, customer_refund
 
 | Function                                                                              | Description                                                                                         |
 | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `create_split_payment(customer, recipients, token, total_amount, currency, metadata)` | Create a payment that will be distributed among multiple recipients according to their `share_bps`. |
+| `create_split_payment(customer, merchant, amount, token, recipients)`                 | Create a payment that will be distributed among multiple recipients by `fixed_amount` and/or `share_bps`. |
 | `execute_split_settlement(admin, payment_id)`                                         | Distribute a completed split payment's funds to all recipients.                                     |
 | `get_split_config(payment_id)`                                                        | Retrieve the `PaymentSplitConfig` for a split payment.                                              |
 | `set_min_split_amount(admin, min_amount)`                                             | Set the minimum amount required to create a split payment.                                          |
 | `get_min_split_amount()`                                                              | Return the current minimum split payment amount.                                                    |
+
+**`SplitRecipient` fields**
+
+| Field          | Type          | Description                                                                                                                 |
+| -------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `address`      | `Address`     | Recipient address. The customer cannot be a recipient.                                                                      |
+| `share_bps`    | `u32`         | Share of the remainder in basis points. bps shares across all recipients must total 10000. Must be `0` for fixed recipients. |
+| `fixed_amount` | `Option<i128>` | `Some(amount)` for a fixed-amount recipient (paid first, must be `> 0`); `None` for a bps recipient.                        |
+
+Fixed amounts are carved out of `amount` first and their total must not exceed `amount`. bps shares are then applied to the remainder (`amount` minus the fixed total). Rounding dust from the bps calculation is not transferred, as before. Bps-only splits (`fixed_amount: None` everywhere) behave exactly as before.
+
+Errors specific to fixed amounts (`FeatureExtError`): `InvalidFixedAmount` (553) when a fixed amount is `<= 0` or combined with a non-zero `share_bps`; `FixedAmountsExceedTotal` (554) when the fixed amounts exceed `amount`.
+
+Split payments emit no dedicated events; see [Split Payment Events](#split-payment-events).
 
 ### Batch Payments
 
@@ -1415,6 +1477,8 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | `BasicError::MultiSigNotInitialized` | `111` | `set_rolling_reserve`: the contract has no multisig config |
 | `FeatureExtError::InvalidRollingReserve` | `551` | `set_rolling_reserve`: `bps > 10_000`, or `bps > 0` with `hold_seconds == 0` |
 | `FeatureExtError::NoReleasableReserve` | `552` | `release_rolling_reserve`: no held slice has reached its release time |
+| `FeatureExtError::InvalidFixedAmount` | `553` | `create_split_payment`: a recipient's `fixed_amount` is `<= 0`, or combined with a non-zero `share_bps` |
+| `FeatureExtError::FixedAmountsExceedTotal` | `554` | `create_split_payment`: the sum of fixed amounts exceeds `amount` |
 
 `release_rolling_reserve` also fails with `ContractPaused` / `FunctionPaused` while the contract or the function is paused.
 
@@ -1798,6 +1862,9 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `RecurringPaymentFailed`   | `RecurringPaymentFailed`   | `subscription_id`, `retry_count`                                | `execute_recurring_payment()` fails and enters dunning  |
 | `SubscriptionCancelled`    | `SubscriptionCancelled`    | `subscription_id`, `cancelled_by`                               | `cancel_subscription()` terminates subscription         |
 | `SubscriptionQuantityChanged` | `subscription_quantity_changed` | `subscription_id`, `old_quantity`, `new_quantity`, `unit_amount`, `new_amount`, `proration_amount` | `update_subscription_quantity()` changes the seat count |
+| `SubscriptionSeatTiersSet` | `subscription_seat_tiers_set` | `subscription_id`, `merchant`, `tiers` (`Vec<(u32, i128)>`) | `set_seat_price_tiers()` sets or clears tiers (#952) |
+| `PlanCreated` | `plan_created` | `plan_id`, `merchant`, `token`, `amount`, `interval`, `trial_seconds` | `create_plan()` succeeds (#951) |
+| `PlanDeactivated` | `plan_deactivated` | `plan_id`, `merchant` | `deactivate_plan()` succeeds (#951) |
 
 ### Subscription Trial & Pause Events
 
@@ -1951,6 +2018,7 @@ Errors are grouped into five ranges:
 | 300–320 | `SubscriptionError` — subscription, dunning, skip-cap and pause-limit violations |
 | 400–406 | `ProposalError` — multi-sig proposal violations                |
 | 500–548 | `FeatureError` — channels, splits, loyalty, escrow, escrow auto-completion, forwarding, open payment request cap |
+| 550–554 | `FeatureExtError` — open payment request cap, rolling reserve, fixed-amount split recipients |
 
 See [`ERRORS.md`](./ERRORS.md) for the full list.
 
