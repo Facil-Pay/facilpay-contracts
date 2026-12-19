@@ -15,6 +15,7 @@ The payment contract is the core of the FacilPay platform. It handles the full l
 - **Payment channels** — off-chain micro-payments settled on-chain in a single transaction
 - **Split payments** — distribute a payment to multiple recipients by share percentage
 - **Payment forwarding** — automatically forward a portion of a payment to a third address
+- **Referral commissions** — pay a referrer a share of the merchant's proceeds for customers they bring in
 - **Batch payments** — create or complete many payments in one call
 - **Multi-sig governance** — require multiple admin approvals for large or sensitive actions
 - **Fee management** — tiered fees, fee waivers, rebate programmes, and platform fee sweeping
@@ -990,6 +991,8 @@ Events: `SubscriptionPriceLockSet { merchant, created_before, lock_until }` (als
 | `report_usage(merchant, subscription_id, units)`                                                                       | Merchant reports consumed units to be billed in the next cycle.                            |
 | `execute_metered_billing(subscription_id)`                                                                             | Bill the customer for all accumulated usage since the last billing cycle.                  |
 | `set_billing_cap(merchant, subscription_id, cap)`                                                                      | Set an upper billing limit per cycle to protect the customer.                              |
+| `set_metered_price_tiers(merchant, subscription_id, tiers)`                                                            | Set graduated per-unit pricing tiers. Replaces `price_per_unit` for billing once set.      |
+| `quote_metered_charge(subscription_id, units)`                                                                         | Preview the charge for `units` pending units (tiers and cap applied). Read-only.           |
 | `get_current_usage(subscription_id)`                                                                                   | Return the current accumulated usage for a metered subscription.                           |
 
 #### How Metered Billing Works
@@ -1030,10 +1033,11 @@ When `execute_metered_billing(subscription_id)` runs:
 
 1. `units_billed = accumulated_units` at call time. If it is `0`, the call returns `0`
    immediately — no tokens move and no event is emitted.
-2. `amount = units_billed * price_per_unit`, using checked multiplication. If the product
-   would overflow `i128`, the call returns `PaymentError::BillingOverflow` and **leaves all
-   subscription state unchanged** (the accumulated units are preserved so the merchant can
-   lower `price_per_unit` and retry).
+2. `amount = units_billed * price_per_unit`, using checked multiplication, or the graduated
+   tier total if tiers are set (see [Tiered Metered Pricing](#tiered-metered-pricing-issue-953)).
+   If any multiplication or addition would overflow `i128`, the call returns
+   `PaymentError::BillingOverflow` and **leaves all subscription state unchanged** (the
+   accumulated units are preserved so the merchant can lower the price and retry).
 3. If a `billing_cap` is set and `amount > cap`, the charge is clamped to `cap` and a
    `BillingCapReached { subscription_id, cap }` event is emitted. `amount == cap` is **not**
    treated as hitting the cap (the full amount transfers, no cap event). The cap is applied
@@ -1069,6 +1073,41 @@ other caller ⇒ `Unauthorized`) and sets `billing_cap = Some(cap)` for all futu
   choice of the operator, not enforced by the contract.
 - Usage accumulated but not yet billed when a cycle "should" have ended is never lost — the
   next `execute_metered_billing` still charges for all of it.
+
+#### Tiered Metered Pricing (Issue #953)
+
+Usage-based plans often price overage units lower than the first units. `set_metered_price_tiers`
+replaces the flat `price_per_unit` with graduated tiers for one metered subscription. Tiers apply
+to the units pending at billing time, so each billing cycle is priced independently.
+
+- `set_metered_price_tiers(merchant, subscription_id, tiers)` is authorized by the **subscription's
+  merchant** (any other caller ⇒ `BasicError::Unauthorized`). An unknown `subscription_id` returns
+  `SubscriptionError::MeteredNotFound`. It can be called again to replace the tiers.
+- `tiers` is a `Vec<MeteredPriceTier>` where `MeteredPriceTier { up_to_units: Option<u64>, price_per_unit: i128 }`.
+  Units are priced cumulatively: the first tier covers units `1..=up_to_units`, the next covers the
+  units after that, and so on.
+- Validation (`FeatureExtError::InvalidPriceTiers`): `tiers` must be non-empty; every tier except the
+  last must have `up_to_units: Some(n)` with `n` strictly greater than the previous bound (the first
+  bound must be at least `1`); the last tier must have `up_to_units: None` so every unit is priced;
+  and no `price_per_unit` may be negative.
+- Example: tiers `[{up_to_units: Some(10), price_per_unit: 100}, {up_to_units: None, price_per_unit: 50}]`
+  bill 15 units as `10 × 100 + 5 × 50 = 1250`.
+- `billing_cap` is applied **after** tier pricing, so the charge is `min(tiered_amount, cap)`.
+- Multiplication and addition are checked. An overflow returns `PaymentError::BillingOverflow` and
+  leaves state unchanged, as with flat pricing.
+- Without tiers, `price_per_unit` applies to every unit as before.
+
+`quote_metered_charge(subscription_id, units)` returns the amount that `execute_metered_billing`
+would charge for `units` pending units, using the same tiers and cap. It is read-only: it moves no
+funds, emits no events and does not change the accumulator. It does not check merchant pause state
+or the customer's allowance, so it is a preview rather than a guarantee that billing will succeed.
+Returns `MeteredNotFound` for an unknown subscription and `BillingOverflow` if pricing overflows.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `FeatureExtError::InvalidPriceTiers` | `557` | `set_metered_price_tiers`: tiers are empty, unordered, unbounded before the last tier, or have a negative price |
+
+Emits `MeteredPriceTiersSet` (`subscription_id`, `tier_count`) from `set_metered_price_tiers()`.
 
 ### Pull-Payment Mandates (Issue #756)
 
@@ -1476,6 +1515,44 @@ No parameters, no auth. Returns the stored `MaxForwardDepth`, or `5` if it was n
 - If a merchant's forwarding config is removed or the `forward_to` address is later paused,
   removal simply stops future forwards; it does not retroactively affect completed payments.
 
+### Referral Commissions (Issue #961)
+
+| Function                                                                                                                             | Description                                                                                       |
+| ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| `set_referral_program(merchant, commission_bps, duration_seconds)`                                                                   | Configure the merchant's referral programme: commission rate and window after a customer's first referral. |
+| `create_payment_with_referrer(customer, merchant, amount, token, currency, expiration_duration, metadata, referrer)`                 | Create a payment credited to `referrer`. Takes the same arguments as `create_payment`, plus `referrer`. |
+
+#### How Referral Commissions Work
+
+- `set_referral_program` is authorized by the **merchant** (`require_auth()`) and is guarded
+  by the contract-wide pause only. `commission_bps` must be between `1` and `10000`
+  (`InvalidBps` otherwise), and `duration_seconds` must be positive (`InvalidInterval`
+  otherwise). Calling it again replaces the programme for future payments.
+- The programme starts with a customer's **first** referral to the merchant. The first
+  `create_payment_with_referrer` call for a `(merchant, customer)` pair records the referrer
+  and the start time. Later calls for that customer keep the original referrer and do not
+  restart the window.
+- A payment created at or before `started_at + duration_seconds` snapshots the referrer and
+  the `commission_bps` in effect at creation. Payments created after the window, and payments
+  created with plain `create_payment` (or `create_payment_for`), earn no commission.
+- Commission is `base * commission_bps / 10000`, where `base` is the merchant's share:
+  the net amount after the platform fee (and after any auto-escrow carve-out for immediate
+  settlements). It is paid from the contract to the referrer when the payment completes, and
+  it is deducted from the merchant's settlement. Rolling reserve and payment forwarding apply
+  to what remains. A commission that rounds to `0` produces no transfer and no event.
+- The referrer cannot be the customer or the merchant (`InvalidReferrer`).
+- Commission is not clawed back if the payment is refunded after it completes.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::InvalidInterval` | `124` | `set_referral_program`: `duration_seconds` is `0` |
+| `BasicError::InvalidBps` | `125` | `set_referral_program`: `commission_bps` is `0` or above `10000` |
+| `FeatureExtError::ReferralProgramNotFound` | `553` | `create_payment_with_referrer`: the merchant has no referral programme |
+| `FeatureExtError::InvalidReferrer` | `554` | `create_payment_with_referrer`: the referrer is the customer or the merchant |
+
+Emits `ReferralCommissionPaid` (`payment_id`, `merchant`, `referrer`, `commission_amount`)
+from `complete_payment` (and the other completion paths) when a commission is paid.
+
 ### Routing
 
 | Function                                                                        | Description                                                                  |
@@ -1697,7 +1774,10 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | --------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | `set_fee_config(admin, fee_config)`                 | Set platform-wide fee tiers and basis-point rates.                                 |
 | `get_fee_config()`                                  | Return the current `FeeConfig`.                                                    |
-| `calculate_fee(amount, merchant)`                   | Calculate the fee for a given amount and merchant tier.                            |
+| `calculate_fee(amount, merchant, customer, currency, token)` | Calculate the fee for a given amount, merchant tier and token rate.       |
+| `set_token_fee_bps(admin, token, fee_bps)`          | Set a per-token platform fee rate that overrides the global rate.                  |
+| `remove_token_fee_bps(admin, token)`                | Remove a token's fee rate so it falls back to the global rate.                     |
+| `get_token_fee_bps(token)`                          | Return the platform fee rate for a token (the global rate if unset).               |
 | `get_merchant_fee_record(merchant)`                 | Return a merchant's cumulative fee payment record.                                 |
 | `get_merchant_tier(merchant)`                       | Return the fee tier for a merchant based on volume.                                |
 | `manually_set_merchant_tier(admin, merchant, tier)` | Override a merchant's fee tier manually.                                           |
@@ -1708,7 +1788,9 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | `grant_fee_waiver(admin, merchant, config)`         | Grant a merchant a temporary or permanent fee waiver.                              |
 | `revoke_fee_waiver(admin, merchant)`                | Revoke a merchant's fee waiver.                                                    |
 | `get_fee_waiver(merchant)`                          | Return a merchant's `FeeWaiver` record if one exists.                              |
-| `get_effective_fee_bps(merchant)`                   | Return the effective fee in basis points for a merchant after applying any waiver. |
+| `set_merchant_fee_override(admin, merchant, fee_bps, expires_at)` | Set a negotiated fee rate that replaces the merchant's tier rate until `expires_at`. |
+| `get_merchant_fee_override(merchant)`              | Return the merchant's active `MerchantFeeOverride`, or `None` if unset or expired. |
+| `get_effective_fee_bps(merchant)`                   | Return the effective fee in basis points for a merchant after applying any active fee override (otherwise the tier discount) and any waiver. |
 | `configure_fee_rebate(admin, config)`               | Configure volume-based fee rebate thresholds.                                      |
 | `get_rebate_accrual(merchant)`                      | Return a merchant's accrued rebate balance.                                        |
 | `claim_fee_rebate(merchant)`                        | Merchant claims their accrued fee rebate.                                          |
@@ -1719,6 +1801,36 @@ New merchants carry the highest refund and chargeback risk. A rolling reserve ho
 | `set_risk_fee_config(admin, config)`                | Configure risk-score-based fee surcharges.                                         |
 | `get_effective_fee_for_payment(payment_id)`         | Return the effective fee that would apply to a specific payment.                   |
 | `calculate_risk_score(customer, merchant, amount)`  | Compute a fraud-risk score for a potential payment.                                |
+
+#### Per-Token Platform Fee Rates (Issue #959)
+
+Stablecoins and volatile assets carry different risk and cost, so the platform rate can differ per token. `set_token_fee_bps(admin, token, fee_bps)` sets a rate for one token. `calculate_fee` and the completion path (`complete_payment`) both resolve the base rate through the same lookup: the token's rate if set, otherwise `FeeConfig::fee_bps`. Merchant tier discounts and fee overrides are then applied on top of that base rate as before.
+
+`remove_token_fee_bps(admin, token)` clears a token's rate so it falls back to the global rate. `get_token_fee_bps(token)` returns the rate that applies to the token right now.
+
+- `fee_bps` must be between `1` and `10000` (`BasicError::InvalidBps`).
+- Only multisig admins may call `set_token_fee_bps` or `remove_token_fee_bps` (`BasicError::Unauthorized`).
+- `calculate_fee` takes the `token` as its last argument so quotes use the same rate as the charge.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `FeatureExtError::TokenFeeBpsNotSet` | `556` | `remove_token_fee_bps`: no rate is set for the token |
+
+Emits `TokenFeeBpsSet` (`token`, `fee_bps`) from `set_token_fee_bps()` and `TokenFeeBpsRemoved` (`token`) from `remove_token_fee_bps()`.
+
+#### Merchant Fee Override
+
+`set_merchant_fee_override(admin, merchant, fee_bps, expires_at)` sets a negotiated fee rate for an enterprise merchant. While active, `fee_bps` replaces the tier-derived rate (the platform rate after tier discount) in `get_effective_fee_bps`; fee waivers still apply on top. The override is active while the ledger timestamp is at or before `expires_at`; afterwards the merchant falls back to their tier rate. Setting a new override replaces the existing one.
+
+- `fee_bps` must be between `1` and `10000` (`BasicError::InvalidBps`).
+- `expires_at` must be later than the current ledger timestamp (`FeatureExtError::InvalidFeeOverrideExpiry`).
+- Only multisig admins may call it (`BasicError::Unauthorized`).
+
+| Error | Code | When |
+| --- | --- | --- |
+| `FeatureExtError::InvalidFeeOverrideExpiry` | `555` | `set_merchant_fee_override`: `expires_at` is not in the future |
+
+Emits `MerchantFeeOverrideSet` (`merchant`, `fee_bps`, `expires_at`) from `set_merchant_fee_override()`.
 
 #### Fee Rebate
 
@@ -2106,6 +2218,7 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `UsageReported`          | `UsageReported`          | `subscription_id`, `units`, `accumulated`   | `report_usage()` records consumption                        |
 | `MeteredBillingExecuted` | `MeteredBillingExecuted` | `subscription_id`, `amount`, `units_billed` | `execute_metered_billing()` charges for accumulated usage   |
 | `BillingCapReached`      | `BillingCapReached`      | `subscription_id`, `cap`                    | `execute_metered_billing()` hits the configured billing cap |
+| `MeteredPriceTiersSet`   | `MeteredPriceTiersSet`   | `subscription_id`, `tier_count`             | `set_metered_price_tiers()` stores graduated pricing        |
 
 ### Dunning Events
 
@@ -2141,6 +2254,9 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `FeeWaiverGranted`     | `FeeWaiverGranted`     | `merchant`, `waiver_bps`, `valid_until`                             | `grant_fee_waiver()` creates waiver record                    |
 | `FeeWaiverRevoked`     | `FeeWaiverRevoked`     | `merchant`, `revoked_by`                                            | `revoke_fee_waiver()` removes waiver                          |
 | `FeeWaiverExpired`     | `FeeWaiverExpired`     | `merchant`                                                          | Fee waiver validity period expires                            |
+| `MerchantFeeOverrideSet` | `MerchantFeeOverrideSet` | `merchant`, `fee_bps`, `expires_at`                           | `set_merchant_fee_override()` sets a negotiated fee rate      |
+| `TokenFeeBpsSet`       | `TokenFeeBpsSet`       | `token`, `fee_bps`                                                  | `set_token_fee_bps()` sets a per-token fee rate               |
+| `TokenFeeBpsRemoved`   | `TokenFeeBpsRemoved`   | `token`                                                             | `remove_token_fee_bps()` clears a per-token fee rate          |
 | `FeeConfigUpdated`     | `FeeConfigUpdated`     | `fee_bps`, `treasury`                                               | `set_fee_config()` updates fee structure                      |
 | `RiskFeeApplied`       | `RiskFeeApplied`       | `payment_id`, `base_fee_bps`, `risk_surcharge_bps`, `total_fee_bps` | `create_payment()` applies dynamic risk surcharge             |
 
@@ -2237,6 +2353,14 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | Event                 | Topic Name            | Payload Fields                                              | Fires When                                                                                  |
 | --------------------- | --------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | `LoyaltyTierChanged`  | `LoyaltyTierChanged`  | `customer`, `old_tier`, `new_tier`, `lifetime_volume`       | `create_payment()` moves a customer into a different tier (`old_tier` / `new_tier` are indices, or `None` below the first threshold) |
+
+---
+
+### Referral Commission Events (Issue #961)
+
+| Event                    | Topic Name               | Payload Fields                                                | Fires When                                                  |
+| ------------------------ | ------------------------ | ------------------------------------------------------------- | ----------------------------------------------------------- |
+| `ReferralCommissionPaid` | `ReferralCommissionPaid` | `payment_id`, `merchant`, `referrer`, `commission_amount`     | A payment with a referrer completes and commission is paid  |
 
 ---
 

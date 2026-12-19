@@ -110,6 +110,8 @@ pub enum PaymentKey {
     RequestContributions(u64),
     // Issue #900: payment whose funds are already held by the contract
     Prefunded(u64),
+    // Issue #961: referrer and commission snapshot for a payment within the window
+    Referral(u64),
 }
 
 pub const MAX_MEMO_VERSIONS: u32 = 10;
@@ -1778,6 +1780,18 @@ pub struct MeteredSubscription {
     pub max_units_per_period: Option<u64>,
 }
 
+/// One graduated pricing tier for a metered subscription.
+///
+/// Units are priced cumulatively: the first tier covers units `1..=up_to_units`,
+/// the next tier covers the units after that, and so on. `up_to_units` is `None`
+/// only on the final tier, which is unbounded.
+#[derive(Clone)]
+#[contracttype]
+pub struct MeteredPriceTier {
+    pub up_to_units: Option<u64>,
+    pub price_per_unit: i128,
+}
+
 #[derive(Clone)]
 #[contracttype]
 pub struct SplitRecipient {
@@ -1800,6 +1814,31 @@ pub struct PaymentForwardConfig {
     pub forward_to: Address,
     pub forward_bps: u32,
     pub active: bool,
+}
+
+/// A merchant's referral programme (#961).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[contracttype]
+pub struct ReferralProgram {
+    pub commission_bps: u32,
+    pub duration_seconds: u64,
+}
+
+/// The referrer who first brought a customer to a merchant (#961).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[contracttype]
+pub struct CustomerReferral {
+    pub referrer: Address,
+    pub started_at: u64,
+}
+
+/// Referrer and commission rate locked in for a payment made within the
+/// programme window (#961).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[contracttype]
+pub struct PaymentReferral {
+    pub referrer: Address,
+    pub commission_bps: u32,
 }
 
 #[contractevent]
@@ -1865,6 +1904,13 @@ pub struct MeteredBillingExecuted {
 pub struct BillingCapReached {
     pub subscription_id: u64,
     pub cap: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MeteredPriceTiersSet {
+    pub subscription_id: u64,
+    pub tier_count: u32,
 }
 
 #[contractevent]
@@ -2713,6 +2759,16 @@ pub struct FeeWaiver {
     pub granted_by: Address,
 }
 
+/// Negotiated fee rate that replaces a merchant's tier-derived rate until `expires_at`.
+#[derive(Clone)]
+#[contracttype]
+pub struct MerchantFeeOverride {
+    pub merchant: Address,
+    pub fee_bps: u32,
+    pub expires_at: u64,
+    pub set_by: Address,
+}
+
 #[derive(Clone)]
 #[contracttype]
 pub struct FeeRebateConfig {
@@ -2823,6 +2879,27 @@ pub struct FeeWaiverRevoked {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FeeWaiverExpired {
     pub merchant: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantFeeOverrideSet {
+    pub merchant: Address,
+    pub fee_bps: u32,
+    pub expires_at: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenFeeBpsSet {
+    pub token: Address,
+    pub fee_bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenFeeBpsRemoved {
+    pub token: Address,
 }
 
 #[contractevent]
@@ -2993,6 +3070,15 @@ pub struct PaymentForwarded {
     pub merchant: Address,
     pub forward_to: Address,
     pub forward_amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralCommissionPaid {
+    pub payment_id: u64,
+    pub merchant: Address,
+    pub referrer: Address,
+    pub commission_amount: i128,
 }
 
 #[derive(Clone)]
@@ -7245,12 +7331,20 @@ impl PaymentContract {
             env.store().get(&DataKey::Config(ConfigKey::FinalityConfig));
         if let Some(ref fc) = finality {
             if fc.active && payment.amount >= fc.min_amount_threshold {
+                // Referral commission (#961) comes out of the merchant's share.
+                let referral_commission = PaymentContract::pay_referral_commission(
+                    env,
+                    payment_id,
+                    &payment.merchant,
+                    &payment.token,
+                    net_amount,
+                );
                 // Hold funds — create PendingSettlement instead of transferring
                 let release_at = env.ledger().timestamp() + fc.delay_seconds;
                 let settlement = PendingSettlement {
                     payment_id,
                     merchant: payment.merchant.clone(),
-                    amount: net_amount + tip,
+                    amount: net_amount - referral_commission + tip,
                     token: payment.token.clone(),
                     release_at,
                 };
@@ -7352,11 +7446,21 @@ impl PaymentContract {
             );
         }
 
+        // Referral commission (#961) comes out of the merchant's share.
+        let referral_commission = PaymentContract::pay_referral_commission(
+            env,
+            payment_id,
+            &payment.merchant,
+            &payment.token,
+            merchant_amount,
+        );
+        let merchant_net = merchant_amount - referral_commission;
+
         let reserve_held = PaymentContract::settle_or_accumulate(
             env,
             payment.merchant.clone(),
             payment.token.clone(),
-            merchant_amount + tip,
+            merchant_net + tip,
         )?;
         if tip > 0 {
             (PaymentTipSettled {
@@ -7388,7 +7492,7 @@ impl PaymentContract {
                 if forward_config.active {
                     // Calculate the forward amount based on forward_bps, on
                     // the proceeds actually paid out after the rolling reserve (#901).
-                    let paid_out = (merchant_amount - reserve_held).max(0);
+                    let paid_out = (merchant_net - reserve_held).max(0);
                     let forward_amount = (paid_out * (forward_config.forward_bps as i128)) / 10000;
 
                     // Transfer the forward amount from merchant to forward_to address
@@ -7614,6 +7718,167 @@ impl PaymentContract {
                 merchant,
             )))
             .ok_or(Error::Feature(FeatureError::ForwardConfigNotFound))
+    }
+
+    /// Configures the merchant's referral programme (#961).
+    ///
+    /// Payments created with `create_payment_with_referrer` within `duration_seconds`
+    /// of the customer's first referral pay `commission_bps` of the merchant's share
+    /// to that referrer when they complete.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant configuring the programme (must authorize)
+    /// * `commission_bps` - Commission in basis points (`1` to `10000`)
+    /// * `duration_seconds` - Window after a customer's first referral (must be positive)
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or an error if `commission_bps` is out of range
+    /// (`InvalidBps`), `duration_seconds` is zero (`InvalidInterval`), or the contract is paused.
+    ///
+    /// # Events
+    /// None.
+    pub fn set_referral_program(
+        env: Env,
+        merchant: Address,
+        commission_bps: u32,
+        duration_seconds: u64,
+    ) -> Result<(), Error> {
+        Self::require_not_paused(&env, "set_referral_program")?;
+        merchant.require_auth();
+        Self::validate_bps(commission_bps)?;
+        if duration_seconds == 0 {
+            return Err(Error::Basic(BasicError::InvalidInterval));
+        }
+        env.store().set(
+            &DataKey::Merchant(MerchantDataKey::ReferralProgram(merchant)),
+            &ReferralProgram {
+                commission_bps,
+                duration_seconds,
+            },
+        );
+        Ok(())
+    }
+
+    /// Creates a payment attributed to a referrer (#961).
+    ///
+    /// The first referral a customer brings to a merchant is recorded and starts the
+    /// merchant's programme window. Payments created within that window carry the
+    /// referrer and the commission rate in effect at creation; later referrers passed
+    /// for the same customer are ignored. Commission is paid when the payment completes.
+    ///
+    /// # Arguments
+    /// * `customer` - The customer making the payment (must authorize)
+    /// * `merchant` - The merchant receiving the payment
+    /// * `amount` - The payment amount in base token units
+    /// * `token` - The token for the payment
+    /// * `currency` - The fiat currency associated with the payment
+    /// * `expiration_duration` - Seconds until the payment expires (0 for no expiration)
+    /// * `metadata` - Arbitrary metadata string for the payment
+    /// * `referrer` - The address credited with the referral; must differ from `customer`
+    ///   and `merchant`
+    ///
+    /// # Returns
+    /// `Ok(payment_id)` on success, or an error if the merchant has no referral programme
+    /// (`ReferralProgramNotFound`), the referrer is the customer or merchant
+    /// (`InvalidReferrer`), or any error `create_payment` returns.
+    pub fn create_payment_with_referrer(
+        env: Env,
+        customer: Address,
+        merchant: Address,
+        amount: i128,
+        token: Address,
+        currency: Currency,
+        expiration_duration: u64,
+        metadata: String,
+        referrer: Address,
+    ) -> Result<u64, Error> {
+        Self::require_not_paused(&env, "create_payment")?;
+        Self::require_merchant_not_paused(&env, &merchant)?;
+        customer.require_auth();
+
+        let program: ReferralProgram = env
+            .store()
+            .get(&DataKey::Merchant(MerchantDataKey::ReferralProgram(
+                merchant.clone(),
+            )))
+            .ok_or(Error::FeatureExt(FeatureExtError::ReferralProgramNotFound))?;
+        if referrer == customer || referrer == merchant {
+            return Err(Error::FeatureExt(FeatureExtError::InvalidReferrer));
+        }
+
+        let payment_id = PaymentContract::do_create_payment(
+            &env,
+            customer.clone(),
+            customer.clone(),
+            merchant.clone(),
+            amount,
+            token,
+            currency,
+            expiration_duration,
+            metadata,
+        )?;
+
+        let now = env.ledger().timestamp();
+        let key = DataKey::Merchant(MerchantDataKey::CustomerReferral(merchant, customer));
+        let first_referral: CustomerReferral = match env.store().get(&key) {
+            Some(existing) => existing,
+            None => {
+                let first = CustomerReferral {
+                    referrer,
+                    started_at: now,
+                };
+                env.store().set(&key, &first);
+                first
+            }
+        };
+        if now <= first_referral.started_at.saturating_add(program.duration_seconds) {
+            env.store().set(
+                &DataKey::Payment(PaymentKey::Referral(payment_id)),
+                &PaymentReferral {
+                    referrer: first_referral.referrer,
+                    commission_bps: program.commission_bps,
+                },
+            );
+        }
+
+        Ok(payment_id)
+    }
+
+    /// Pays the referral commission owed on a completing payment (#961).
+    ///
+    /// The commission is `base * commission_bps / 10000`, taken from funds the contract
+    /// already holds for the merchant. Returns the amount paid (`0` if the payment has
+    /// no referrer or the commission rounds to zero).
+    fn pay_referral_commission(
+        env: &Env,
+        payment_id: u64,
+        merchant: &Address,
+        token: &Address,
+        base: i128,
+    ) -> i128 {
+        let referral: Option<PaymentReferral> = env
+            .store()
+            .get(&DataKey::Payment(PaymentKey::Referral(payment_id)));
+        let Some(referral) = referral else {
+            return 0;
+        };
+        let commission = base * (referral.commission_bps as i128) / 10000;
+        if commission <= 0 {
+            return 0;
+        }
+        token::Client::new(env, token).transfer(
+            &env.current_contract_address(),
+            &referral.referrer,
+            &commission,
+        );
+        (ReferralCommissionPaid {
+            payment_id,
+            merchant: merchant.clone(),
+            referrer: referral.referrer,
+            commission_amount: commission,
+        })
+        .publish(env);
+        commission
     }
 
     /// Configures the loyalty points program settings.
@@ -10716,9 +10981,152 @@ impl PaymentContract {
         Ok(())
     }
 
+    /// Sets the graduated price tiers for a metered subscription (Issue #953).
+    ///
+    /// Once set, usage is priced by these tiers instead of `price_per_unit`. Tiers are
+    /// applied cumulatively to the units pending at billing time, and `billing_cap` is
+    /// still applied after tier pricing.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant authorizing the update (must own the subscription).
+    /// * `subscription_id` - The metered subscription to update.
+    /// * `tiers` - Non-empty, ascending tiers. Every tier except the last must have
+    ///   `up_to_units: Some(n)` with `n` greater than the previous tier's bound; the last
+    ///   tier must have `up_to_units: None`. Prices must be non-negative.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - `MeteredNotFound` if the subscription does not exist.
+    /// - `Unauthorized` if the caller is not the subscription's merchant.
+    /// - `InvalidPriceTiers` if the tiers are empty, unordered, unbounded before the last tier, or have a negative price.
+    pub fn set_metered_price_tiers(
+        env: Env,
+        merchant: Address,
+        subscription_id: u64,
+        tiers: Vec<MeteredPriceTier>,
+    ) -> Result<(), Error> {
+        merchant.require_auth();
+
+        let sub: MeteredSubscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Metered(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::MeteredNotFound))?;
+
+        if sub.merchant != merchant {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        let tier_count = tiers.len();
+        if tier_count == 0 {
+            return Err(Error::FeatureExt(FeatureExtError::InvalidPriceTiers));
+        }
+        let mut floor: u64 = 0;
+        for (i, tier) in tiers.iter().enumerate() {
+            if tier.price_per_unit < 0 {
+                return Err(Error::FeatureExt(FeatureExtError::InvalidPriceTiers));
+            }
+            let is_last = i as u32 + 1 == tier_count;
+            match tier.up_to_units {
+                Some(upper) if !is_last && upper > floor => floor = upper,
+                None if is_last => {}
+                _ => return Err(Error::FeatureExt(FeatureExtError::InvalidPriceTiers)),
+            }
+        }
+
+        env.store().set(
+            &DataKey::Subscription(SubscriptionKey::MeteredTiers(subscription_id)),
+            &tiers,
+        );
+
+        (MeteredPriceTiersSet {
+            subscription_id,
+            tier_count,
+        })
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Previews the charge for `units` on a metered subscription without moving funds.
+    ///
+    /// Uses the same pricing as `execute_metered_billing` (tiers if set, otherwise
+    /// `price_per_unit`) and applies `billing_cap` if set, so the result equals what
+    /// billing would charge for that many pending units. Does not check pause state or
+    /// the customer's allowance, and emits no events.
+    ///
+    /// # Arguments
+    /// * `subscription_id` - The metered subscription to quote.
+    /// * `units` - The number of pending units to price.
+    ///
+    /// # Returns
+    /// The amount that would be charged, in token base units.
+    ///
+    /// # Errors
+    /// - `MeteredNotFound` if the subscription does not exist.
+    /// - `BillingOverflow` if pricing the units overflows `i128`.
+    pub fn quote_metered_charge(env: Env, subscription_id: u64, units: u64) -> Result<i128, Error> {
+        let sub: MeteredSubscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Metered(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::MeteredNotFound))?;
+
+        let mut amount = Self::metered_charge(&env, subscription_id, sub.price_per_unit, units)?;
+        if let Some(cap) = sub.billing_cap {
+            if amount > cap {
+                amount = cap;
+            }
+        }
+        Ok(amount)
+    }
+
+    /// Internal: the uncapped charge for `units` on a metered subscription.
+    ///
+    /// Without tiers this is `units × price_per_unit`. With tiers, each tier prices the
+    /// slice of units that falls inside its range. All multiplication and addition is checked.
+    fn metered_charge(
+        env: &Env,
+        subscription_id: u64,
+        price_per_unit: i128,
+        units: u64,
+    ) -> Result<i128, Error> {
+        let overflow = || Error::Payment(PaymentError::BillingOverflow);
+
+        let tiers: Option<Vec<MeteredPriceTier>> = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::MeteredTiers(
+                subscription_id,
+            )));
+        let Some(tiers) = tiers else {
+            return (units as i128).checked_mul(price_per_unit).ok_or_else(overflow);
+        };
+
+        let mut amount: i128 = 0;
+        let mut floor: u64 = 0;
+        for tier in tiers.iter() {
+            if units <= floor {
+                break;
+            }
+            let ceiling = tier.up_to_units.unwrap_or(u64::MAX);
+            let tier_units = units.min(ceiling) - floor;
+            let tier_amount = (tier_units as i128)
+                .checked_mul(tier.price_per_unit)
+                .ok_or_else(overflow)?;
+            amount = amount.checked_add(tier_amount).ok_or_else(overflow)?;
+            floor = ceiling;
+        }
+        Ok(amount)
+    }
+
     /// Executes a billing cycle for a metered subscription.
     ///
-    /// Calculates the total charge from accumulated units × price per unit (capped by `billing_cap` if set),
+    /// Calculates the total charge from accumulated units × price per unit, or from the
+    /// graduated tiers if set via `set_metered_price_tiers` (capped by `billing_cap` if set),
     /// transfers the amount from the customer to the merchant, and resets the usage accumulator.
     ///
     /// # Arguments
@@ -10745,10 +11153,8 @@ impl PaymentContract {
             return Ok(0);
         }
 
-        let mut amount = (units_billed as i128)
-            .checked_mul(sub.price_per_unit)
-            // .ok_or(Error::BillingOverflow)?;
-            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+        let mut amount =
+            Self::metered_charge(&env, subscription_id, sub.price_per_unit, units_billed)?;
 
         let mut cap_hit = false;
 
@@ -12817,6 +13223,87 @@ impl PaymentContract {
             .ok_or(Error::Feature(FeatureError::FeeConfigNotFound))
     }
 
+    /// Admin sets a platform fee rate for a specific token, overriding the global
+    /// `FeeConfig::fee_bps` for payments settled in that token.
+    ///
+    /// # Arguments
+    /// * `admin` - The admin authorizing this operation (must be a multisig admin).
+    /// * `token` - The token the rate applies to.
+    /// * `fee_bps` - The platform fee in basis points (1..=10000).
+    ///
+    /// # Returns
+    /// `Ok(())` on success. Returns `InvalidBps` if `fee_bps` is out of range, or
+    /// `Unauthorized` if the caller is not an admin.
+    pub fn set_token_fee_bps(
+        env: Env,
+        admin: Address,
+        token: Address,
+        fee_bps: u32,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        let config: MultiSigConfig = env
+            .store()
+            .get(&DataKey::Config(ConfigKey::MultiSigConfig))
+            .ok_or(Error::Basic(BasicError::MultiSigNotInitialized))?;
+        if !config.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        Self::validate_bps(fee_bps)?;
+
+        env.store()
+            .set(&DataKey::Feature(FeatureKey::TokenFeeBps(token.clone())), &fee_bps);
+        (TokenFeeBpsSet { token, fee_bps }).publish(&env);
+        Ok(())
+    }
+
+    /// Admin removes a token's fee rate, so the token falls back to the global rate.
+    ///
+    /// # Arguments
+    /// * `admin` - The admin authorizing this operation (must be a multisig admin).
+    /// * `token` - The token whose rate should be removed.
+    ///
+    /// # Returns
+    /// `Ok(())` on success. Returns `TokenFeeBpsNotSet` if no rate is set for `token`,
+    /// or `Unauthorized` if the caller is not an admin.
+    pub fn remove_token_fee_bps(env: Env, admin: Address, token: Address) -> Result<(), Error> {
+        admin.require_auth();
+        let config: MultiSigConfig = env
+            .store()
+            .get(&DataKey::Config(ConfigKey::MultiSigConfig))
+            .ok_or(Error::Basic(BasicError::MultiSigNotInitialized))?;
+        if !config.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        let key = DataKey::Feature(FeatureKey::TokenFeeBps(token.clone()));
+        if !env.store().has(&key) {
+            return Err(Error::FeatureExt(FeatureExtError::TokenFeeBpsNotSet));
+        }
+        env.store().remove(&key);
+        (TokenFeeBpsRemoved { token }).publish(&env);
+        Ok(())
+    }
+
+    /// Returns the platform fee rate in basis points for a token, falling back to
+    /// the global `FeeConfig::fee_bps` when no token rate is set (0 if no fee config exists).
+    ///
+    /// # Arguments
+    /// * `token` - The token to query.
+    pub fn get_token_fee_bps(env: Env, token: Address) -> u32 {
+        let config: Option<FeeConfig> = env.store().get(&DataKey::Config(ConfigKey::FeeConfig));
+        let global_fee_bps = config.map(|c| c.fee_bps).unwrap_or(0);
+        Self::resolve_token_fee_bps(&env, &token, global_fee_bps)
+    }
+
+    /// Internal: the platform fee rate for `token`, or `global_fee_bps` if unset.
+    /// Shared by `calculate_fee` and `deduct_fee` so quotes and charges agree.
+    fn resolve_token_fee_bps(env: &Env, token: &Address, global_fee_bps: u32) -> u32 {
+        let stored: Option<u32> = env
+            .store()
+            .get(&DataKey::Feature(FeatureKey::TokenFeeBps(token.clone())));
+        stored.unwrap_or(global_fee_bps)
+    }
+
     /// Admin sets the maximum forward chain depth.
     ///
     /// # Arguments
@@ -12854,6 +13341,7 @@ impl PaymentContract {
         merchant: Address,
         customer: Address,
         currency: Currency,
+        token: Address,
     ) -> i128 {
         let config: Option<FeeConfig> = env.store().get(&DataKey::Config(ConfigKey::FeeConfig));
         let config = match config {
@@ -12866,9 +13354,9 @@ impl PaymentContract {
             Some(c) => c,
         };
 
-        // Get effective fee BPS including tier discounts and waivers
-        let effective_fee_bps =
-            PaymentContract::get_effective_fee_bps(env.clone(), merchant.clone());
+        // Token rate, then merchant override / tier discount and waivers
+        let token_fee_bps = PaymentContract::resolve_token_fee_bps(&env, &token, config.fee_bps);
+        let effective_fee_bps = PaymentContract::merchant_fee_bps(&env, merchant, token_fee_bps);
 
         // Risk-based surcharge applied at completion time by `deduct_fee`.
         let risk_surcharge_bps =
@@ -13023,13 +13511,14 @@ impl PaymentContract {
         }
 
         let record = PaymentContract::get_or_default_merchant_fee_record(env, merchant.clone());
+        let token_fee_bps = PaymentContract::resolve_token_fee_bps(env, token, config.fee_bps);
         // Risk-based surcharge (opt-in: only applied when a RiskFeeConfig has
         // been configured). Previewed by `calculate_fee`.
         let risk_surcharge_bps =
             PaymentContract::risk_surcharge_bps(env, customer, amount, &currency);
         let fee = PaymentContract::compute_fee_amount(
             amount,
-            config.fee_bps,
+            token_fee_bps,
             &record.fee_tier,
             config.min_fee,
             config.max_fee,
@@ -13058,8 +13547,8 @@ impl PaymentContract {
         );
 
         if risk_surcharge_bps > 0 {
-            let base_fee_bps = config.fee_bps
-                - (config.fee_bps * PaymentContract::get_tier_discount_bps(&record.fee_tier))
+            let base_fee_bps = token_fee_bps
+                - (token_fee_bps * PaymentContract::get_tier_discount_bps(&record.fee_tier))
                     / 10000;
             (RiskFeeApplied {
                 payment_id,
@@ -13436,7 +13925,90 @@ impl PaymentContract {
         }
     }
 
-    /// Computes the effective fee rate for a merchant after applying tier discount and waiver.
+    /// Sets a negotiated fee rate for a merchant, replacing any existing override.
+    ///
+    /// While active, the override's `fee_bps` replaces the tier-derived rate in
+    /// `get_effective_fee_bps`; fee waivers still apply on top. Once `expires_at`
+    /// has passed, the merchant falls back to their tier rate.
+    ///
+    /// # Arguments
+    /// * `admin` - The admin authorizing this operation (must be a multisig admin).
+    /// * `merchant` - The merchant to set the negotiated rate for.
+    /// * `fee_bps` - The negotiated fee in basis points (1..=10000).
+    /// * `expires_at` - Ledger timestamp after which the override no longer applies.
+    ///
+    /// # Returns
+    /// `Ok(())` on success. Returns `InvalidBps` if `fee_bps` is out of range,
+    /// `InvalidFeeOverrideExpiry` if `expires_at` is not in the future, or an error
+    /// if the caller is not an admin.
+    pub fn set_merchant_fee_override(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+        fee_bps: u32,
+        expires_at: u64,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+
+        let config: MultiSigConfig = env
+            .store()
+            .get(&DataKey::Config(ConfigKey::MultiSigConfig))
+            .ok_or(Error::Basic(BasicError::MultiSigNotInitialized))?;
+
+        if !config.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        Self::validate_bps(fee_bps)?;
+
+        if expires_at <= env.ledger().timestamp() {
+            return Err(Error::FeatureExt(FeatureExtError::InvalidFeeOverrideExpiry));
+        }
+
+        let override_record = MerchantFeeOverride {
+            merchant: merchant.clone(),
+            fee_bps,
+            expires_at,
+            set_by: admin,
+        };
+        env.store().set(
+            &DataKey::Merchant(MerchantDataKey::FeeOverride(merchant.clone())),
+            &override_record,
+        );
+
+        (MerchantFeeOverrideSet {
+            merchant,
+            fee_bps,
+            expires_at,
+        })
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Returns the merchant's negotiated fee override, if it is still active.
+    ///
+    /// Read-only: an expired override is reported as `None` but is not removed.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant to query.
+    ///
+    /// # Returns
+    /// `Some(MerchantFeeOverride)` if an override exists and has not expired, `None` otherwise.
+    pub fn get_merchant_fee_override(env: Env, merchant: Address) -> Option<MerchantFeeOverride> {
+        let record: Option<MerchantFeeOverride> = env
+            .store()
+            .get(&DataKey::Merchant(MerchantDataKey::FeeOverride(merchant)));
+        let record = record?;
+        if env.ledger().timestamp() <= record.expires_at {
+            Some(record)
+        } else {
+            None
+        }
+    }
+
+    /// Computes the effective fee rate for a merchant after applying the negotiated
+    /// override (if active) or the tier discount, then any fee waiver.
     ///
     /// Returns 0 if no fee config exists or fees are inactive.
     ///
@@ -13454,17 +14026,33 @@ impl PaymentContract {
             Some(c) => c,
         };
 
-        // Get merchant's tier discount
-        let record = PaymentContract::get_or_default_merchant_fee_record(&env, merchant.clone());
-        let tier_discount = PaymentContract::get_tier_discount_bps(&record.fee_tier);
-        let tier_adjusted_bps = config.fee_bps - (config.fee_bps * tier_discount) / 10000;
+        PaymentContract::merchant_fee_bps(&env, merchant, config.fee_bps)
+    }
+
+    /// Internal: applies a merchant's negotiated override (or tier discount) to
+    /// `base_fee_bps`, then any fee waiver. `base_fee_bps` is the platform rate
+    /// (token-specific or global) before merchant adjustments.
+    fn merchant_fee_bps(env: &Env, merchant: Address, base_fee_bps: u32) -> u32 {
+        // A negotiated override replaces the tier-derived rate
+        let active_override =
+            PaymentContract::get_merchant_fee_override(env.clone(), merchant.clone());
+        let base_bps = match active_override {
+            Some(override_record) => override_record.fee_bps,
+            None => {
+                // Get merchant's tier discount
+                let record =
+                    PaymentContract::get_or_default_merchant_fee_record(env, merchant.clone());
+                let tier_discount = PaymentContract::get_tier_discount_bps(&record.fee_tier);
+                base_fee_bps - (base_fee_bps * tier_discount) / 10000
+            }
+        };
 
         // Get waiver discount
         let waiver = PaymentContract::get_fee_waiver(env.clone(), merchant);
         if let Some(w) = waiver {
-            tier_adjusted_bps - (tier_adjusted_bps * w.waiver_bps) / 10000
+            base_bps - (base_bps * w.waiver_bps) / 10000
         } else {
-            tier_adjusted_bps
+            base_bps
         }
     }
 
@@ -20511,6 +21099,15 @@ mod test_fee_rebate;
 
 #[cfg(test)]
 mod test_payment_forward;
+
+#[cfg(test)]
+mod test_referral_commission;
+
+#[cfg(test)]
+mod test_merchant_fee_override;
+
+#[cfg(test)]
+mod test_token_fee_bps;
 
 #[cfg(test)]
 mod test_scheduled_payment;
