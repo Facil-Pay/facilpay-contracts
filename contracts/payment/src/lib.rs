@@ -8154,56 +8154,41 @@ impl PaymentContract {
             .unwrap_or_else(|| Vec::new(&env))
     }
 
+    // The customer subscription index holds one subscription id per slot,
+    // `Subscriptions(customer, 0..count)`, the layout `create_subscription`
+    // writes and `get_subscriptions_by_customer` reads.
     fn add_to_customer_subscriptions(env: &Env, customer: &Address, subscription_id: u64) {
-        let count: u64 = env
-            .store()
-            .get(&DataKey::Customer(CustomerDataKey::SubscriptionCount(
-                customer.clone(),
-            )))
-            .unwrap_or(0);
-
-        let page = count / 100;
-
-        let key = DataKey::Customer(CustomerDataKey::Subscriptions(customer.clone(), page));
-        let mut page_subs: Vec<u64> = env.store().get(&key).unwrap_or_else(|| Vec::new(env));
-        page_subs.push_back(subscription_id);
-        env.store().set(&key, &page_subs);
-
+        let count_key = DataKey::Customer(CustomerDataKey::SubscriptionCount(customer.clone()));
+        let count: u64 = env.store().get(&count_key).unwrap_or(0);
         env.store().set(
-            &DataKey::Customer(CustomerDataKey::SubscriptionCount(customer.clone())),
-            &(count + 1),
+            &DataKey::Customer(CustomerDataKey::Subscriptions(customer.clone(), count)),
+            &subscription_id,
         );
+        env.store().set(&count_key, &(count + 1));
     }
 
+    /// Removes `subscription_id` from the customer's index by moving the last
+    /// entry into its slot, so the slots stay contiguous.
     fn remove_from_customer_subscriptions(env: &Env, customer: &Address, subscription_id: u64) {
-        let count: u64 = env
-            .store()
-            .get(&DataKey::Customer(CustomerDataKey::SubscriptionCount(
-                customer.clone(),
-            )))
-            .unwrap_or(0);
-
+        let count_key = DataKey::Customer(CustomerDataKey::SubscriptionCount(customer.clone()));
+        let count: u64 = env.store().get(&count_key).unwrap_or(0);
         if count == 0 {
             return;
         }
+        let last = count - 1;
+        let last_key = DataKey::Customer(CustomerDataKey::Subscriptions(customer.clone(), last));
 
-        // Linear search through pages to find and remove the subscription
-        for page in 0..=((count - 1) / 100) {
-            let key = DataKey::Customer(CustomerDataKey::Subscriptions(customer.clone(), page));
-            if let Some(mut page_subs) = env.store().get::<Vec<u64>>(&key) {
-                if let Some(pos) = page_subs.iter().position(|id| id == subscription_id) {
-                    page_subs.remove(pos as u32);
-                    if page_subs.is_empty() {
-                        env.store().remove(&key);
-                    } else {
-                        env.store().set(&key, &page_subs);
+        for i in 0..count {
+            let key = DataKey::Customer(CustomerDataKey::Subscriptions(customer.clone(), i));
+            if env.store().get::<u64>(&key) == Some(subscription_id) {
+                if i != last {
+                    if let Some(last_id) = env.store().get::<u64>(&last_key) {
+                        env.store().set(&key, &last_id);
                     }
-                    env.store().set(
-                        &DataKey::Customer(CustomerDataKey::SubscriptionCount(customer.clone())),
-                        &(count - 1),
-                    );
-                    return;
                 }
+                env.store().remove(&last_key);
+                env.store().set(&count_key, &last);
+                return;
             }
         }
     }
@@ -18646,3 +18631,5 @@ mod test_refund_sync;
 #[cfg(test)]
 mod test_dunning;
 
+#[cfg(test)]
+mod test_subscription_transfer;
