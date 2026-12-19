@@ -42,7 +42,7 @@ Instance storage is a single ledger entry that is loaded in full on every call a
 
 | Tier | Keys |
 | --- | --- |
-| Instance | All `ConfigKey` values (admin, multi-sig config, fee config, pause state, allowed tokens, schema version, …); global counters (`PaymentKey::Counter`, `RequestCounter`, `NotificationHookCounter`, `LargePaymentCounter`, `AccumulatedFees`, `SubscriptionKey::Counter` / `MeteredCounter` / `GroupCounter`, `FeatureKey::PaymentChannelCounter` / `SweepCounter`, `StateDataKey::PauseHistoryCount` / `ScheduledPaymentCounter`); platform `PaymentAnalytics`; `SweepRecipient`; per-currency `ConversionRate` / `OracleRateConfig`; per-level `VerificationTierLimit`; per-event-type `HooksByEventCount` |
+| Instance | All `ConfigKey` values (admin, multi-sig config, fee config, pause state, allowed tokens, schema version, …); global counters (`PaymentKey::Counter`, `RequestCounter`, `NotificationHookCounter`, `LargePaymentCounter`, `AccumulatedFees`, `SubscriptionKey::Counter` / `MeteredCounter` / `GroupCounter` / `PlanCounter`, `FeatureKey::PaymentChannelCounter` / `SweepCounter`, `StateDataKey::PauseHistoryCount` / `ScheduledPaymentCounter`); platform `PaymentAnalytics`; `SweepRecipient`; per-currency `ConversionRate` / `OracleRateConfig`; per-level `VerificationTierLimit`; per-event-type `HooksByEventCount` |
 | Persistent | Every other key: payment, subscription, request, channel, split, proposal and schedule records; all per-customer and per-merchant data and indexes; tags, invoices and `InvoiceCounter` |
 
 `DataKey::is_instance()` in [src/lib.rs](src/lib.rs) is the single source of truth. All contract code goes through the `env.store()` accessor, which routes each key to its tier, so call sites never name the storage type.
@@ -827,6 +827,41 @@ How it works:
 | `SubscriptionError::InvalidPriceLock` | `334` | `created_before` is in the future, or `lock_until` is non-zero and not in the future |
 
 Events: `SubscriptionPriceLockSet { merchant, created_before, lock_until }` (also emitted when clearing, with `lock_until = 0`), `SubscriptionPriceProposed { subscription_id, new_amount, effective_from }`, `SubscriptionPriceAccepted { subscription_id, new_amount, effective_from }`.
+
+#### Subscription Plan Catalogue (Issue #951)
+
+A plan holds the amount, token, interval and trial once, so merchants no longer re-send them on every `create_subscription` call. Customers subscribe to a plan with `subscribe_to_plan`.
+
+| Function | Description |
+| --- | --- |
+| `create_plan(merchant, token, currency, amount, interval, trial_seconds, metadata)` | Merchant (must authorize) creates a plan and returns its `plan_id`. `trial_seconds` is the free trial each new subscriber gets (`0` = none). |
+| `get_plan(plan_id)` | Returns the `SubscriptionPlan` (`id`, `merchant`, `token`, `currency`, `amount`, `interval`, `trial_seconds`, `metadata`, `active`, `created_at`). |
+| `get_merchant_plans(merchant, page)` | Returns the plan IDs the merchant created on `page` (100 per page, oldest first). Deactivated plans remain listed. |
+| `deactivate_plan(merchant, plan_id)` | Merchant (must authorize) deactivates one of its plans. |
+| `subscribe_to_plan(customer, plan_id)` | Customer (must authorize) subscribes to an active plan and returns the new `subscription_id`. |
+| `get_subscription_plan(subscription_id)` | Returns `Option<plan_id>`: the plan the subscription was created from, or `None` for a direct `create_subscription`. |
+
+`currency` is an addition to the parameters in the original proposal: subscriptions carry a currency, so a plan must store one too.
+
+How it works:
+
+- **Terms are copied.** `subscribe_to_plan` creates an ordinary subscription with the plan's `amount`, `token`, `interval`, `trial_seconds` and `metadata`. The subscription then bills independently of the plan.
+- **Deactivation only blocks new subscribers.** `deactivate_plan` makes `subscribe_to_plan` fail with `PlanInactive`. Subscriptions already created from the plan keep billing, and `get_plan` still returns them.
+- **Validation.** `amount` must be positive, `interval` must be non-zero, `metadata` is limited to the usual size, and `trial_seconds` may not exceed the 90-day maximum trial.
+- **Registry and pause checks** apply as for `create_subscription`: a paused contract, a paused merchant, or (when enforced) an unregistered or deactivated merchant is rejected.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | `deactivate_plan` caller did not create the plan |
+| `BasicError::InvalidCurrency` | `103` | `currency` is not supported |
+| `BasicError::InvalidAmount` | `121` | `amount <= 0` |
+| `BasicError::InvalidInterval` | `124` | `interval == 0` |
+| `BasicError::MetadataTooLarge` | `101` | `metadata` exceeds the size limit |
+| `SubscriptionError::MaxTrialDurationExceeded` | `316` | `trial_seconds` is above the maximum trial length |
+| `PlanError::PlanNotFound` | `349` | No plan with this ID |
+| `PlanError::PlanInactive` | `350` | `subscribe_to_plan` or `deactivate_plan` on a plan that is already deactivated |
+
+Events: `PlanCreated { plan_id, merchant, token, amount, interval, trial_seconds }` from `create_plan`, and `PlanDeactivated { plan_id, merchant }` from `deactivate_plan`. Subscribing emits the usual `SubscriptionCreated` (and `TrialStarted` when a trial is set).
 
 ### Metered Billing
 
@@ -1828,6 +1863,8 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `SubscriptionCancelled`    | `SubscriptionCancelled`    | `subscription_id`, `cancelled_by`                               | `cancel_subscription()` terminates subscription         |
 | `SubscriptionQuantityChanged` | `subscription_quantity_changed` | `subscription_id`, `old_quantity`, `new_quantity`, `unit_amount`, `new_amount`, `proration_amount` | `update_subscription_quantity()` changes the seat count |
 | `SubscriptionSeatTiersSet` | `subscription_seat_tiers_set` | `subscription_id`, `merchant`, `tiers` (`Vec<(u32, i128)>`) | `set_seat_price_tiers()` sets or clears tiers (#952) |
+| `PlanCreated` | `plan_created` | `plan_id`, `merchant`, `token`, `amount`, `interval`, `trial_seconds` | `create_plan()` succeeds (#951) |
+| `PlanDeactivated` | `plan_deactivated` | `plan_id`, `merchant` | `deactivate_plan()` succeeds (#951) |
 
 ### Subscription Trial & Pause Events
 
