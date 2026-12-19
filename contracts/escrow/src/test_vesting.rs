@@ -82,6 +82,7 @@ fn milestone(
         approved_at: None,
         deadline: None,
         claimed_missed: false,
+        deliverable_hash: None,
     }
 }
 
@@ -106,6 +107,7 @@ fn cliff_then_linear_then_full_vesting() {
         &CLIFF,
         &END,
         &no_milestones(&s.env),
+        &false,
     );
 
     // Before the cliff: nothing vested, cliff not passed.
@@ -150,6 +152,7 @@ fn release_vested_amount_transfers_exact_releasable_and_rejects_empty_release() 
         &CLIFF,
         &END,
         &no_milestones(&s.env),
+        &false,
     );
 
     // Before the cliff, release fails.
@@ -193,6 +196,90 @@ fn release_vested_amount_transfers_exact_releasable_and_rejects_empty_release() 
 }
 
 #[test]
+fn revoke_vesting_pays_vested_to_merchant_and_rest_to_customer() {
+    let s = setup();
+    fund_contract(&s, TOTAL);
+    let escrow_id = s.client.create_vesting_escrow(
+        &s.customer,
+        &s.merchant,
+        &TOTAL,
+        &s.token,
+        &CLIFF,
+        &END,
+        &no_milestones(&s.env),
+        &true,
+    );
+
+    // Halfway: 5_000 of 10_000 is vested and nothing has been released yet.
+    let halfway = CLIFF + (END - CLIFF) / 2;
+    set_time(&s, halfway);
+    let vested = s.client.get_vested_amount(&escrow_id);
+    assert_eq!(vested, 5_000);
+    let merchant_before = balance(&s, &s.merchant);
+    let customer_before = balance(&s, &s.customer);
+
+    s.client.revoke_vesting(&s.customer, &escrow_id);
+
+    assert!(has_event(&s.env, "vesting_revoked"));
+    assert_eq!(balance(&s, &s.merchant), merchant_before + vested);
+    assert_eq!(balance(&s, &s.customer), customer_before + (TOTAL - vested));
+    assert_eq!(balance(&s, &s.contract_id), 0);
+    assert_eq!(s.client.get_releasable_amount(&escrow_id), 0);
+    assert!(s.client.get_vesting_schedule(&escrow_id).revoked);
+}
+
+#[test]
+fn revoke_vesting_rejects_non_revocable_schedule() {
+    let s = setup();
+    fund_contract(&s, TOTAL);
+    let escrow_id = s.client.create_vesting_escrow(
+        &s.customer,
+        &s.merchant,
+        &TOTAL,
+        &s.token,
+        &CLIFF,
+        &END,
+        &no_milestones(&s.env),
+        &false,
+    );
+
+    set_time(&s, END);
+    let result = s.client.try_revoke_vesting(&s.customer, &escrow_id);
+    assert_eq!(result, Err(Ok(Error::Action(ActionError::VestingNotRevocable))));
+    assert!(!has_event(&s.env, "vesting_revoked"));
+    assert!(!s.client.get_vesting_schedule(&escrow_id).revoked);
+}
+
+#[test]
+fn revoke_vesting_rejects_non_customer_and_double_revoke() {
+    let s = setup();
+    fund_contract(&s, TOTAL);
+    let escrow_id = s.client.create_vesting_escrow(
+        &s.customer,
+        &s.merchant,
+        &TOTAL,
+        &s.token,
+        &CLIFF,
+        &END,
+        &no_milestones(&s.env),
+        &true,
+    );
+
+    set_time(&s, CLIFF + 1);
+    let result = s.client.try_revoke_vesting(&s.merchant, &escrow_id);
+    assert_eq!(result, Err(Ok(Error::Basic(BasicError::Unauthorized))));
+
+    s.client.revoke_vesting(&s.customer, &escrow_id);
+    let result = s.client.try_revoke_vesting(&s.customer, &escrow_id);
+    assert_eq!(result, Err(Ok(Error::Escrow(EscrowError::AlreadyProcessed))));
+
+    // A revoked schedule can no longer release vested funds.
+    set_time(&s, END);
+    let result = s.client.try_release_vested_amount(&s.admin, &escrow_id);
+    assert_eq!(result, Err(Ok(Error::Escrow(EscrowError::AlreadyProcessed))));
+}
+
+#[test]
 fn milestone_vesting_and_release_marks_milestone_released() {
     let s = setup();
     fund_contract(&s, TOTAL);
@@ -211,6 +298,7 @@ fn milestone_vesting_and_release_marks_milestone_released() {
         &CLIFF,
         &END,
         &milestones,
+        &false,
     );
 
     // Before milestone 1 unlocks: nothing vested even though the cliff passed.
@@ -257,6 +345,7 @@ fn acceleration_increases_vested_amount_as_configured() {
         &CLIFF,
         &END,
         &no_milestones(&s.env),
+        &false,
     );
 
     // Before the cliff: base vesting is 0, so acceleration is the only
@@ -327,6 +416,7 @@ fn mark_milestone_complete_requires_acceleration_config_first() {
         &CLIFF,
         &END,
         &no_milestones(&s.env),
+        &false,
     );
 
     let result = s.client.try_mark_milestone_complete(&s.admin, &escrow_id);

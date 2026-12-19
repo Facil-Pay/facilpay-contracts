@@ -965,10 +965,16 @@ When an SLA is active, each refund created in `Requested` status records a respo
 - `get_refund_sla_deadline()` — Gets the response deadline recorded for a refund.
 - `auto_approve_on_sla_breach()` — Permissionless: auto-approves a refund past its SLA deadline.
 - `get_sla_breached_refunds()` — Lists `Requested` refunds whose SLA has passed.
+- `announce_sla_warnings(within_seconds, limit)` — Permissionless, for keeper bots. Emits `RefundSlaWarning` for each `Requested` refund whose deadline is at most `within_seconds` away, and returns the refund IDs warned in this call.
+  - `within_seconds` — Warning window in seconds from the current ledger time.
+  - `limit` — Maximum number of warnings emitted in this call.
+  - Each refund is warned at most once. Each call examines at most 200 refund IDs and resumes where the previous call stopped, so a refund may be warned on a later call than its window first opened.
 
 See also [Processing Deadline for Approved Refunds](#processing-deadline-for-approved-refunds) for refunds that are approved but not paid out.
 
-Errors: `SlaNotConfigured` (62) if the refund has no recorded deadline, `SlaNotBreached` (63) if the deadline hasn't passed.
+Errors: `SlaNotConfigured` (62) if the refund has no recorded deadline, `SlaNotBreached` (63) if the deadline hasn't passed. `announce_sla_warnings` returns `ContractPaused` or `FunctionPaused` while paused and no other errors.
+
+Events: `RefundSlaWarning { refund_id, merchant, sla_deadline }`, emitted by `announce_sla_warnings`.
 
 ### Processing Deadline for Approved Refunds
 

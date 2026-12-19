@@ -1371,6 +1371,7 @@ fn test_create_vesting_escrow_with_milestones() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 2,
@@ -1382,6 +1383,7 @@ fn test_create_vesting_escrow_with_milestones() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 3,
@@ -1393,6 +1395,7 @@ fn test_create_vesting_escrow_with_milestones() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
     ];
 
@@ -1473,6 +1476,7 @@ fn test_create_vesting_escrow_invalid_milestone_sum() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 2,
@@ -1484,6 +1488,7 @@ fn test_create_vesting_escrow_invalid_milestone_sum() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
     ];
 
@@ -1524,6 +1529,7 @@ fn test_create_vesting_escrow_rejects_milestone_unlock_before_cliff() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 2,
@@ -1535,6 +1541,7 @@ fn test_create_vesting_escrow_rejects_milestone_unlock_before_cliff() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
     ];
 
@@ -1815,6 +1822,7 @@ fn test_get_vested_amount_milestone_based() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 2,
@@ -1826,6 +1834,7 @@ fn test_get_vested_amount_milestone_based() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 3,
@@ -1837,6 +1846,7 @@ fn test_get_vested_amount_milestone_based() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
     ];
 
@@ -1897,6 +1907,7 @@ fn test_get_releasable_amount() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 2,
@@ -1908,6 +1919,7 @@ fn test_get_releasable_amount() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
     ];
 
@@ -1965,6 +1977,7 @@ fn test_release_vested_amount_milestone() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 2,
@@ -1976,6 +1989,7 @@ fn test_release_vested_amount_milestone() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
     ];
 
@@ -2216,6 +2230,7 @@ fn test_release_vested_amount_nothing_to_release() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
     ];
 
@@ -2260,6 +2275,7 @@ fn test_full_vesting_completion() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 2,
@@ -2271,6 +2287,7 @@ fn test_full_vesting_completion() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 3,
@@ -2282,6 +2299,7 @@ fn test_full_vesting_completion() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 4,
@@ -2293,6 +2311,7 @@ fn test_full_vesting_completion() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
     ];
 
@@ -2355,6 +2374,7 @@ fn test_partial_milestone_release() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 2,
@@ -2366,6 +2386,7 @@ fn test_partial_milestone_release() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
     ];
 
@@ -3899,6 +3920,7 @@ fn setup_vesting_with_milestones(
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 2,
@@ -3910,6 +3932,7 @@ fn setup_vesting_with_milestones(
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
     ];
     client.create_vesting_escrow(
@@ -4098,6 +4121,7 @@ fn test_release_milestone_transfers_exact_amount() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 2,
@@ -4109,6 +4133,7 @@ fn test_release_milestone_transfers_exact_amount() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
     ];
 
@@ -4298,6 +4323,7 @@ fn test_release_milestone_overflow_guard() {
             approved_at: None,
             deadline: None,
             claimed_missed: false,
+            deliverable_hash: None,
         },
     ];
     let escrow_id = client.create_vesting_escrow(
@@ -5631,6 +5657,7 @@ fn test_vesting_schedule_with_deadline_enforcement_and_clawback() {
             approved_at: None,
             deadline: Some(3000), // Deadline at timestamp 3000
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 2,
@@ -5642,6 +5669,7 @@ fn test_vesting_schedule_with_deadline_enforcement_and_clawback() {
             approved_at: None,
             deadline: Some(5000),
             claimed_missed: false,
+            deliverable_hash: None,
         },
         VestingMilestone {
             milestone_id: 3,
@@ -5653,6 +5681,7 @@ fn test_vesting_schedule_with_deadline_enforcement_and_clawback() {
             approved_at: None,
             deadline: Some(7000),
             claimed_missed: false,
+            deliverable_hash: None,
         },
     ];
 
@@ -5966,4 +5995,76 @@ fn test_insurance_pool_with_multiple_claims_and_fund_management() {
     assert_eq!(final_pool.total_claims_filed, 2);
     assert_eq!(final_pool.total_claims_paid, 4750);
     assert!(final_pool.balance < 0); // Pool is underfunded
+}
+
+// ── #981 MERCHANT PERFORMANCE TESTS ──────────────────────────────────────────
+
+#[test]
+fn test_merchant_performance_counts_undisputed_release() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(EscrowContract, ());
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let customer = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+
+    env.ledger().set_timestamp(1000);
+    let escrow_id =
+        client.create_escrow(&customer, &merchant, &1000_i128, &token, &1000_u64, &0_u64);
+
+    env.ledger().set_timestamp(1500);
+    client.release_escrow(&admin, &escrow_id, &true);
+
+    let perf = client.get_merchant_performance(&merchant);
+    assert_eq!(perf.total_releases, 1);
+    assert_eq!(perf.released_without_dispute, 1);
+    assert_eq!(perf.disputes_won, 0);
+    assert_eq!(perf.disputes_lost, 0);
+    assert_eq!(perf.avg_time_to_release_seconds, 500);
+}
+
+#[test]
+fn test_merchant_performance_dispute_win_and_loss() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(EscrowContract, ());
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let customer = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+
+    env.ledger().set_timestamp(1000);
+    let won_id = client.create_escrow(&customer, &merchant, &1000_i128, &token, &5000_u64, &0_u64);
+    client.dispute_escrow(&customer, &won_id);
+    client.resolve_dispute(&admin, &won_id, &true); // merchant wins
+
+    let lost_id = client.create_escrow(&customer, &merchant, &1000_i128, &token, &5000_u64, &0_u64);
+    client.dispute_escrow(&merchant, &lost_id);
+    client.resolve_dispute(&admin, &lost_id, &false); // customer wins
+
+    let perf = client.get_merchant_performance(&merchant);
+    assert_eq!(perf.disputes_won, 1);
+    assert_eq!(perf.disputes_lost, 1);
+    assert_eq!(perf.released_without_dispute, 0);
+    assert_eq!(perf.total_releases, 0);
+}
+
+#[test]
+fn test_merchant_performance_unknown_merchant_is_zeroed() {
+    let env = Env::default();
+    let contract_id = env.register(EscrowContract, ());
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let merchant = Address::generate(&env);
+    let perf = client.get_merchant_performance(&merchant);
+    assert_eq!(perf.released_without_dispute, 0);
+    assert_eq!(perf.disputes_won, 0);
+    assert_eq!(perf.disputes_lost, 0);
+    assert_eq!(perf.total_releases, 0);
+    assert_eq!(perf.avg_time_to_release_seconds, 0);
 }

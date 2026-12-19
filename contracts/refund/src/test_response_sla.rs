@@ -223,3 +223,65 @@ fn test_no_deadline_recorded_when_sla_inactive() {
         Error::Ext(ExtError::SlaNotConfigured)
     );
 }
+
+#[test]
+fn test_announce_sla_warnings_warns_each_refund_once() {
+    let env = Env::default();
+    let (admin, merchant, customer, token, client) = setup(&env);
+
+    client.set_response_sla_config(&admin, &3600u64, &true);
+
+    env.ledger().set_timestamp(1000);
+    let refund_id = request(&client, &env, &merchant, &customer, &token, 1u64);
+
+    // Deadline is 4600; the 600s warning window opens at 4000.
+    env.ledger().set_timestamp(1000 + 3600 - 600);
+    let warned = client.announce_sla_warnings(&600u64, &10u32);
+    assert_eq!(warned.len(), 1);
+    assert!(warned.contains(refund_id));
+
+    // Already warned: a repeat call emits nothing.
+    assert_eq!(client.announce_sla_warnings(&600u64, &10u32).len(), 0);
+}
+
+#[test]
+fn test_announce_sla_warnings_ignores_deadlines_outside_window() {
+    let env = Env::default();
+    let (admin, merchant, customer, token, client) = setup(&env);
+
+    client.set_response_sla_config(&admin, &3600u64, &true);
+
+    env.ledger().set_timestamp(1000);
+    request(&client, &env, &merchant, &customer, &token, 1u64);
+
+    // Deadline is 4600; the window reaches only up to 4000 + 600 - 1 seconds.
+    env.ledger().set_timestamp(1000 + 3600 - 601);
+    assert_eq!(client.announce_sla_warnings(&600u64, &10u32).len(), 0);
+
+    // Breached refunds are not warned; get_sla_breached_refunds reports them.
+    env.ledger().set_timestamp(1000 + 3600);
+    assert_eq!(client.announce_sla_warnings(&600u64, &10u32).len(), 0);
+}
+
+#[test]
+fn test_announce_sla_warnings_skips_reviewed_refunds_and_respects_limit() {
+    let env = Env::default();
+    let (admin, merchant, customer, token, client) = setup(&env);
+
+    client.set_response_sla_config(&admin, &3600u64, &true);
+
+    env.ledger().set_timestamp(1000);
+    let refund_1 = request(&client, &env, &merchant, &customer, &token, 1u64);
+    let refund_2 = request(&client, &env, &merchant, &customer, &token, 2u64);
+    let refund_3 = request(&client, &env, &merchant, &customer, &token, 3u64);
+    client.approve_refund(&admin, &refund_1);
+
+    env.ledger().set_timestamp(1000 + 3600 - 600);
+    let first = client.announce_sla_warnings(&600u64, &1u32);
+    assert_eq!(first.len(), 1);
+    assert!(first.contains(refund_2));
+
+    let second = client.announce_sla_warnings(&600u64, &10u32);
+    assert_eq!(second.len(), 1);
+    assert!(second.contains(refund_3));
+}
