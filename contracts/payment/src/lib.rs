@@ -99,6 +99,11 @@ pub enum PaymentKey {
     // Issue #904: per-link revenue stats and payer-seen markers
     PaymentLinkStats(u64),
     PaymentLinkPayer(u64, Address),
+    // Issue #966: accepted (token, amount) pairs, stored only for multi-token links
+    PaymentLinkTokens(u64),
+    // Issue #966: per-token stats and payer-seen markers for multi-token links
+    PaymentLinkTokenStats(u64, Address),
+    PaymentLinkTokenPayer(u64, Address, Address),
     // Issue #900: partial payments on payment requests
     RequestAllowPartial(u64),
     RequestPaidAmount(u64),
@@ -116,6 +121,16 @@ pub const MAX_STATUS_HISTORY: u32 = 10;
 
 /// Rolling window, in seconds, over which a merchant's skip cap is counted (#666).
 pub const SKIP_WINDOW_SECONDS: u64 = 365 * 86400;
+
+/// Seconds a renewal above the customer's ceiling waits for approval before it
+/// enters the dunning flow (#967).
+pub const RENEWAL_APPROVAL_GRACE_SECONDS: u64 = 7 * 86400;
+
+// Issue #965: subscriptions are normalised to a 30-day month when computing MRR.
+const SECONDS_PER_MRR_MONTH: u64 = 30 * 86400;
+
+/// Maximum number of (token, amount) pairs a multi-token payment link accepts (#966).
+pub const MAX_PAYMENT_LINK_TOKENS: u32 = 10;
 
 #[derive(Clone)]
 #[contracttype]
@@ -140,8 +155,16 @@ pub enum SubscriptionKey {
     SeatCredit(u64),
     // Issue #902: merchant-set min/max seat bounds
     SeatBounds(u64),
+    // Issue #973: seat count to apply at the next successful renewal
+    ScheduledQuantity(u64),
     // Issue #770: churn reason recorded on cancellation
     CancellationReason(u64),
+    // Issue #967: customer ceiling on a single renewal charge
+    RenewalCeiling(u64),
+    // Issue #967: renewal held above the ceiling, awaiting customer approval
+    PendingRenewal(u64),
+    // Issue #965: monthly amount this subscription currently contributes to its merchant's MRR
+    MrrContribution(u64),
 }
 
 #[derive(Clone)]
@@ -164,8 +187,9 @@ pub enum FeatureKey {
     RouteOptions(Address, Address),
     PendingChannelSettlement(u64),
     SubscriptionLastAnnouncedCycle(u64),
-    // Issue #971: tier index a customer was last placed in by a loyalty tier change
-    CustomerLoyaltyTier(Address),
+    // Issue #974: request expiry warnings
+    PaymentRequestExpiryAnnounced(u64),
+    PaymentRequestExpiryCursor,
 }
 
 #[derive(Clone)]
@@ -326,6 +350,9 @@ pub enum SubscriptionError {
     // Issue #902: seat bounds on seat-based subscriptions
     SeatsOutOfBounds = 335,
     InvalidSeatBounds = 336,
+    // Issue #967: renewal approval
+    NotAwaitingApproval = 337,
+    RenewalAwaitingApproval = 338,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -412,14 +439,23 @@ pub enum FeatureExtError {
     // Issue #901: rolling reserve on merchant payouts
     InvalidRollingReserve = 551,
     NoReleasableReserve = 552,
-    // Issue #971: loyalty tiers must have ascending thresholds and non-zero multipliers
-    InvalidLoyaltyTiers = 553,
-    // Issue #963: admin payout hold for merchants under review
-    PayoutsHeld = 554,
-    PayoutsAlreadyHeld = 555,
-    PayoutsNotHeld = 556,
-    // Issue #954: minimum payout threshold must not be negative
-    InvalidMinPayoutAmount = 557,
+    // Issue #969: scheduled payment series
+    InvalidSeriesCount = 553,
+    SeriesNotFound = 554,
+    SeriesAlreadyCancelled = 555,
+}
+
+// Payment link errors: kept out of `PaymentError`, which is at the 50-case limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u32)]
+#[contracterror]
+pub enum PaymentLinkError {
+    // Issue #966: the token is not one of the link's accepted tokens
+    TokenNotAccepted = 553,
+    // Issue #966: empty, duplicate or too many tokens in a multi-token link
+    InvalidPaymentLinkTokens = 554,
+    // Issue #966: per-link stats are not defined for multi-token links; use the per-token getter
+    MultiTokenStatsRequired = 555,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -430,6 +466,7 @@ pub enum Error {
     Proposal(ProposalError),
     Feature(FeatureError),
     FeatureExt(FeatureExtError),
+    PaymentLink(PaymentLinkError),
 }
 
 impl Error {
@@ -446,6 +483,7 @@ impl Error {
             Error::Proposal(e) => *e as u32,
             Error::Feature(e) => *e as u32,
             Error::FeatureExt(e) => *e as u32,
+            Error::PaymentLink(e) => *e as u32,
         }
     }
 }
@@ -482,7 +520,7 @@ impl TryFrom<soroban_sdk::Error> for Error {
                     core::mem::transmute::<u32, ProposalError>(code)
                 }));
             }
-            if (300..=336).contains(&code) {
+            if (300..=338).contains(&code) {
                 return Ok(Error::Subscription(unsafe {
                     core::mem::transmute::<u32, SubscriptionError>(code)
                 }));
@@ -596,6 +634,8 @@ pub enum MerchantDataKey {
     RollingReserveHead(Address),
     RollingReserveCount(Address),
     RollingReserveHeld(Address, Address),
+    // Issue #965: monthly recurring revenue of active subscriptions, per (merchant, token)
+    MrrTotal(Address, Address),
 }
 
 // State and proposal data keys
@@ -617,6 +657,9 @@ pub enum StateDataKey {
     PartialPaymentRecord(u64, u32), // payment_id, installment_number
     SettlementFinalized(u64),
     ScheduledPaymentCounter,
+    // Issue #969: scheduled payment series
+    PaymentSeries(u64),
+    PaymentSeriesCounter,
     // Issue #775: index of subscriptions by `next_payment_at` so keepers can
     // query due subscriptions without scanning every one.
     SubscriptionDueIndex,
@@ -677,7 +720,9 @@ impl DataKey {
             ),
             DataKey::State(k) => matches!(
                 k,
-                StateDataKey::PauseHistoryCount | StateDataKey::ScheduledPaymentCounter
+                StateDataKey::PauseHistoryCount
+                    | StateDataKey::ScheduledPaymentCounter
+                    | StateDataKey::PaymentSeriesCounter
             ),
         }
     }
@@ -768,6 +813,8 @@ pub enum SubscriptionStatus {
     Expired,
     InDunning,
     Suspended,
+    // Issue #967: renewal exceeded the customer's ceiling and awaits approval
+    AwaitingApproval,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -866,6 +913,15 @@ pub struct SubscriptionSeats {
 pub struct SeatBounds {
     pub min_seats: Option<u32>,
     pub max_seats: Option<u32>,
+}
+
+/// Issue #965: the MRR a subscription currently adds to its merchant's total for `token`.
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct MrrContribution {
+    pub merchant: Address,
+    pub token: Address,
+    pub monthly_amount: i128,
 }
 
 /// Reason a subscription was cancelled (#770).
@@ -1254,6 +1310,26 @@ pub struct PaymentCreated {
     pub amount: i128,
 }
 
+// Issue #969: scheduled payment series
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentSeriesScheduled {
+    pub series_id: u64,
+    pub customer: Address,
+    pub merchant: Address,
+    pub amount: i128,
+    pub count: u32,
+    pub first_payment_id: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentSeriesCancelled {
+    pub series_id: u64,
+    pub cancelled_count: u32,
+    pub refunded_amount: i128,
+}
+
 // Issue #662: merchant-initiated payment requests
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1315,6 +1391,16 @@ pub struct PaymentRequestPartialRefunded {
     pub request_id: u64,
     pub payer: Address,
     pub amount: i128,
+}
+
+// Issue #974: an open payment request is about to expire (emitted at most once per request)
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentRequestExpiringSoon {
+    pub request_id: u64,
+    pub merchant: Address,
+    pub customer: Option<Address>,
+    pub expires_at: u64,
 }
 
 // Issue #669: merchant registry
@@ -1410,6 +1496,30 @@ pub struct PaymentLinkUsed {
     /// Running total collected through the link (#904).
     pub total_collected: i128,
     /// Running count of distinct payers (#904).
+    pub unique_payers: u32,
+}
+
+/// Emitted by `create_multi_token_payment_link` (#966) in place of `PaymentLinkCreated`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MultiTokenPaymentLinkCreated {
+    pub link_id: u64,
+    pub merchant: Address,
+    pub token_count: u32,
+    pub usage_cap: u32,
+}
+
+/// Emitted by `use_payment_link` on a multi-token link (#966) in place of `PaymentLinkUsed`.
+/// `total_collected` and `unique_payers` are scoped to `token`; `usage_count` is link-wide.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentLinkTokenUsed {
+    pub link_id: u64,
+    pub token: Address,
+    pub payment_id: u64,
+    pub customer: Address,
+    pub usage_count: u32,
+    pub total_collected: i128,
     pub unique_payers: u32,
 }
 
@@ -1588,6 +1698,34 @@ pub struct SubscriptionCancelledWithReason {
     pub subscription_id: u64,
     pub cancelled_by: Address,
     pub reason: CancellationReason,
+}
+
+// Issue #968: optional trial and minimum term arguments for `create_subscription_v2`.
+#[derive(Clone)]
+#[contracttype]
+pub struct SubscriptionOptions {
+    pub trial_period_seconds: u64, // free trial duration in seconds (0 = no trial)
+    pub min_cycles: u64,           // successful charges required before cancelling is free (0 = none)
+    pub early_cancel_fee: i128,    // fee paid by the customer to the merchant if cancelled earlier
+}
+
+// Issue #968: minimum term commitment stored per subscription. Kept under its own
+// storage key so existing `Subscription` records keep their layout.
+#[derive(Clone)]
+#[contracttype]
+pub struct SubscriptionCommitment {
+    pub min_cycles: u64,        // successful charges required before cancelling is free
+    pub early_cancel_fee: i128, // paid by the customer to the merchant if cancelled earlier
+}
+
+/// Emitted when a customer cancels inside the minimum term and pays the fee (#968).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EarlyCancellationFeeCharged {
+    pub subscription_id: u64,
+    pub customer: Address,
+    pub merchant: Address,
+    pub fee_amount: i128,
 }
 
 #[contractevent]
@@ -1861,6 +1999,26 @@ pub struct SubscriptionQuantityChanged {
     pub proration_amount: i128, // positive = charged now, negative = credited to the next charges
 }
 
+// Issue #973: seat change scheduled for the next successful renewal
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuantityChangeScheduled {
+    pub subscription_id: u64,
+    pub current_quantity: u32,
+    pub new_quantity: u32,
+    pub effective_at: u64,
+}
+
+// Issue #973: scheduled seat change applied by a successful renewal
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuantityChangeApplied {
+    pub subscription_id: u64,
+    pub old_quantity: u32,
+    pub new_quantity: u32,
+    pub new_amount: i128,
+}
+
 // issue #665: merchant-proposed price change requiring customer consent
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1934,6 +2092,16 @@ pub struct SubscriptionSuspended {
 pub struct DunningResolved {
     pub subscription_id: u64,
     pub resolved_at: u64,
+}
+
+// Issue #967: a renewal above the customer's ceiling was held for approval.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RenewalAwaitingApproval {
+    pub subscription_id: u64,
+    pub amount: i128,
+    pub max_amount: i128,
+    pub approval_deadline: u64,
 }
 
 // Issue #673: installment schedule events
@@ -2095,6 +2263,15 @@ pub struct DunningState {
     pub last_failed_at: u64,
 }
 
+// Issue #967: a renewal held because it exceeds the customer's ceiling.
+#[derive(Clone)]
+#[contracttype]
+pub struct PendingRenewal {
+    /// Unapproved renewals enter dunning once this timestamp has passed.
+    pub grace_ends_at: u64,
+    pub approved: bool,
+}
+
 #[derive(Clone)]
 #[contracttype]
 pub struct PartialPaymentRecord {
@@ -2163,6 +2340,19 @@ pub struct PaymentRequest {
     pub payment_id: Option<u64>,
 }
 
+/// One entry of `create_payment_requests_batch` (#970), with the same meaning as
+/// the matching arguments of `create_payment_request`.
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct PaymentRequestInput {
+    pub amount: i128,
+    pub token: Address,
+    pub currency: Currency,
+    pub expires_at: u64,
+    pub metadata: String,
+    pub customer: Option<Address>,
+}
+
 /// Status of a reusable payment link.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
@@ -2175,6 +2365,9 @@ pub enum PaymentLinkStatus {
 /// A reusable payment link with a usage cap.
 /// Allows merchants to create a link that can be used multiple times
 /// up to a specified limit before it expires or is deactivated.
+///
+/// For a multi-token link (#966) `token` and `amount` hold the first accepted
+/// pair; the full list is returned by `get_payment_link_tokens`.
 #[derive(Clone, Debug, PartialEq)]
 #[contracttype]
 pub struct PaymentLink {
@@ -2298,6 +2491,25 @@ pub struct ScheduledPayment {
     pub amount: i128,
     pub scheduled_at: u64,
     pub executed: bool,
+    pub cancelled: bool,
+    /// The series this payment belongs to (#969), or `None` for a standalone payment.
+    pub series_id: Option<u64>,
+}
+
+// Issue #969: a fixed run of scheduled payments created in one call. Its payments
+// use consecutive IDs starting at `first_payment_id`.
+#[derive(Clone)]
+#[contracttype]
+pub struct PaymentSeries {
+    pub series_id: u64,
+    pub customer: Address,
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub first_at: u64,
+    pub interval: u64,
+    pub count: u32,
+    pub first_payment_id: u64,
     pub cancelled: bool,
 }
 
@@ -3053,6 +3265,8 @@ pub const MAX_MANDATE_MEMO_SIZE: u32 = 256;
 const DEFAULT_MAX_RETRIES: u64 = 3;
 const SECONDS_PER_DAY: u64 = 86400;
 const MAX_TRIAL_DURATION: u64 = 90 * SECONDS_PER_DAY; // 90 days max trial
+/// Maximum number of payments in one scheduled payment series (#969).
+pub const MAX_SERIES_COUNT: u32 = 24;
 
 // Fee tier volume thresholds (raw token units)
 const PREMIUM_VOLUME_THRESHOLD: i128 = 10_000;
@@ -3741,78 +3955,49 @@ impl PaymentContract {
         customer: Option<Address>,
     ) -> Result<u64, Error> {
         Self::require_not_paused(&env, "create_payment_request")?;
-        Self::require_merchant_not_paused(&env, &merchant)?;
-        Self::require_registered_merchant(&env, &merchant)?;
-        merchant.require_auth();
-
-        if amount <= 0 {
-            return Err(Error::Basic(BasicError::InvalidAmount));
-        }
-        if !PaymentContract::is_token_allowed(&env, &token) {
-            return Err(Error::Payment(PaymentError::TokenNotAllowed));
-        }
-        if !PaymentContract::is_valid_currency(&currency) {
-            return Err(Error::Basic(BasicError::InvalidCurrency));
-        }
-        if metadata.len() > MAX_METADATA_SIZE {
-            return Err(Error::Basic(BasicError::MetadataTooLarge));
-        }
-        let now = env.ledger().timestamp();
-        if expires_at != 0 && expires_at <= now {
-            return Err(Error::Payment(PaymentError::RequestExpired));
-        }
-
-        // Issue #903: cap open requests per (merchant, customer).
-        let mut open_requests = Vec::new(&env);
-        if let Some(c) = &customer {
-            open_requests = Self::live_open_requests(&env, &merchant, c);
-            let max_open = Self::get_max_open_requests(env.clone());
-            if max_open > 0 && open_requests.len() >= max_open {
-                return Err(Error::FeatureExt(FeatureExtError::OpenRequestLimitReached));
-            }
-        }
-
-        let request_id = env
-            .store()
-            .get::<u64>(&DataKey::Payment(PaymentKey::RequestCounter))
-            .unwrap_or(0)
-            + 1;
-        let request = PaymentRequest {
-            id: request_id,
-            merchant: merchant.clone(),
-            customer: customer.clone(),
+        let mut requests = Vec::new(&env);
+        requests.push_back(PaymentRequestInput {
             amount,
-            token: token.clone(),
+            token,
             currency,
             expires_at,
             metadata,
-            status: PaymentRequestStatus::Open,
-            created_at: now,
-            payment_id: None,
-        };
-        env.store()
-            .set(&DataKey::Payment(PaymentKey::Request(request_id)), &request);
-        env.store()
-            .set(&DataKey::Payment(PaymentKey::RequestCounter), &request_id);
-        if let Some(c) = &customer {
-            open_requests.push_back(request_id);
-            env.store().set(
-                &DataKey::Payment(PaymentKey::OpenRequests(merchant.clone(), c.clone())),
-                &open_requests,
-            );
-        }
-
-        (PaymentRequestCreated {
-            request_id,
-            merchant,
             customer,
-            amount,
-            token,
-            expires_at,
-        })
-        .publish(&env);
+        });
+        let request_ids = Self::store_payment_requests(&env, merchant, requests)?;
+        Ok(request_ids.get(0).unwrap())
+    }
 
-        Ok(request_id)
+    /// Issues several payment requests for `merchant` in one transaction (#970).
+    ///
+    /// The batch is atomic: every entry is validated, and the open request cap
+    /// (`set_max_open_requests`) is checked per customer across the whole batch,
+    /// before anything is stored. If any entry fails, no request is created.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant issuing the requests (must authorize)
+    /// * `requests` - 1 to 50 entries, each validated exactly as `create_payment_request`
+    ///   validates its arguments
+    ///
+    /// # Returns
+    /// `Ok(request_ids)` in the same order as `requests`. Ids are assigned sequentially.
+    ///
+    /// # Errors
+    /// - `InvalidBatchSize` if the batch is empty or has more than 50 entries
+    /// - Any error `create_payment_request` returns for an entry (for example
+    ///   `InvalidAmount`, `TokenNotAllowed`, `RequestExpired`)
+    /// - `OpenRequestLimitReached` if the batch would take a customer past the cap
+    ///
+    /// # Events
+    /// Emits `PaymentRequestCreated` for each request, in order.
+    pub fn create_payment_requests_batch(
+        env: Env,
+        merchant: Address,
+        requests: Vec<PaymentRequestInput>,
+    ) -> Result<Vec<u64>, Error> {
+        Self::require_not_paused(&env, "create_payment_request")?;
+        PaymentContract::validate_batch_size(requests.len())?;
+        Self::store_payment_requests(&env, merchant, requests)
     }
 
     /// Pays an open payment request, creating a normal payment on its terms (#662).
@@ -4226,6 +4411,83 @@ impl PaymentContract {
             .ok_or(Error::Payment(PaymentError::RequestNotFound))
     }
 
+    /// Emits `PaymentRequestExpiringSoon` for open payment requests that expire within
+    /// `within_seconds` from now, so a keeper can warn customers before they lapse (#974).
+    ///
+    /// Each request is announced at most once. Requests are visited in id order from an
+    /// on-chain cursor: each call inspects at most `limit` request ids, then advances the
+    /// cursor, wrapping back to the first id after the last one. Call repeatedly to cover
+    /// all requests.
+    ///
+    /// Requests that are not `Open`, have no expiry (`expires_at == 0`), have already
+    /// expired, or expire after the window are skipped and not marked as announced.
+    ///
+    /// # Arguments
+    /// * `within_seconds` - How far ahead (in seconds from now) to look.
+    /// * `limit` - Maximum number of request ids to inspect in this call.
+    ///
+    /// # Errors
+    /// Returns `InvalidBatchSize` if `limit` is `0`.
+    pub fn announce_expiring_requests(
+        env: Env,
+        within_seconds: u64,
+        limit: u32,
+    ) -> Result<(), Error> {
+        if limit == 0 {
+            return Err(Error::Basic(BasicError::InvalidBatchSize));
+        }
+
+        let now = env.ledger().timestamp();
+        let window_end = now.saturating_add(within_seconds);
+        let last_id: u64 = env
+            .store()
+            .get(&DataKey::Payment(PaymentKey::RequestCounter))
+            .unwrap_or(0);
+        let cursor_key = DataKey::Feature(FeatureKey::PaymentRequestExpiryCursor);
+        let cursor: u64 = env.store().get(&cursor_key).unwrap_or(0);
+        let end = cursor.saturating_add(limit as u64).min(last_id);
+
+        for request_id in (cursor + 1)..=end {
+            let request: PaymentRequest =
+                match env
+                    .store()
+                    .get(&DataKey::Payment(PaymentKey::Request(request_id)))
+                {
+                    Some(r) => r,
+                    None => continue,
+                };
+
+            if request.status != PaymentRequestStatus::Open
+                || request.expires_at == 0
+                || now >= request.expires_at
+                || request.expires_at > window_end
+            {
+                continue;
+            }
+
+            let announced_key =
+                DataKey::Feature(FeatureKey::PaymentRequestExpiryAnnounced(request_id));
+            if env.store().has(&announced_key) {
+                continue;
+            }
+            env.store().set(&announced_key, &true);
+
+            (PaymentRequestExpiringSoon {
+                request_id,
+                merchant: request.merchant,
+                customer: request.customer,
+                expires_at: request.expires_at,
+            })
+            .publish(&env);
+        }
+
+        // Start the next call after `end`, or from the beginning once the last id is reached.
+        let next_cursor = if end >= last_id { 0 } else { end };
+        env.store().set(&cursor_key, &next_cursor);
+
+        Ok(())
+    }
+
     /// Creates a reusable payment link with a usage cap.
     ///
     /// # Arguments
@@ -4300,16 +4562,118 @@ impl PaymentContract {
         Ok(link_id)
     }
 
+    /// Creates a reusable payment link that accepts a choice of tokens (#966).
+    ///
+    /// Each token has its own amount. Usage cap and expiry are shared by all
+    /// tokens. Payers pick the token in `use_payment_link`.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant creating the link (must authorize)
+    /// * `tokens` - Accepted `(token, amount)` pairs: 1 to `MAX_PAYMENT_LINK_TOKENS`
+    ///   entries, no duplicate tokens, every amount positive and every token on
+    ///   the allowed-token list
+    /// * `currency` - The currency type
+    /// * `usage_cap` - Maximum number of uses across all tokens (0 = unlimited)
+    /// * `expiry_seconds` - Seconds until expiration (0 = never expires)
+    /// * `metadata` - Optional metadata string
+    /// * `description` - Description of what the link is for
+    ///
+    /// # Returns
+    /// The created link's ID, or an error if parameters are invalid.
+    pub fn create_multi_token_payment_link(
+        env: Env,
+        merchant: Address,
+        tokens: Vec<(Address, i128)>,
+        currency: Currency,
+        usage_cap: u32,
+        expiry_seconds: u64,
+        metadata: String,
+        description: String,
+    ) -> Result<u64, Error> {
+        merchant.require_auth();
+        Self::require_not_paused(&env, "create_payment_link")?;
+
+        let count = tokens.len();
+        if count == 0 || count > MAX_PAYMENT_LINK_TOKENS {
+            return Err(Error::PaymentLink(PaymentLinkError::InvalidPaymentLinkTokens));
+        }
+        for (i, (token, amount)) in tokens.iter().enumerate() {
+            if amount <= 0 {
+                return Err(Error::Payment(PaymentError::InvalidPaymentLinkAmount));
+            }
+            if !PaymentContract::is_token_allowed(&env, &token) {
+                return Err(Error::Payment(PaymentError::TokenNotAllowed));
+            }
+            for (earlier, _) in tokens.iter().take(i) {
+                if earlier == token {
+                    return Err(Error::PaymentLink(PaymentLinkError::InvalidPaymentLinkTokens));
+                }
+            }
+        }
+
+        // Get and increment counter
+        let counter_key = DataKey::Payment(PaymentKey::PaymentLinkCounter);
+        let link_id: u64 = env.store().get(&counter_key).unwrap_or(0) + 1;
+        env.store().set(&counter_key, &link_id);
+
+        let current_time = env.ledger().timestamp();
+        let expires_at = if expiry_seconds > 0 {
+            current_time + expiry_seconds
+        } else {
+            0
+        };
+
+        // `token` and `amount` mirror the first pair; the full list is stored separately.
+        let (token, amount) = tokens.get(0).unwrap();
+        let link = PaymentLink {
+            id: link_id,
+            merchant: merchant.clone(),
+            amount,
+            token,
+            currency,
+            usage_cap,
+            usage_count: 0,
+            expires_at,
+            metadata,
+            description,
+            status: PaymentLinkStatus::Active,
+            created_at: current_time,
+            last_used_at: None,
+        };
+
+        env.store()
+            .set(&DataKey::Payment(PaymentKey::PaymentLink(link_id)), &link);
+        env.store()
+            .set(&DataKey::Payment(PaymentKey::PaymentLinkTokens(link_id)), &tokens);
+
+        MultiTokenPaymentLinkCreated {
+            link_id,
+            merchant,
+            token_count: count,
+            usage_cap,
+        }
+        .publish(&env);
+
+        Ok(link_id)
+    }
+
     /// Uses a payment link to create a payment.
     ///
     /// # Arguments
     /// * `customer` - The customer making the payment (must authorize)
     /// * `link_id` - The payment link to use
+    /// * `token` - The token to pay in; must be one of the link's accepted tokens
+    ///   (the link's own token for a single-token link)
     ///
     /// # Returns
     /// The created payment's ID, or an error if the link is inactive, expired,
-    /// or has reached its usage cap.
-    pub fn use_payment_link(env: Env, customer: Address, link_id: u64) -> Result<u64, Error> {
+    /// has reached its usage cap, or does not accept `token`.
+    pub fn use_payment_link(
+        env: Env,
+        customer: Address,
+        link_id: u64,
+        token: Address,
+    ) -> Result<u64, Error> {
         // `customer` authorization is required by `create_payment` below;
         // requiring it here too fails with "frame is already authorized".
         Self::require_not_paused(&env, "use_payment_link")?;
@@ -4339,17 +4703,67 @@ impl PaymentContract {
             return Err(Error::Payment(PaymentError::PaymentLinkUsageCapReached));
         }
 
+        let amount = Self::link_amount_for_token(&env, &link, &token)?;
+
         // Create payment using the link details
         let payment_id = Self::create_payment(
             env.clone(),
             customer.clone(),
             link.merchant.clone(),
-            link.amount,
-            link.token.clone(),
+            amount,
+            token.clone(),
             link.currency.clone(),
             0, // no expiry on the payment itself
             link.metadata.clone(),
         )?;
+
+        // Multi-token links (#966): stats are kept per token, since amounts and
+        // units differ between tokens.
+        if env
+            .store()
+            .has(&DataKey::Payment(PaymentKey::PaymentLinkTokens(link_id)))
+        {
+            link.usage_count += 1;
+            link.last_used_at = Some(current_time);
+            env.store().set(&link_key, &link);
+
+            let stats_key =
+                DataKey::Payment(PaymentKey::PaymentLinkTokenStats(link_id, token.clone()));
+            let mut token_stats: PaymentLinkStats =
+                env.store().get(&stats_key).unwrap_or(PaymentLinkStats {
+                    link_id,
+                    usage_count: 0,
+                    total_collected: 0,
+                    unique_payers: 0,
+                    last_used_at: None,
+                });
+            token_stats.usage_count = token_stats.usage_count.saturating_add(1);
+            token_stats.total_collected = token_stats.total_collected.saturating_add(amount);
+            token_stats.last_used_at = Some(current_time);
+            let payer_key = DataKey::Payment(PaymentKey::PaymentLinkTokenPayer(
+                link_id,
+                token.clone(),
+                customer.clone(),
+            ));
+            if !env.store().has(&payer_key) {
+                env.store().set(&payer_key, &true);
+                token_stats.unique_payers = token_stats.unique_payers.saturating_add(1);
+            }
+            env.store().set(&stats_key, &token_stats);
+
+            PaymentLinkTokenUsed {
+                link_id,
+                token,
+                payment_id,
+                customer,
+                usage_count: link.usage_count,
+                total_collected: token_stats.total_collected,
+                unique_payers: token_stats.unique_payers,
+            }
+            .publish(&env);
+
+            return Ok(payment_id);
+        }
 
         // Issue #904: revenue stats, written in the same invocation as the payment.
         // Loaded before the usage increment so legacy links backfill correctly.
@@ -4467,12 +4881,95 @@ impl PaymentContract {
     /// # Returns
     /// The link's `PaymentLinkStats`, or `PaymentLinkNotFound` if the link
     /// does not exist. A link that has never been used reports zero totals.
+    ///
+    /// Fails with `MultiTokenStatsRequired` for a multi-token link; use
+    /// `get_payment_link_token_stats` instead (#966).
     pub fn get_payment_link_stats(env: Env, link_id: u64) -> Result<PaymentLinkStats, Error> {
         let link: PaymentLink = env
             .store()
             .get(&DataKey::Payment(PaymentKey::PaymentLink(link_id)))
             .ok_or(Error::Payment(PaymentError::PaymentLinkNotFound))?;
+        if Self::is_multi_token_link(&env, link_id) {
+            return Err(Error::PaymentLink(PaymentLinkError::MultiTokenStatsRequired));
+        }
         Ok(Self::load_payment_link_stats(&env, &link))
+    }
+
+    /// Returns the `(token, amount)` pairs a payment link accepts (#966).
+    /// A single-token link returns its one pair.
+    ///
+    /// # Returns
+    /// The accepted pairs, or `PaymentLinkNotFound` if the link does not exist.
+    pub fn get_payment_link_tokens(env: Env, link_id: u64) -> Result<Vec<(Address, i128)>, Error> {
+        let link: PaymentLink = env
+            .store()
+            .get(&DataKey::Payment(PaymentKey::PaymentLink(link_id)))
+            .ok_or(Error::Payment(PaymentError::PaymentLinkNotFound))?;
+        Ok(Self::link_tokens(&env, &link))
+    }
+
+    /// Returns revenue stats for one token of a payment link (#966).
+    ///
+    /// # Returns
+    /// The link's `PaymentLinkStats` for `token`, with a zeroed record if the
+    /// token has not been used yet. Fails with `PaymentLinkNotFound` if the link
+    /// does not exist, or `TokenNotAccepted` if the link does not accept `token`.
+    pub fn get_payment_link_token_stats(
+        env: Env,
+        link_id: u64,
+        token: Address,
+    ) -> Result<PaymentLinkStats, Error> {
+        let link: PaymentLink = env
+            .store()
+            .get(&DataKey::Payment(PaymentKey::PaymentLink(link_id)))
+            .ok_or(Error::Payment(PaymentError::PaymentLinkNotFound))?;
+        Self::link_amount_for_token(&env, &link, &token)?;
+        if !Self::is_multi_token_link(&env, link_id) {
+            return Ok(Self::load_payment_link_stats(&env, &link));
+        }
+        Ok(env
+            .store()
+            .get(&DataKey::Payment(PaymentKey::PaymentLinkTokenStats(
+                link_id, token,
+            )))
+            .unwrap_or(PaymentLinkStats {
+                link_id,
+                usage_count: 0,
+                total_collected: 0,
+                unique_payers: 0,
+                last_used_at: None,
+            }))
+    }
+
+    fn is_multi_token_link(env: &Env, link_id: u64) -> bool {
+        env.store()
+            .has(&DataKey::Payment(PaymentKey::PaymentLinkTokens(link_id)))
+    }
+
+    /// The `(token, amount)` pairs `link` accepts: the stored list for a
+    /// multi-token link, otherwise the link's own token and amount (#966).
+    fn link_tokens(env: &Env, link: &PaymentLink) -> Vec<(Address, i128)> {
+        env.store()
+            .get(&DataKey::Payment(PaymentKey::PaymentLinkTokens(link.id)))
+            .unwrap_or_else(|| {
+                let mut tokens = Vec::new(env);
+                tokens.push_back((link.token.clone(), link.amount));
+                tokens
+            })
+    }
+
+    /// Amount `link` charges in `token`, or `TokenNotAccepted` (#966).
+    fn link_amount_for_token(
+        env: &Env,
+        link: &PaymentLink,
+        token: &Address,
+    ) -> Result<i128, Error> {
+        for (accepted, amount) in Self::link_tokens(env, link).iter() {
+            if accepted == *token {
+                return Ok(amount);
+            }
+        }
+        Err(Error::PaymentLink(PaymentLinkError::TokenNotAccepted))
     }
 
     /// Stored stats for `link`, or a zeroed record. Links used before #904
@@ -4627,6 +5124,7 @@ impl PaymentContract {
             scheduled_at,
             executed: false,
             cancelled: false,
+            series_id: None,
         };
         env.store().set(
             &DataKey::State(StateDataKey::ScheduledPayment(payment_id)),
@@ -4647,6 +5145,216 @@ impl PaymentContract {
         .publish(&env);
 
         Ok(payment_id)
+    }
+
+    /// Schedules a fixed series of `count` payments, one every `interval` seconds, starting
+    /// at `first_at` (#969). All `count * amount` tokens are escrowed now.
+    ///
+    /// # Arguments
+    /// * `customer` - The customer scheduling the series (must authorize)
+    /// * `merchant` - The merchant who will receive each payment
+    /// * `token` - The token address for the payments
+    /// * `amount` - The amount of each payment in base token units
+    /// * `first_at` - The ledger timestamp of the first payment
+    /// * `interval` - Seconds between consecutive payments
+    /// * `count` - Number of payments, `1..=MAX_SERIES_COUNT`
+    ///
+    /// # Returns
+    /// `Ok(series_id)` on success. Each payment records it in `ScheduledPayment::series_id`.
+    pub fn schedule_payment_series(
+        env: Env,
+        customer: Address,
+        merchant: Address,
+        token: Address,
+        amount: i128,
+        first_at: u64,
+        interval: u64,
+        count: u32,
+    ) -> Result<u64, Error> {
+        Self::require_not_paused(&env, "schedule_payment_series")?;
+        Self::require_registered_merchant(&env, &merchant)?;
+        customer.require_auth();
+        if amount <= 0 {
+            return Err(Error::Basic(BasicError::InvalidAmount));
+        }
+        if count == 0 || count > MAX_SERIES_COUNT {
+            return Err(Error::FeatureExt(FeatureExtError::InvalidSeriesCount));
+        }
+        if interval == 0 {
+            return Err(Error::Basic(BasicError::InvalidInterval));
+        }
+        if first_at <= env.ledger().timestamp() {
+            return Err(Error::Payment(PaymentError::InvalidScheduleTime));
+        }
+        // Every scheduled time lies between `first_at` and `last_at`, so checking the last
+        // one once makes the per-payment arithmetic below safe.
+        (count as u64 - 1)
+            .checked_mul(interval)
+            .and_then(|span| first_at.checked_add(span))
+            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+        let total = amount
+            .checked_mul(count as i128)
+            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+
+        let token_client = token::Client::new(&env, &token);
+        let contract_address = env.current_contract_address();
+        token_client.transfer_from(&contract_address, &customer, &contract_address, &total);
+
+        let last_series_id: u64 = env
+            .store()
+            .get(&DataKey::State(StateDataKey::PaymentSeriesCounter))
+            .unwrap_or(0);
+        let series_id = last_series_id + 1;
+        let counter: u64 = env
+            .store()
+            .get(&DataKey::State(StateDataKey::ScheduledPaymentCounter))
+            .unwrap_or(0);
+        let first_payment_id = counter + 1;
+        for offset in 0..count {
+            let payment_id = first_payment_id + offset as u64;
+            let scheduled = ScheduledPayment {
+                payment_id,
+                customer: customer.clone(),
+                merchant: merchant.clone(),
+                token: token.clone(),
+                amount,
+                scheduled_at: first_at + offset as u64 * interval,
+                executed: false,
+                cancelled: false,
+                series_id: Some(series_id),
+            };
+            env.store().set(
+                &DataKey::State(StateDataKey::ScheduledPayment(payment_id)),
+                &scheduled,
+            );
+            (PaymentCreated {
+                payment_id,
+                payer: customer.clone(),
+                customer: customer.clone(),
+                merchant: merchant.clone(),
+                amount,
+            })
+            .publish(&env);
+        }
+        let last_payment_id = first_payment_id + count as u64 - 1;
+        env.store().set(
+            &DataKey::State(StateDataKey::ScheduledPaymentCounter),
+            &last_payment_id,
+        );
+
+        let series = PaymentSeries {
+            series_id,
+            customer: customer.clone(),
+            merchant: merchant.clone(),
+            token,
+            amount,
+            first_at,
+            interval,
+            count,
+            first_payment_id,
+            cancelled: false,
+        };
+        env.store().set(
+            &DataKey::State(StateDataKey::PaymentSeries(series_id)),
+            &series,
+        );
+        env.store().set(
+            &DataKey::State(StateDataKey::PaymentSeriesCounter),
+            &series_id,
+        );
+
+        (PaymentSeriesScheduled {
+            series_id,
+            customer,
+            merchant,
+            amount,
+            count,
+            first_payment_id,
+        })
+        .publish(&env);
+
+        Ok(series_id)
+    }
+
+    /// Cancels every not-yet-executed payment in a series and refunds the escrowed tokens (#969).
+    /// Payments that were already executed or cancelled individually are left as they are.
+    ///
+    /// # Arguments
+    /// * `caller` - The customer who scheduled the series, or an admin (must authorize)
+    /// * `series_id` - The series to cancel
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or an error if the series is not found, has already been
+    /// cancelled, the caller is unauthorized, or the contract is paused.
+    pub fn cancel_payment_series(env: Env, caller: Address, series_id: u64) -> Result<(), Error> {
+        Self::require_not_paused(&env, "cancel_payment_series")?;
+        caller.require_auth();
+        let mut series: PaymentSeries = env
+            .store()
+            .get(&DataKey::State(StateDataKey::PaymentSeries(series_id)))
+            .ok_or(Error::FeatureExt(FeatureExtError::SeriesNotFound))?;
+        if series.cancelled {
+            return Err(Error::FeatureExt(FeatureExtError::SeriesAlreadyCancelled));
+        }
+        if caller != series.customer {
+            let stored_admin: Address = env
+                .store()
+                .get(&DataKey::Config(ConfigKey::Admin))
+                .ok_or(Error::Basic(BasicError::Unauthorized))?;
+            if caller != stored_admin {
+                return Err(Error::Basic(BasicError::Unauthorized));
+            }
+        }
+
+        let mut refunded_amount: i128 = 0;
+        let mut cancelled_count: u32 = 0;
+        for offset in 0..series.count {
+            let payment_id = series.first_payment_id + offset as u64;
+            let key = DataKey::State(StateDataKey::ScheduledPayment(payment_id));
+            let mut scheduled: ScheduledPayment = env
+                .store()
+                .get(&key)
+                .ok_or(Error::Payment(PaymentError::NotFound))?;
+            if scheduled.executed || scheduled.cancelled {
+                continue;
+            }
+            scheduled.cancelled = true;
+            env.store().set(&key, &scheduled);
+            refunded_amount += scheduled.amount;
+            cancelled_count += 1;
+        }
+        series.cancelled = true;
+        env.store().set(
+            &DataKey::State(StateDataKey::PaymentSeries(series_id)),
+            &series,
+        );
+
+        if refunded_amount > 0 {
+            let token_client = token::Client::new(&env, &series.token);
+            let contract_address = env.current_contract_address();
+            token_client.transfer(&contract_address, &series.customer, &refunded_amount);
+        }
+
+        (PaymentSeriesCancelled {
+            series_id,
+            cancelled_count,
+            refunded_amount,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Retrieves the record of a scheduled payment series (#969).
+    ///
+    /// The payments in the series are `ScheduledPayment`s with IDs
+    /// `first_payment_id .. first_payment_id + count`, retrievable with `get_scheduled_payment`.
+    ///
+    /// # Returns
+    /// `Ok(PaymentSeries)` on success, or `FeatureExtError::SeriesNotFound` if not found.
+    pub fn get_payment_series(env: Env, series_id: u64) -> Result<PaymentSeries, Error> {
+        env.store()
+            .get(&DataKey::State(StateDataKey::PaymentSeries(series_id)))
+            .ok_or(Error::FeatureExt(FeatureExtError::SeriesNotFound))
     }
 
     /// Executes a previously scheduled payment once its scheduled time has passed.
@@ -8437,6 +9145,62 @@ impl PaymentContract {
         );
     }
 
+    // ── Issue #965: merchant MRR counter ────────────────────────────────
+    //
+    // `MrrTotal(merchant, token)` is the sum of every active subscription's
+    // `MrrContribution`. Each subscription write calls `sync_subscription_mrr`,
+    // which removes the contribution recorded last time and adds the one the
+    // stored record implies now, so the counter never needs a full scan.
+
+    /// Monthly recurring amount of `sub`: `amount * 30 days / interval` while it is
+    /// `Active`, otherwise 0.
+    fn monthly_recurring_amount(sub: &Subscription) -> i128 {
+        if sub.status != SubscriptionStatus::Active || sub.interval == 0 || sub.amount <= 0 {
+            return 0;
+        }
+        sub.amount.saturating_mul(SECONDS_PER_MRR_MONTH as i128) / sub.interval as i128
+    }
+
+    fn adjust_merchant_mrr(env: &Env, merchant: &Address, token: &Address, delta: i128) {
+        let key = DataKey::Merchant(MerchantDataKey::MrrTotal(merchant.clone(), token.clone()));
+        let total: i128 = env.store().get(&key).unwrap_or(0);
+        env.store().set(&key, &total.saturating_add(delta));
+    }
+
+    fn sync_subscription_mrr(env: &Env, subscription_id: u64, sub: &Subscription) {
+        let key = DataKey::Subscription(SubscriptionKey::MrrContribution(subscription_id));
+        let previous: Option<MrrContribution> = env.store().get(&key);
+        let monthly_amount = Self::monthly_recurring_amount(sub);
+
+        let unchanged = match &previous {
+            Some(p) => {
+                p.monthly_amount == monthly_amount
+                    && p.merchant == sub.merchant
+                    && p.token == sub.token
+            }
+            None => monthly_amount == 0,
+        };
+        if unchanged {
+            return;
+        }
+
+        if let Some(p) = previous {
+            Self::adjust_merchant_mrr(env, &p.merchant, &p.token, -p.monthly_amount);
+            env.store().remove(&key);
+        }
+        if monthly_amount > 0 {
+            Self::adjust_merchant_mrr(env, &sub.merchant, &sub.token, monthly_amount);
+            env.store().set(
+                &key,
+                &MrrContribution {
+                    merchant: sub.merchant.clone(),
+                    token: sub.token.clone(),
+                    monthly_amount,
+                },
+            );
+        }
+    }
+
     // ── Issue #775: due-date index ──────────────────────────────────────
     //
     // Keeps a sorted `Vec<u64>` of distinct `next_payment_at` values that
@@ -8958,6 +9722,48 @@ impl PaymentContract {
         metadata: String,
         trial_period_seconds: u64,
     ) -> Result<u64, Error> {
+        Self::create_subscription_v2(
+            env,
+            customer,
+            merchant,
+            amount,
+            token,
+            currency,
+            interval,
+            duration,
+            max_retries,
+            metadata,
+            SubscriptionOptions {
+                trial_period_seconds,
+                min_cycles: 0,
+                early_cancel_fee: 0,
+            },
+        )
+    }
+
+    /// Create a new subscription with a minimum term commitment (#968).
+    /// Takes the same arguments as `create_subscription`, with the trial period and
+    /// the commitment in `opts` (the contract spec allows at most 10 inputs).
+    /// `opts.min_cycles`       – successful charges the customer must make before cancelling is free (0 = no commitment)
+    /// `opts.early_cancel_fee` – fee the customer pays the merchant when cancelling inside the minimum term
+    pub fn create_subscription_v2(
+        env: Env,
+        customer: Address,
+        merchant: Address,
+        amount: i128,
+        token: Address,
+        currency: Currency,
+        interval: u64,
+        duration: u64,
+        max_retries: u64,
+        metadata: String,
+        opts: SubscriptionOptions,
+    ) -> Result<u64, Error> {
+        let SubscriptionOptions {
+            trial_period_seconds,
+            min_cycles,
+            early_cancel_fee,
+        } = opts;
         Self::require_not_paused(&env, "create_subscription")?;
         Self::require_merchant_not_paused(&env, &merchant)?;
         Self::require_registered_merchant(&env, &merchant)?;
@@ -8972,6 +9778,13 @@ impl PaymentContract {
         if interval == 0 {
             // return Err(Error::InvalidInterval);
             return Err(Error::Basic(BasicError::InvalidInterval));
+        }
+        if early_cancel_fee < 0 {
+            return Err(Error::Basic(BasicError::InvalidAmount));
+        }
+        if min_cycles == 0 && early_cancel_fee > 0 {
+            // A fee without a commitment term could never be charged.
+            return Err(Error::Basic(BasicError::InvalidInput));
         }
 
         let counter: u64 = env
@@ -9030,8 +9843,20 @@ impl PaymentContract {
 
         env.store()
             .set(&DataKey::Subscription(SubscriptionKey::Data(sub_id)), &sub);
+        Self::sync_subscription_mrr(&env, sub_id, &sub);
         env.store()
             .set(&DataKey::Subscription(SubscriptionKey::Counter), &sub_id);
+
+        // Issue #968: the commitment is keyed by subscription ID, so a transfer keeps it.
+        if min_cycles > 0 {
+            env.store().set(
+                &DataKey::Subscription(SubscriptionKey::Commitment(sub_id)),
+                &SubscriptionCommitment {
+                    min_cycles,
+                    early_cancel_fee,
+                },
+            );
+        }
 
         // Index by customer
         let c_count: u64 = env
@@ -9147,6 +9972,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
         Ok(())
     }
@@ -9192,6 +10018,7 @@ impl PaymentContract {
                 &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                 &sub,
             );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
             (SubscriptionResumed {
                 subscription_id,
                 next_payment_at: sub.next_payment_at,
@@ -9204,6 +10031,35 @@ impl PaymentContract {
                     subscription_id,
                 )))
                 .unwrap();
+        }
+
+        // Issue #967: a renewal held for approval is not charged. Once the grace
+        // period passes without approval it enters the dunning flow.
+        if sub.status == SubscriptionStatus::AwaitingApproval {
+            let pending: PendingRenewal = env
+                .store()
+                .get(&DataKey::Subscription(SubscriptionKey::PendingRenewal(
+                    subscription_id,
+                )))
+                .ok_or(Error::Subscription(SubscriptionError::NotAwaitingApproval))?;
+
+            if now < pending.grace_ends_at {
+                return Err(Error::Subscription(SubscriptionError::RenewalAwaitingApproval));
+            }
+
+            PaymentContract::enter_dunning(
+                &env,
+                subscription_id,
+                String::from_str(&env, "Renewal not approved"),
+            );
+
+            (RecurringPaymentFailed {
+                subscription_id,
+                retry_count: sub.retry_count + 1,
+            })
+            .publish(&env);
+
+            return Ok(());
         }
 
         // InDunning path: enforce on-chain backoff before retrying
@@ -9233,7 +10089,7 @@ impl PaymentContract {
             let gross_amount = PaymentContract::get_discounted_subscription_amount(
                 &env,
                 subscription_id,
-                sub.amount,
+                Self::renewal_amount(&env, &sub)?,
             );
             // issue #753: deduct any seat-proration credit
             let seat_credit = Self::get_subscription_seat_credit(env.clone(), subscription_id);
@@ -9247,15 +10103,18 @@ impl PaymentContract {
 
             let token_client = token::Client::new(&env, &sub.token);
             let contract_address = env.current_contract_address();
-            let transfer_ok = (credit_used > 0 && charge_amount == 0)
-                || token_client
-                    .try_transfer_from(
-                        &contract_address,
-                        &sub.customer,
-                        &sub.merchant,
-                        &charge_amount,
-                    )
-                    .is_ok();
+            // Issue #967: a dunning retry may not charge a renewal held above the ceiling
+            let held = Self::renewal_held(&env, subscription_id, charge_amount);
+            let transfer_ok = !held
+                && ((credit_used > 0 && charge_amount == 0)
+                    || token_client
+                        .try_transfer_from(
+                            &contract_address,
+                            &sub.customer,
+                            &sub.merchant,
+                            &charge_amount,
+                        )
+                        .is_ok());
 
             if transfer_ok {
                 Self::set_subscription_seat_credit(
@@ -9263,6 +10122,7 @@ impl PaymentContract {
                     subscription_id,
                     seat_credit - credit_used,
                 );
+                Self::clear_pending_renewal(&env, subscription_id);
                 sub.payment_count += 1;
                 sub.retry_count = 0;
                 let old_next_payment_at = sub.next_payment_at;
@@ -9280,6 +10140,7 @@ impl PaymentContract {
                     &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                     &sub,
                 );
+                Self::sync_subscription_mrr(&env, subscription_id, &sub);
                 env.store()
                     .remove(&DataKey::State(StateDataKey::DunningState(subscription_id)));
 
@@ -9306,6 +10167,7 @@ impl PaymentContract {
                         &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                         &sub,
                     );
+                    Self::sync_subscription_mrr(&env, subscription_id, &sub);
                     env.store().set(
                         &DataKey::State(StateDataKey::DunningState(subscription_id)),
                         &dunning,
@@ -9351,6 +10213,7 @@ impl PaymentContract {
                 &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                 &sub,
             );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
             return Err(Error::Subscription(SubscriptionError::Ended));
         }
 
@@ -9381,16 +10244,49 @@ impl PaymentContract {
                 &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                 &sub,
             );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
             return Ok(());
         }
 
         // Check customer spend limit (#282)
-        let gross_amount =
-            PaymentContract::get_discounted_subscription_amount(&env, subscription_id, sub.amount);
+        let gross_amount = PaymentContract::get_discounted_subscription_amount(
+            &env,
+            subscription_id,
+            Self::renewal_amount(&env, &sub)?,
+        );
         // issue #753: deduct any seat-proration credit
         let seat_credit = Self::get_subscription_seat_credit(env.clone(), subscription_id);
         let credit_used = seat_credit.min(gross_amount).max(0);
         let charge_amount = gross_amount - credit_used;
+
+        // Issue #967: hold a renewal above the customer's ceiling until it is approved
+        if Self::renewal_held(&env, subscription_id, charge_amount) {
+            let grace_ends_at = now + RENEWAL_APPROVAL_GRACE_SECONDS;
+            env.store().set(
+                &DataKey::Subscription(SubscriptionKey::PendingRenewal(subscription_id)),
+                &PendingRenewal {
+                    grace_ends_at,
+                    approved: false,
+                },
+            );
+            sub.status = SubscriptionStatus::AwaitingApproval;
+            env.store().set(
+                &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
+                &sub,
+            );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
+
+            (RenewalAwaitingApproval {
+                subscription_id,
+                amount: charge_amount,
+                max_amount: Self::get_renewal_ceiling(env.clone(), subscription_id).unwrap_or(0),
+                approval_deadline: grace_ends_at,
+            })
+            .publish(&env);
+
+            return Ok(());
+        }
+
         if PaymentContract::check_and_update_spend_limit(&env, &sub.customer, charge_amount)
             .is_err()
         {
@@ -9427,6 +10323,7 @@ impl PaymentContract {
 
         if transfer_ok {
             Self::set_subscription_seat_credit(&env, subscription_id, seat_credit - credit_used);
+            Self::clear_pending_renewal(&env, subscription_id);
 
             // Mark converted on first post-trial charge
             if sub.trial_data.ends_at > 0 && !sub.trial_data.converted {
@@ -9452,6 +10349,7 @@ impl PaymentContract {
                     &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                     &sub,
                 );
+                Self::sync_subscription_mrr(&env, subscription_id, &sub);
                 Self::remove_from_merchant_active_subscriptions(
                     &env,
                     &sub.merchant,
@@ -9524,6 +10422,7 @@ impl PaymentContract {
                 &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                 &sub,
             );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
             (RecurringPaymentExecuted {
                 subscription_id,
@@ -9951,11 +10850,38 @@ impl PaymentContract {
             return Err(Error::Payment(PaymentError::InvalidStatus));
         }
 
+        // Issue #968: only the customer pays the early cancellation fee. Merchant and
+        // admin cancellations are never penalised. The fee is pulled before any state
+        // changes, so a failed payment leaves the subscription active.
+        if caller == sub.customer {
+            let fee = Self::early_cancellation_fee_due(&env, &sub);
+            if fee > 0 {
+                let contract_address = env.current_contract_address();
+                let transferred = token::Client::new(&env, &sub.token).try_transfer_from(
+                    &contract_address,
+                    &sub.customer,
+                    &sub.merchant,
+                    &fee,
+                );
+                if !matches!(transferred, Ok(Ok(()))) {
+                    return Err(Error::Subscription(SubscriptionError::EarlyCancellationFeeUnpaid));
+                }
+                (EarlyCancellationFeeCharged {
+                    subscription_id,
+                    customer: sub.customer.clone(),
+                    merchant: sub.merchant.clone(),
+                    fee_amount: fee,
+                })
+                .publish(&env);
+            }
+        }
+
         sub.status = SubscriptionStatus::Cancelled;
         env.store().set(
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
         // Issue #770: remember the reason on the subscription itself.
         env.store().set(
             &DataKey::Subscription(SubscriptionKey::CancellationReason(subscription_id)),
@@ -10038,6 +10964,24 @@ impl PaymentContract {
         .publish(&env);
 
         Ok(())
+    }
+
+    /// Early cancellation fee owed if the customer cancels now (#968).
+    ///
+    /// Zero when there is no commitment, when `min_cycles` successful charges have
+    /// already been made, or when the subscription is already cancelled or expired.
+    fn early_cancellation_fee_due(env: &Env, sub: &Subscription) -> i128 {
+        if sub.status == SubscriptionStatus::Cancelled || sub.status == SubscriptionStatus::Expired
+        {
+            return 0;
+        }
+        let commitment: Option<SubscriptionCommitment> = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Commitment(sub.id)));
+        match commitment {
+            Some(c) if sub.payment_count < c.min_cycles => c.early_cancel_fee,
+            _ => 0,
+        }
     }
 
     /// Records a subscription cancellation in the merchant's churn counters (#770).
@@ -10123,6 +11067,25 @@ impl PaymentContract {
             )))
     }
 
+    /// Returns the early cancellation fee the customer would pay if they cancelled
+    /// now (#968). Read-only.
+    ///
+    /// # Arguments
+    /// * `subscription_id` - The subscription to inspect.
+    ///
+    /// # Returns
+    /// The fee in the subscription's token, or `0` when cancelling now is free.
+    /// Returns `SubscriptionError::NotFound` if the subscription does not exist.
+    pub fn get_early_cancellation_fee(env: Env, subscription_id: u64) -> Result<i128, Error> {
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+        Ok(Self::early_cancellation_fee_due(&env, &sub))
+    }
+
     /// Transfer a subscription to another customer.
     ///
     /// Allows the current customer to transfer their subscription to a new customer.
@@ -10199,6 +11162,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
         // Update customer subscription indices
         // Remove from old customer's subscription list
@@ -10299,6 +11263,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
         (SubscriptionPaused { subscription_id }).publish(&env);
 
@@ -10416,6 +11381,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
         Ok(())
     }
@@ -10515,6 +11481,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
         env.store().set(
             &DataKey::Subscription(SubscriptionKey::SkipUsage(subscription_id)),
             &usage,
@@ -10689,6 +11656,116 @@ impl PaymentContract {
             .get(&DataKey::State(StateDataKey::DunningState(subscription_id)))
     }
 
+    /// Sets the most a single renewal of a subscription may charge without the
+    /// customer's approval (#967). A renewal above this amount is held as
+    /// `AwaitingApproval` and emits `RenewalAwaitingApproval`.
+    ///
+    /// # Arguments
+    /// * `customer` - The subscription's customer (must authorize)
+    /// * `subscription_id` - The subscription to set the ceiling on
+    /// * `max_amount` - The largest renewal charge allowed without approval (must be positive)
+    ///
+    /// # Errors
+    /// - `Unauthorized` if the caller is not the subscription's customer
+    /// - `InvalidAmount` if `max_amount` is not positive
+    /// - `SubscriptionError::NotFound` if the subscription does not exist
+    pub fn set_renewal_ceiling(
+        env: Env,
+        customer: Address,
+        subscription_id: u64,
+        max_amount: i128,
+    ) -> Result<(), Error> {
+        customer.require_auth();
+
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+        if sub.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if max_amount <= 0 {
+            return Err(Error::Basic(BasicError::InvalidAmount));
+        }
+
+        env.store().set(
+            &DataKey::Subscription(SubscriptionKey::RenewalCeiling(subscription_id)),
+            &max_amount,
+        );
+
+        Ok(())
+    }
+
+    /// Returns the renewal ceiling set for a subscription, if any (#967).
+    pub fn get_renewal_ceiling(env: Env, subscription_id: u64) -> Option<i128> {
+        env.store()
+            .get(&DataKey::Subscription(SubscriptionKey::RenewalCeiling(
+                subscription_id,
+            )))
+    }
+
+    /// Approves a renewal that was held because it exceeded the customer's
+    /// renewal ceiling (#967). The approved amount is charged by the next
+    /// billing attempt: `execute_recurring_payment`, or a dunning retry if the
+    /// renewal has already entered dunning.
+    ///
+    /// # Arguments
+    /// * `customer` - The subscription's customer (must authorize)
+    /// * `subscription_id` - The subscription whose held renewal is approved
+    ///
+    /// # Errors
+    /// - `Unauthorized` if the caller is not the subscription's customer
+    /// - `SubscriptionError::NotFound` if the subscription does not exist
+    /// - `SubscriptionError::NotAwaitingApproval` if no unapproved renewal is held
+    pub fn approve_pending_renewal(
+        env: Env,
+        customer: Address,
+        subscription_id: u64,
+    ) -> Result<(), Error> {
+        customer.require_auth();
+
+        let mut sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+        if sub.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if sub.status != SubscriptionStatus::AwaitingApproval
+            && sub.status != SubscriptionStatus::InDunning
+        {
+            return Err(Error::Subscription(SubscriptionError::NotAwaitingApproval));
+        }
+
+        let pending_key = DataKey::Subscription(SubscriptionKey::PendingRenewal(subscription_id));
+        let mut pending: PendingRenewal = env
+            .store()
+            .get(&pending_key)
+            .ok_or(Error::Subscription(SubscriptionError::NotAwaitingApproval))?;
+        if pending.approved {
+            return Err(Error::Subscription(SubscriptionError::NotAwaitingApproval));
+        }
+
+        pending.approved = true;
+        env.store().set(&pending_key, &pending);
+
+        // Resume billing; the next execution charges the approved renewal.
+        if sub.status == SubscriptionStatus::AwaitingApproval {
+            sub.status = SubscriptionStatus::Active;
+            env.store().set(
+                &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
+                &sub,
+            );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
+        }
+
+        Ok(())
+    }
+
     /// Retry a failed payment for a subscription in dunning.
     /// Validates that the retry is due before attempting.
     pub fn retry_failed_payment(env: Env, subscription_id: u64) -> Result<(), Error> {
@@ -10730,14 +11807,16 @@ impl PaymentContract {
         let token_client = token::Client::new(&env, &sub.token);
         let contract_address = env.current_contract_address();
 
-        let transfer_ok = token_client
-            .try_transfer_from(
-                &contract_address,
-                &sub.customer,
-                &sub.merchant,
-                &charge_amount,
-            )
-            .is_ok();
+        // Issue #967: a dunning retry may not charge a renewal held above the ceiling
+        let transfer_ok = !Self::renewal_held(&env, subscription_id, charge_amount)
+            && token_client
+                .try_transfer_from(
+                    &contract_address,
+                    &sub.customer,
+                    &sub.merchant,
+                    &charge_amount,
+                )
+                .is_ok();
 
         if transfer_ok {
             sub.payment_count += 1;
@@ -10757,8 +11836,10 @@ impl PaymentContract {
                 &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                 &sub,
             );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
             env.store()
                 .remove(&DataKey::State(StateDataKey::DunningState(subscription_id)));
+            Self::clear_pending_renewal(&env, subscription_id);
 
             (DunningResolved {
                 subscription_id,
@@ -10785,6 +11866,7 @@ impl PaymentContract {
                     &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                     &sub,
                 );
+                Self::sync_subscription_mrr(&env, subscription_id, &sub);
                 env.store().set(
                     &DataKey::State(StateDataKey::DunningState(subscription_id)),
                     &dunning,
@@ -10868,6 +11950,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
         // Remove dunning state
         env.store()
@@ -10961,6 +12044,29 @@ impl PaymentContract {
     }
 
     /// Internal function to enter dunning for a subscription.
+    /// Issue #967: true when `charge_amount` exceeds the customer's renewal ceiling
+    /// and the renewal has not been approved.
+    fn renewal_held(env: &Env, subscription_id: u64, charge_amount: i128) -> bool {
+        let Some(ceiling) = Self::get_renewal_ceiling(env.clone(), subscription_id) else {
+            return false;
+        };
+        if charge_amount <= ceiling {
+            return false;
+        }
+        let pending_key = DataKey::Subscription(SubscriptionKey::PendingRenewal(subscription_id));
+        !env.store()
+            .get::<PendingRenewal>(&pending_key)
+            .is_some_and(|pending| pending.approved)
+    }
+
+    /// Issue #967: drops the held-renewal record once a renewal has been charged.
+    fn clear_pending_renewal(env: &Env, subscription_id: u64) {
+        let key = DataKey::Subscription(SubscriptionKey::PendingRenewal(subscription_id));
+        if env.store().has(&key) {
+            env.store().remove(&key);
+        }
+    }
+
     fn enter_dunning(env: &Env, subscription_id: u64, _reason: String) {
         let config = PaymentContract::get_dunning_config(env.clone());
         let now = env.ledger().timestamp();
@@ -10993,6 +12099,7 @@ impl PaymentContract {
                 &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
                 &sub,
             );
+            Self::sync_subscription_mrr(&env, subscription_id, &sub);
         }
 
         (SubscriptionEnteredDunning {
@@ -13264,6 +14371,24 @@ impl PaymentContract {
             })
     }
 
+    /// Returns the monthly recurring revenue (MRR) of a merchant's active subscriptions in `token` (#965).
+    ///
+    /// The value is maintained incrementally on every subscription write, so this is a
+    /// single storage read. Only subscriptions with status `Active` count; each contributes
+    /// `amount * 30 days / interval`.
+    ///
+    /// # Arguments
+    /// * `merchant` - The merchant whose recurring revenue is queried.
+    /// * `token` - The token the subscriptions are billed in.
+    ///
+    /// # Returns
+    /// The MRR as `i128` in the token's smallest unit. Returns 0 if none exists.
+    pub fn get_merchant_mrr(env: Env, merchant: Address, token: Address) -> i128 {
+        env.store()
+            .get(&DataKey::Merchant(MerchantDataKey::MrrTotal(merchant, token)))
+            .unwrap_or(0)
+    }
+
     /// Returns analytics data for a specific merchant.
     ///
     /// # Arguments
@@ -14558,6 +15683,102 @@ impl PaymentContract {
         live
     }
 
+    /// Validates and stores `requests` as open payment requests of `merchant` (#662,
+    /// #903, #970). Nothing is written until every entry and the per-customer open
+    /// request cap have been checked, so a failing batch leaves no trace.
+    fn store_payment_requests(
+        env: &Env,
+        merchant: Address,
+        requests: Vec<PaymentRequestInput>,
+    ) -> Result<Vec<u64>, Error> {
+        Self::require_merchant_not_paused(env, &merchant)?;
+        Self::require_registered_merchant(env, &merchant)?;
+        merchant.require_auth();
+
+        let now = env.ledger().timestamp();
+        let max_open = Self::get_max_open_requests(env.clone());
+        // Open requests per customer, counting entries earlier in this batch.
+        let mut projected_open: Map<Address, u32> = Map::new(env);
+        for input in requests.iter() {
+            if input.amount <= 0 {
+                return Err(Error::Basic(BasicError::InvalidAmount));
+            }
+            if !PaymentContract::is_token_allowed(env, &input.token) {
+                return Err(Error::Payment(PaymentError::TokenNotAllowed));
+            }
+            if !PaymentContract::is_valid_currency(&input.currency) {
+                return Err(Error::Basic(BasicError::InvalidCurrency));
+            }
+            if input.metadata.len() > MAX_METADATA_SIZE {
+                return Err(Error::Basic(BasicError::MetadataTooLarge));
+            }
+            if input.expires_at != 0 && input.expires_at <= now {
+                return Err(Error::Payment(PaymentError::RequestExpired));
+            }
+
+            // Issue #903: cap open requests per (merchant, customer).
+            if let Some(c) = &input.customer {
+                let open = match projected_open.get(c.clone()) {
+                    Some(count) => count,
+                    None => Self::live_open_requests(env, &merchant, c).len(),
+                };
+                if max_open > 0 && open >= max_open {
+                    return Err(Error::FeatureExt(FeatureExtError::OpenRequestLimitReached));
+                }
+                projected_open.set(c.clone(), open + 1);
+            }
+        }
+
+        let mut request_counter: u64 = env
+            .store()
+            .get::<u64>(&DataKey::Payment(PaymentKey::RequestCounter))
+            .unwrap_or(0);
+        let mut request_ids = Vec::new(env);
+        for input in requests.iter() {
+            request_counter += 1;
+            let request_id = request_counter;
+            let request = PaymentRequest {
+                id: request_id,
+                merchant: merchant.clone(),
+                customer: input.customer.clone(),
+                amount: input.amount,
+                token: input.token.clone(),
+                currency: input.currency.clone(),
+                expires_at: input.expires_at,
+                metadata: input.metadata.clone(),
+                status: PaymentRequestStatus::Open,
+                created_at: now,
+                payment_id: None,
+            };
+            env.store()
+                .set(&DataKey::Payment(PaymentKey::Request(request_id)), &request);
+            env.store()
+                .set(&DataKey::Payment(PaymentKey::RequestCounter), &request_id);
+            if let Some(c) = &input.customer {
+                let mut open_requests = Self::live_open_requests(env, &merchant, c);
+                open_requests.push_back(request_id);
+                env.store().set(
+                    &DataKey::Payment(PaymentKey::OpenRequests(merchant.clone(), c.clone())),
+                    &open_requests,
+                );
+            }
+
+            (PaymentRequestCreated {
+                request_id,
+                merchant: merchant.clone(),
+                customer: input.customer.clone(),
+                amount: input.amount,
+                token: input.token.clone(),
+                expires_at: input.expires_at,
+            })
+            .publish(env);
+
+            request_ids.push_back(request_id);
+        }
+
+        Ok(request_ids)
+    }
+
     /// Removes a paid or cancelled request from its (merchant, customer) open
     /// request list, freeing its slot (#903).
     fn release_open_request(env: &Env, request: &PaymentRequest) {
@@ -15365,6 +16586,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
         Ok(())
     }
@@ -15445,14 +16667,7 @@ impl PaymentContract {
         if sub.status != SubscriptionStatus::Active {
             return Err(Error::Subscription(SubscriptionError::NotActive));
         }
-        // Issue #902: enforce merchant-set seat bounds.
-        if let Some(bounds) = Self::get_subscription_seat_bounds(env.clone(), subscription_id) {
-            let below = bounds.min_seats.is_some_and(|min| new_quantity < min);
-            let above = bounds.max_seats.is_some_and(|max| new_quantity > max);
-            if below || above {
-                return Err(Error::Subscription(SubscriptionError::SeatsOutOfBounds));
-            }
-        }
+        Self::check_seat_bounds(&env, subscription_id, new_quantity)?;
 
         let mut seats = Self::load_subscription_seats(&env, &sub);
         let old_quantity = seats.quantity;
@@ -15524,6 +16739,7 @@ impl PaymentContract {
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
             &sub,
         );
+        Self::sync_subscription_mrr(&env, subscription_id, &sub);
 
         (SubscriptionQuantityChanged {
             subscription_id,
@@ -15535,6 +16751,168 @@ impl PaymentContract {
         })
         .publish(&env);
 
+        Ok(())
+    }
+
+    /// Schedule a seat-count change for the next successful renewal (#973).
+    ///
+    /// Nothing is charged or credited now. When the next recurring charge
+    /// succeeds, that charge and every later one use `unit_amount * new_quantity`.
+    /// Only one change can be pending per subscription: cancel it with
+    /// `cancel_scheduled_quantity_change` before scheduling another. An immediate
+    /// `update_subscription_quantity` discards a pending change. Emits
+    /// `QuantityChangeScheduled`.
+    ///
+    /// # Arguments
+    /// * `customer` - The subscription's customer (must be authorized).
+    /// * `subscription_id` - The subscription to change.
+    /// * `new_quantity` - The seat count to apply at renewal; must be at least 1.
+    ///
+    /// # Errors
+    /// Returns `NotFound` if the subscription does not exist.
+    /// Returns `Unauthorized` if the caller is not the subscription's customer.
+    /// Returns `InvalidQuantity` if `new_quantity` is 0.
+    /// Returns `NotActive` if the subscription is not `Active`.
+    /// Returns `SeatsOutOfBounds` if `new_quantity` is outside the seat bounds.
+    /// Returns `QuantityChangeAlreadyScheduled` if a change is already pending.
+    /// Returns `BillingOverflow` if `unit_amount * new_quantity` overflows.
+    pub fn schedule_quantity_change(
+        env: Env,
+        customer: Address,
+        subscription_id: u64,
+        new_quantity: u32,
+    ) -> Result<(), Error> {
+        customer.require_auth();
+
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+
+        if sub.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if new_quantity == 0 {
+            return Err(Error::Subscription(SubscriptionError::InvalidQuantity));
+        }
+        if sub.status != SubscriptionStatus::Active {
+            return Err(Error::Subscription(SubscriptionError::NotActive));
+        }
+        Self::check_seat_bounds(&env, subscription_id, new_quantity)?;
+
+        let key = DataKey::Subscription(SubscriptionKey::ScheduledQuantity(subscription_id));
+        if env.store().has(&key) {
+            return Err(Error::Subscription(
+                SubscriptionError::QuantityChangeAlreadyScheduled,
+            ));
+        }
+
+        let seats = Self::load_subscription_seats(&env, &sub);
+        seats
+            .unit_amount
+            .checked_mul(new_quantity as i128)
+            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+
+        env.store().set(&key, &new_quantity);
+
+        (QuantityChangeScheduled {
+            subscription_id,
+            current_quantity: seats.quantity,
+            new_quantity,
+            effective_at: sub.next_payment_at,
+        })
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Cancel the seat change scheduled for the next renewal (#973).
+    ///
+    /// # Errors
+    /// Returns `NotFound` if the subscription does not exist.
+    /// Returns `Unauthorized` if the caller is not the subscription's customer.
+    /// Returns `NoQuantityChangeScheduled` if no change is pending.
+    pub fn cancel_scheduled_quantity_change(
+        env: Env,
+        customer: Address,
+        subscription_id: u64,
+    ) -> Result<(), Error> {
+        customer.require_auth();
+
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+
+        if sub.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        let key = DataKey::Subscription(SubscriptionKey::ScheduledQuantity(subscription_id));
+        if !env.store().has(&key) {
+            return Err(Error::Subscription(
+                SubscriptionError::NoQuantityChangeScheduled,
+            ));
+        }
+        env.store().remove(&key);
+        Ok(())
+    }
+
+    /// Amount a successful renewal of `sub` would bill (#973): the scheduled
+    /// seat count times the unit price if a change is pending, otherwise the
+    /// current `amount`.
+    fn renewal_amount(env: &Env, sub: &Subscription) -> Result<i128, Error> {
+        let key = DataKey::Subscription(SubscriptionKey::ScheduledQuantity(sub.id));
+        match env.store().get::<u32>(&key) {
+            Some(new_quantity) => Self::load_subscription_seats(env, sub)
+                .unit_amount
+                .checked_mul(new_quantity as i128)
+                .ok_or(Error::Payment(PaymentError::BillingOverflow)),
+            None => Ok(sub.amount),
+        }
+    }
+
+    /// Applies a pending seat change after a renewal has been charged (#973).
+    /// Called only once the transfer succeeded, so a failed renewal leaves the
+    /// change pending. Emits `QuantityChangeApplied`.
+    fn apply_scheduled_quantity(env: &Env, sub: &mut Subscription) {
+        let key = DataKey::Subscription(SubscriptionKey::ScheduledQuantity(sub.id));
+        let Some(new_quantity) = env.store().get::<u32>(&key) else {
+            return;
+        };
+        env.store().remove(&key);
+
+        let mut seats = Self::load_subscription_seats(env, sub);
+        let old_quantity = seats.quantity;
+        seats.quantity = new_quantity;
+        sub.amount = seats.unit_amount.saturating_mul(new_quantity as i128);
+        env.store().set(
+            &DataKey::Subscription(SubscriptionKey::Seats(sub.id)),
+            &seats,
+        );
+
+        (QuantityChangeApplied {
+            subscription_id: sub.id,
+            old_quantity,
+            new_quantity,
+            new_amount: sub.amount,
+        })
+        .publish(env);
+    }
+
+    /// Enforces the merchant's seat bounds for a subscription, if any (#902).
+    fn check_seat_bounds(env: &Env, subscription_id: u64, new_quantity: u32) -> Result<(), Error> {
+        if let Some(bounds) = Self::get_subscription_seat_bounds(env.clone(), subscription_id) {
+            let below = bounds.min_seats.is_some_and(|min| new_quantity < min);
+            let above = bounds.max_seats.is_some_and(|max| new_quantity > max);
+            if below || above {
+                return Err(Error::Subscription(SubscriptionError::SeatsOutOfBounds));
+            }
+        }
         Ok(())
     }
 
@@ -18981,6 +20359,9 @@ mod test_analytics;
 mod test_issues_904_905_906;
 
 #[cfg(test)]
+mod test_payment_link_tokens;
+
+#[cfg(test)]
 mod test_issues_678_679_680_681;
 
 #[cfg(test)]
@@ -19055,6 +20436,12 @@ mod test_partial_payment_request;
 mod test_seat_bounds;
 
 #[cfg(test)]
+mod test_scheduled_quantity;
+
+#[cfg(test)]
+mod test_payment_series;
+
+#[cfg(test)]
 mod test_merchant_registry;
 
 #[cfg(test)]
@@ -19077,4 +20464,10 @@ mod test_refund_sync;
 
 #[cfg(test)]
 mod test_dunning;
+
+#[cfg(test)]
+mod test_renewal_ceiling;
+
+#[cfg(test)]
+mod test_merchant_mrr;
 
