@@ -1055,6 +1055,23 @@ keeper_reward = platform_fee * global_config.keeper_reward_bps / 10000
 
 The reward is carved from the **platform fee**, not the principal. An escrow with `fee_bps = 0` produces no platform fee and therefore no keeper reward regardless of `keeper_reward_bps`. The customer always receives at minimum `escrow.amount - platform_fee`.
 
+#### Batch expiry
+
+`expire_escrows_batch(keeper, escrow_ids: Vec<u64>) -> Result<Vec<u64>, Error>` lets a keeper expire several escrows in one call. Each id is processed exactly as `expire_escrow` would process it, with the same keeper reward, refund and events.
+
+- The length of `escrow_ids` must not exceed the configured batch limit (`get_batch_limit`, default `50`, set with `set_batch_limit`). Larger batches fail with `EscrowError::BatchTooLarge` (`221`) before anything is processed.
+- Ineligible ids are skipped rather than failing the batch. An id is skipped when it does not exist, is already `Released`, `Resolved` or `Cancelled`, is `Disputed`, or has not reached its expiry. This includes duplicates of an id already expired earlier in the same call.
+- Eligibility is checked before any state is written for an id, so a skipped id has no side effects.
+- Returns the ids that were expired, in input order.
+- Like `expire_escrow`, no admin role is required and the contract must not be paused.
+
+| Error | Code | Condition |
+| :---- | :--- | :-------- |
+| `EscrowError::BatchTooLarge` | `221` | `escrow_ids.len()` exceeds the batch limit |
+| `BasicError::ContractPaused` | `103` | Contract is globally paused |
+
+Events are emitted per expired escrow: `EscrowExpired` for every expired id, and `KeeperReward` when a reward is paid. No separate batch event is emitted.
+
 #### Disputed escrows are blocked
 
 `expire_escrow` returns `EscrowError::InvalidStatus` (code `201`) when the escrow is in `Disputed` state. Active disputes must be resolved or withdrawn before expiry can be triggered.
@@ -1241,6 +1258,7 @@ Renewal records persist for the lifetime of the contract's instance storage (see
 | `set_global_expiry_config` | `(admin: Address, default_expiry_seconds: u64, keeper_reward_bps: u32) -> Result<(), Error>` | Multisig admin | `Ok(())` |
 | `is_escrow_expired` | `(escrow_id: u64) -> bool` | None | `true` when past deadline |
 | `expire_escrow` | `(keeper: Address, escrow_id: u64) -> Result<(), Error>` | None (any caller) | `Ok(())` |
+| `expire_escrows_batch` | `(keeper: Address, escrow_ids: Vec<u64>) -> Result<Vec<u64>, Error>` | None (any caller) | Ids that were expired |
 | `set_renewal_config` | `(admin: Address, config: EscrowRenewalConfig) -> Result<(), Error>` | Multisig admin | `Ok(())` |
 | `extend_escrow_expiry` | `(caller: Address, escrow_id: u64, new_expiry_timestamp: u64) -> Result<(), Error>` | Customer or merchant | `Ok(())` |
 
@@ -1319,6 +1337,57 @@ On release the payout is split across the configured beneficiaries proportionall
 - Emits `EscrowDisputedWithReason { escrow_id, disputed_by, reason: u32, details_hash }`.
 
 ---
+
+## Merchant Assignment (issue #997)
+
+The merchant side of an escrow can be assigned to a new merchant (for example when the merchant sells its business). The assignment is two-step and needs the customer's consent.
+
+| Function | Parameters | Returns | Who may call | Required state |
+| --- | --- | --- | --- | --- |
+| `assign_escrow_merchant` | `merchant: Address`, `escrow_id: u64`, `new_merchant: Address` | `Result<(), Error>` | The escrow's current merchant | Escrow is not `Disputed` or `Resolved` |
+| `accept_merchant_assignment` | `customer: Address`, `escrow_id: u64` | `Result<(), Error>` | The escrow's customer | A pending assignment exists; escrow is not `Disputed` or `Resolved` |
+
+- `assign_escrow_merchant` stores a pending assignment for the escrow. It does not change `escrow.merchant`. A new proposal replaces any pending one.
+- `accept_merchant_assignment` completes the transfer: `escrow.merchant` becomes `new_merchant`, the transfer is appended to `get_transfer_history(escrow_id)` with `authorised_by` set to the customer, and the pending assignment is removed.
+- If the escrow's merchant changes (for example through `transfer_escrow_beneficiary`) after a proposal was made, the proposal is stale. `accept_merchant_assignment` discards it and returns `ActionError::MerchantAssignmentNotFound`.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | `assign_escrow_merchant`: caller is not the current merchant; `accept_merchant_assignment`: caller is not the customer |
+| `ActionError::TransferNotAllowed` | `305` | Escrow is `Disputed` or `Resolved` |
+| `ActionError::SameBeneficiary` | `306` | `assign_escrow_merchant`: `new_merchant` is the current merchant |
+| `ActionError::MerchantAssignmentNotFound` | `349` | `accept_merchant_assignment`: no pending assignment, or the proposal is stale |
+
+| Event | Topic | Payload fields | Fires when |
+| --- | --- | --- | --- |
+| `BeneficiaryTransferred` | `beneficiary_transferred` | `escrow_id`, `old_merchant`, `new_merchant` | `accept_merchant_assignment` succeeds |
+
+## Large Escrow Admin Co-Signature (issue #995)
+
+Escrows at or above a per-token threshold cannot be released until a multisig admin co-signs them. This limits the damage a compromised party key can do on very large escrows.
+
+| Function | Parameters | Returns | Who may call | Required state |
+| --- | --- | --- | --- | --- |
+| `set_large_escrow_threshold` | `env: Env`, `admin: Address`, `token: Address`, `amount: i128` | `Result<(), Error>` | Multisig admin (`admin.require_auth()`) | None |
+| `admin_cosign_release` | `env: Env`, `admin: Address`, `escrow_id: u64` | `Result<(), Error>` | Multisig admin (`admin.require_auth()`) | Escrow is `Locked` and its `amount >= threshold` for its token |
+
+- An escrow is **large** when `escrow.amount >= threshold` for `escrow.token`. No threshold set means no escrow is large.
+- Large escrows need a co-signature before any release of their funds: `release_escrow`, `batch_release_escrows`, delegate releases, timelocked `ForceRelease`, `release_partial`, `release_milestone`, `release_vested_amount`, and `release_sub_account`. A co-signature is recorded once per escrow and is not consumed by a release, so later partial releases of the same escrow do not need a new one.
+- Disputes (`dispute_escrow`, dispute resolution) and refunds (`refund_escrow`, `refund_hashlock_escrow`, `cancel_within_cooling_off`) are **not** blocked by the co-signature.
+- Changing the threshold affects only subsequent release checks; it does not revoke existing co-signatures.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::NotAnAdmin` | `101` | `set_large_escrow_threshold` or `admin_cosign_release`: caller is not a multisig admin |
+| `EscrowError::NotFound` | `200` | `admin_cosign_release`: escrow does not exist |
+| `EscrowError::InvalidStatus` | `201` | `admin_cosign_release`: escrow is not `Locked` |
+| `ActionError::LargeEscrowCosignNotRequired` | `352` | `admin_cosign_release`: escrow is below the threshold or no threshold is set |
+| `ActionError::LargeEscrowAlreadyCosigned` | `351` | `admin_cosign_release`: escrow already has a co-signature |
+| `ActionError::LargeEscrowCosignRequired` | `350` | A release of a large escrow was attempted before `admin_cosign_release` |
+
+| Event | Topic | Payload fields | Fires when |
+| --- | --- | --- | --- |
+| `LargeEscrowCosigned` | `large_escrow_cosigned` | `escrow_id`, `token`, `admin` | `admin_cosign_release` succeeds |
 
 ## Multi-Party and Multi-Token Escrows
 
