@@ -83,7 +83,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `AnalyticsReset` | `analytics_reset` | `reset_by: Address`<br>`reset_at: u64` | `reset_analytics` |
 | `AppealExpired` | `appeal_expired` | `appeal_id: u64`<br>`escrow_id: u64`<br>`upheld_in_favor_of: Address`<br>`expired_at: u64` | `expire_appeal` |
 | `AppealResolved` | `appeal_resolved` | `appeal_id: u64`<br>`escrow_id: u64`<br>`in_favor_of: Address`<br>`resolved_at: u64` | `resolve_appeal` |
-| `BeneficiaryTransferred` | `beneficiary_transferred` | `escrow_id: u64`<br>`old_merchant: Address`<br>`new_merchant: Address` | `transfer_beneficiary`, `transfer_escrow_beneficiary` |
+| `BeneficiaryTransferred` | `beneficiary_transferred` | `escrow_id: u64`<br>`old_merchant: Address`<br>`new_merchant: Address` | `transfer_beneficiary`, `transfer_escrow_beneficiary`, `accept_merchant_assignment` |
 | `CancelledWithinCoolingOff` | `cancelled_within_cooling_off` | `escrow_id: u64`<br>`customer: Address`<br>`amount: i128` | `cancel_within_cooling_off` |
 | `CollateralDeposited` | `collateral_deposited` | `escrow_id: u64`<br>`party: Address`<br>`amount: i128` | `dispute_escrow`, `dispute_escrow_with_reason` |
 | `CollateralForfeited` | `collateral_forfeited` | `escrow_id: u64`<br>`party: Address`<br>`amount: i128` | `resolve_appeal`, `internal_resolve_dispute` (internal, used by `auto_resolve_with_oracle`, `execute_queued_action`, `resolve_dispute`) |
@@ -137,6 +137,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `MerchantEscrowCreationPaused` | `merchant_escrow_creation_paused` | `merchant: Address`<br>`paused_by: Address`<br>`reason: String` | `pause_merchant_escrow_creation` |
 | `MerchantEscrowCreationUnpaused` | `merchant_escrow_unpaused` **(explicit)** | `merchant: Address`<br>`unpaused_by: Address` | `unpause_merchant_escrow_creation` |
 | `MerchantExposureLimitUpdated` | `merchant_exposure_limit_updated` | `merchant: Address`<br>`token: Address`<br>`limit: i128`<br>`admin: Address` | `set_merchant_exposure_limit` |
+| `LargeEscrowCosigned` | `large_escrow_cosigned` | `escrow_id: u64`<br>`token: Address`<br>`admin: Address` | `admin_cosign_release` |
 | `MilestoneAmendmentAccepted` | `milestone_amendment_accepted` | `escrow_id: u64`<br>`milestone_id: u64`<br>`accepted_by: Address`<br>`new_amount: i128`<br>`new_deadline: Option<u64>`<br>`accepted_at: u64` | `accept_milestone_amendment` |
 | `MilestoneAmendmentProposed` | `milestone_amendment_proposed` | `escrow_id: u64`<br>`milestone_id: u64`<br>`proposed_by: Address`<br>`new_amount: i128`<br>`new_deadline: Option<u64>`<br>`proposed_at: u64` | `propose_milestone_amendment` |
 | `MilestoneAmendmentRejected` | `milestone_amendment_rejected` | `escrow_id: u64`<br>`milestone_id: u64`<br>`rejected_by: Address`<br>`rejected_at: u64` | `reject_milestone_amendment` |
@@ -270,7 +271,9 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `PaymentLinkCreated` | `payment_link_created` | `link_id: u64`<br>`merchant: Address`<br>`amount: i128`<br>`usage_cap: u32` | `create_payment_link` |
 | `PaymentLinkDeactivated` | `payment_link_deactivated` | `link_id: u64`<br>`merchant: Address` | `deactivate_payment_link` |
 | `PaymentLinkReactivated` | `payment_link_reactivated` | `link_id: u64`<br>`merchant: Address` | `reactivate_payment_link` |
-| `PaymentLinkUsed` | `payment_link_used` | `link_id: u64`<br>`payment_id: u64`<br>`customer: Address`<br>`usage_count: u32`<br>`total_collected: i128`<br>`unique_payers: u32` | `use_payment_link` |
+| `PaymentLinkUsed` | `payment_link_used` | `link_id: u64`<br>`payment_id: u64`<br>`customer: Address`<br>`usage_count: u32`<br>`total_collected: i128`<br>`unique_payers: u32` | `use_payment_link` (single-token links) |
+| `MultiTokenPaymentLinkCreated` | `multi_token_payment_link_created` | `link_id: u64`<br>`merchant: Address`<br>`token_count: u32`<br>`usage_cap: u32` | `create_multi_token_payment_link` |
+| `PaymentLinkTokenUsed` | `payment_link_token_used` | `link_id: u64`<br>`token: Address`<br>`payment_id: u64`<br>`customer: Address`<br>`usage_count: u32`<br>`total_collected: i128`<br>`unique_payers: u32` | `use_payment_link` (multi-token links) |
 | `PaymentMemoSet` | `payment_memo_set` | `payment_id: u64`<br>`memo_ref: String`<br>`set_by: Address` | `set_payment_memo` |
 | `PaymentMemoUpdated` | `payment_memo_updated` | `payment_id: u64`<br>`memo_ref: String`<br>`updated_by: Address`<br>`version: u32` | `set_payment_memo` |
 | `PaymentMemoVerified` | `payment_memo_verified` | `payment_id: u64`<br>`memo_hash: BytesN<32>`<br>`verified_at: u64`<br>`verified_by: Address` | _not emitted_ |
@@ -279,7 +282,7 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `PaymentRefundSynced` | `payment_refund_synced` | `payment_id: u64`<br>`refund_id: u64`<br>`amount: i128`<br>`refunded_amount: i128`<br>`status: PaymentStatus` | `record_refund` |
 | `PaymentRefunded` | `payment_refunded` | `payment_id: u64`<br>`customer: Address`<br>`payer: Address`<br>`amount: i128` | `partial_refund`, `refund_completed_payment`, `do_refund_payment` (internal, used by `execute_action`, `refund_payment`) |
 | `PaymentRequestCancelled` | `payment_request_cancelled` | `request_id: u64`<br>`merchant: Address` | `cancel_payment_request` |
-| `PaymentRequestCreated` | `payment_request_created` | `request_id: u64`<br>`merchant: Address`<br>`customer: Option<Address>`<br>`amount: i128`<br>`token: Address`<br>`expires_at: u64` | `create_payment_request` |
+| `PaymentRequestCreated` | `payment_request_created` | `request_id: u64`<br>`merchant: Address`<br>`customer: Option<Address>`<br>`amount: i128`<br>`token: Address`<br>`expires_at: u64` | `create_payment_request`, `create_payment_requests_batch` (one per request) |
 | `PaymentRequestPaid` | `payment_request_paid` | `request_id: u64`<br>`payment_id: u64`<br>`customer: Address` | `pay_payment_request`, `do_pay_payment_request_partial` (internal, used by `pay_payment_request`, `pay_payment_request_partial`) |
 | `PaymentRequestPartialRefunded` | `payment_request_partial_refunded` | `request_id: u64`<br>`payer: Address`<br>`amount: i128` | `cancel_payment_request` |
 | `PaymentRequestPartialSet` | `payment_request_partial_set` | `request_id: u64`<br>`merchant: Address`<br>`allow_partial: bool` | `set_payment_request_partial` |

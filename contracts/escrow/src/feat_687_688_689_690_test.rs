@@ -147,6 +147,7 @@ fn test_claim_missed_milestone_after_deadline() {
         &1000_u64,
         &5000_u64,
         &milestones,
+        &false,
     );
 
     env.ledger().set_timestamp(3001);
@@ -178,6 +179,7 @@ fn test_claim_missed_milestone_before_deadline_fails() {
         &1000_u64,
         &5000_u64,
         &milestones,
+        &false,
     );
 
     env.ledger().set_timestamp(2500); // before deadline 3000
@@ -209,6 +211,7 @@ fn test_claim_already_approved_milestone_fails() {
         &1000_u64,
         &5000_u64,
         &milestones,
+        &false,
     );
 
     env.ledger().set_timestamp(2001);
