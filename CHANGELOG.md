@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Configurable maximum dispute rounds (#982)** — `set_max_dispute_rounds(admin, n)` sets the total dispute rounds (Initial counts as 1) to `1` (no appeals) or `2` (one appeal, the default). `get_max_dispute_rounds()` reads it. `file_dispute_appeal` enforces the limit with `DisputeRoundLimitReached`. The hard upper bound is 2 until intermediate appeal rounds can be settled without paying out.
+- **Renewal approval above a customer ceiling (#967)** — `set_renewal_ceiling(customer, subscription_id, max_amount)` sets the most a renewal may charge. A renewal above it is held as `AwaitingApproval` and emits `RenewalAwaitingApproval` instead of charging. `approve_pending_renewal(customer, subscription_id)` releases it. An unapproved renewal enters the dunning flow after a 7-day grace period.
+
+- **Batch payment request creation (#970)** — `create_payment_requests_batch(merchant, requests)` issues up to 50 payment requests in one transaction and returns their ids. The batch is atomic: one invalid entry rejects all of it, and the open request cap (`set_max_open_requests`) is enforced per customer across the batch.
 
 - **Payment rolling reserve (#901)** — `set_rolling_reserve(admin, merchant, bps, hold_seconds)` withholds `bps` of each merchant settlement as a slice that `release_rolling_reserve(merchant)` pays out after `hold_seconds`. Held funds are visible through `get_rolling_reserve_held` and `get_rolling_reserve_slices`. Disabling the reserve (`bps = 0`) never releases held slices early.
 

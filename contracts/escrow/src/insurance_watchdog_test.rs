@@ -324,65 +324,68 @@ fn test_approve_claim_validation() {
     assert_eq!(pool.total_claims_paid, 0);
 }
 
-// ── Risk-based premium tiers (#984) ──────────────────────────────────────────
+// ── Claim window ─────────────────────────────────────────────────────────────
+
+const CLAIM_WINDOW: u64 = 3_600;
 
 #[test]
-fn test_premium_tier_applies_for_qualifying_merchant_and_is_emitted() {
+fn test_claim_window_defaults_to_no_deadline() {
     let s = setup();
     s.client
-        .set_insurance_config(&s.admin, &insurance_config(500, 5_000, true));
-    // A new merchant starts at the default score of 5000, so the highest
-    // qualifying tier is (5000, 50).
-    let tiers = vec![&s.env, (1_000_u32, 100_i128), (5_000_u32, 50_i128)];
-    s.client.set_insurance_premium_tiers(&s.admin, &tiers);
-
+        .set_insurance_config(&s.admin, &insurance_config(0, 10_000, true));
     let escrow_id = create_escrow(&s, AMOUNT);
-    s.client.opt_into_insurance(&escrow_id);
+    assert_eq!(s.client.get_insurance_claim_deadline(&escrow_id), None);
 
-    let premium = AMOUNT * 50 / 10_000;
-    assert_eq!(s.client.get_escrow(&escrow_id).amount, AMOUNT - premium);
-    assert_eq!(s.client.get_insurance_pool(&s.token).balance, premium);
-    assert!(has_event(&s.env, "insurance_premium_charged"));
+    resolve_for_customer(&s, escrow_id);
+    assert_eq!(s.client.get_insurance_claim_deadline(&escrow_id), None);
+
+    set_time(&s, START + INACTIVITY * 365);
+    assert_eq!(s.client.file_insurance_claim(&s.admin, &escrow_id, &1), 1);
 }
 
 #[test]
-fn test_premium_falls_back_to_base_bps_when_no_tier_qualifies() {
+fn test_claim_window_runs_from_close_time() {
     let s = setup();
     s.client
-        .set_insurance_config(&s.admin, &insurance_config(500, 5_000, true));
-    let tiers = vec![&s.env, (6_000_u32, 50_i128)];
-    s.client.set_insurance_premium_tiers(&s.admin, &tiers);
+        .set_insurance_config(&s.admin, &insurance_config(0, 10_000, true));
 
-    let escrow_id = create_escrow(&s, AMOUNT);
-    s.client.opt_into_insurance(&escrow_id);
-
-    let premium = AMOUNT * 500 / 10_000;
-    assert_eq!(s.client.get_escrow(&escrow_id).amount, AMOUNT - premium);
-    assert_eq!(s.client.get_insurance_pool(&s.token).balance, premium);
-}
-
-#[test]
-fn test_premium_tiers_are_admin_only_and_validated() {
-    let s = setup();
     let stranger = Address::generate(&s.env);
-    let tiers = vec![&s.env, (1_000_u32, 100_i128)];
-    assert_eq!(
-        s.client.try_set_insurance_premium_tiers(&stranger, &tiers),
-        Err(Ok(Error::Basic(BasicError::NotAnAdmin)))
-    );
-
-    let out_of_range = vec![&s.env, (1_000_u32, 10_001_i128)];
     assert_eq!(
         s.client
-            .try_set_insurance_premium_tiers(&s.admin, &out_of_range),
-        Err(Ok(Error::Basic(BasicError::InvalidBps)))
+            .try_set_insurance_claim_window(&stranger, &CLAIM_WINDOW),
+        Err(Ok(Error::Basic(BasicError::Unauthorized)))
     );
+    s.client.set_insurance_claim_window(&s.admin, &CLAIM_WINDOW);
 
-    let duplicate = vec![&s.env, (1_000_u32, 100_i128), (1_000_u32, 200_i128)];
+    let escrow_id = create_escrow(&s, AMOUNT);
+    let closed_at = START + 100;
+    set_time(&s, closed_at);
+    resolve_for_customer(&s, escrow_id);
+
+    let deadline = closed_at + CLAIM_WINDOW;
+    assert_eq!(s.client.get_insurance_claim_deadline(&escrow_id), Some(deadline));
+
+    // The deadline is inclusive.
+    set_time(&s, deadline);
+    assert_eq!(s.client.file_insurance_claim(&s.admin, &escrow_id, &1), 1);
+
+    set_time(&s, deadline + 1);
     assert_eq!(
-        s.client.try_set_insurance_premium_tiers(&s.admin, &duplicate),
-        Err(Ok(Error::Basic(BasicError::InvalidInsuranceTiers)))
+        s.client.try_file_insurance_claim(&s.admin, &escrow_id, &1),
+        Err(Ok(Error::Basic(BasicError::ClaimWindowClosed)))
     );
+}
+
+#[test]
+fn test_claim_deadline_is_none_until_escrow_closes() {
+    let s = setup();
+    s.client
+        .set_insurance_config(&s.admin, &insurance_config(0, 10_000, true));
+    s.client.set_insurance_claim_window(&s.admin, &CLAIM_WINDOW);
+    let escrow_id = create_escrow(&s, AMOUNT);
+
+    assert_eq!(s.client.get_insurance_claim_deadline(&escrow_id), None);
+    assert_eq!(s.client.get_insurance_claim_deadline(&999), None);
 }
 
 // ── Watchdog auto-release ────────────────────────────────────────────────────

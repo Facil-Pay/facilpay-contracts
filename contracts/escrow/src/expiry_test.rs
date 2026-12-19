@@ -314,53 +314,40 @@ fn test_extend_expiry_disabled_config_fails() {
     assert!(result.is_err());
 }
 
-// Issue #979: expiry warnings are announced once per expiry and re-armed by extension.
 #[test]
-fn test_announce_expiring_escrows_once_per_expiry() {
+fn test_expire_escrows_batch_expires_eligible_and_skips_rest() {
     let env = Env::default();
     env.mock_all_auths();
     let (client, _admin, customer, merchant, token) = setup(&env);
 
     env.ledger().set_timestamp(1000);
-    let escrow_id = client.create_escrow(
+    let expired_id = client.create_escrow(
         &customer, &merchant, &500_i128, &token, &2000_u64, &0_u64, &3000_u64, &true,
     );
+    // Not yet expired when the batch runs
+    let future_id = client.create_escrow(
+        &customer, &merchant, &500_i128, &token, &2000_u64, &0_u64, &9000_u64, &true,
+    );
 
-    // Outside the window (expiry 3000 > now + 100): nothing announced.
-    assert_eq!(client.announce_expiring_escrows(&100_u64, &10_u32).len(), 0);
+    env.ledger().set_timestamp(3001);
+    let keeper = Address::generate(&env);
+    // 999 does not exist; the duplicate is already cancelled by the time it is reached
+    let ids = soroban_sdk::vec![&env, 999_u64, future_id, expired_id, expired_id];
+    let expired = client.expire_escrows_batch(&keeper, &ids);
 
-    // Inside the window: announced once.
-    let first = client.announce_expiring_escrows(&2500_u64, &10_u32);
-    assert_eq!(first.len(), 1);
-    assert_eq!(first.get(0).unwrap(), escrow_id);
-
-    // Same expiry again: not re-announced.
-    assert_eq!(client.announce_expiring_escrows(&2500_u64, &10_u32).len(), 0);
-
-    // Extending the expiry re-arms the warning for the new deadline.
-    client.extend_escrow_expiry(&customer, &escrow_id, &4000_u64);
-    assert_eq!(client.announce_expiring_escrows(&2500_u64, &10_u32).len(), 0);
-    env.ledger().set_timestamp(1600);
-    let rearmed = client.announce_expiring_escrows(&2500_u64, &10_u32);
-    assert_eq!(rearmed.len(), 1);
-    assert_eq!(rearmed.get(0).unwrap(), escrow_id);
-    assert_eq!(client.announce_expiring_escrows(&2500_u64, &10_u32).len(), 0);
+    assert_eq!(expired, soroban_sdk::vec![&env, expired_id]);
+    assert_eq!(client.get_escrow(&expired_id).status, EscrowStatus::Cancelled);
+    assert_eq!(client.get_escrow(&future_id).status, EscrowStatus::Locked);
 }
 
 #[test]
-fn test_announce_expiring_escrows_respects_limit() {
+fn test_expire_escrows_batch_rejects_oversized_batch() {
     let env = Env::default();
     env.mock_all_auths();
-    let (client, _admin, customer, merchant, token) = setup(&env);
+    let (client, admin, _customer, _merchant, _token) = setup(&env);
 
-    env.ledger().set_timestamp(1000);
-    for _ in 0..3 {
-        client.create_escrow(
-            &customer, &merchant, &100_i128, &token, &2000_u64, &0_u64, &3000_u64, &true,
-        );
-    }
-
-    assert_eq!(client.announce_expiring_escrows(&2500_u64, &2_u32).len(), 2);
-    assert_eq!(client.announce_expiring_escrows(&2500_u64, &2_u32).len(), 1);
-    assert_eq!(client.announce_expiring_escrows(&2500_u64, &2_u32).len(), 0);
+    client.set_batch_limit(&admin, &2_u32);
+    let ids = soroban_sdk::vec![&env, 1_u64, 2_u64, 3_u64];
+    let result = client.try_expire_escrows_batch(&Address::generate(&env), &ids);
+    assert!(result.is_err());
 }
