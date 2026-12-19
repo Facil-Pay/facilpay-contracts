@@ -269,7 +269,9 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `PaymentLinkCreated` | `payment_link_created` | `link_id: u64`<br>`merchant: Address`<br>`amount: i128`<br>`usage_cap: u32` | `create_payment_link` |
 | `PaymentLinkDeactivated` | `payment_link_deactivated` | `link_id: u64`<br>`merchant: Address` | `deactivate_payment_link` |
 | `PaymentLinkReactivated` | `payment_link_reactivated` | `link_id: u64`<br>`merchant: Address` | `reactivate_payment_link` |
-| `PaymentLinkUsed` | `payment_link_used` | `link_id: u64`<br>`payment_id: u64`<br>`customer: Address`<br>`usage_count: u32`<br>`total_collected: i128`<br>`unique_payers: u32` | `use_payment_link` |
+| `PaymentLinkUsed` | `payment_link_used` | `link_id: u64`<br>`payment_id: u64`<br>`customer: Address`<br>`usage_count: u32`<br>`total_collected: i128`<br>`unique_payers: u32` | `use_payment_link` (single-token links) |
+| `MultiTokenPaymentLinkCreated` | `multi_token_payment_link_created` | `link_id: u64`<br>`merchant: Address`<br>`token_count: u32`<br>`usage_cap: u32` | `create_multi_token_payment_link` |
+| `PaymentLinkTokenUsed` | `payment_link_token_used` | `link_id: u64`<br>`token: Address`<br>`payment_id: u64`<br>`customer: Address`<br>`usage_count: u32`<br>`total_collected: i128`<br>`unique_payers: u32` | `use_payment_link` (multi-token links) |
 | `PaymentMemoSet` | `payment_memo_set` | `payment_id: u64`<br>`memo_ref: String`<br>`set_by: Address` | `set_payment_memo` |
 | `PaymentMemoUpdated` | `payment_memo_updated` | `payment_id: u64`<br>`memo_ref: String`<br>`updated_by: Address`<br>`version: u32` | `set_payment_memo` |
 | `PaymentMemoVerified` | `payment_memo_verified` | `payment_id: u64`<br>`memo_hash: BytesN<32>`<br>`verified_at: u64`<br>`verified_by: Address` | _not emitted_ |
@@ -278,7 +280,7 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `PaymentRefundSynced` | `payment_refund_synced` | `payment_id: u64`<br>`refund_id: u64`<br>`amount: i128`<br>`refunded_amount: i128`<br>`status: PaymentStatus` | `record_refund` |
 | `PaymentRefunded` | `payment_refunded` | `payment_id: u64`<br>`customer: Address`<br>`payer: Address`<br>`amount: i128` | `partial_refund`, `refund_completed_payment`, `do_refund_payment` (internal, used by `execute_action`, `refund_payment`) |
 | `PaymentRequestCancelled` | `payment_request_cancelled` | `request_id: u64`<br>`merchant: Address` | `cancel_payment_request` |
-| `PaymentRequestCreated` | `payment_request_created` | `request_id: u64`<br>`merchant: Address`<br>`customer: Option<Address>`<br>`amount: i128`<br>`token: Address`<br>`expires_at: u64` | `create_payment_request` |
+| `PaymentRequestCreated` | `payment_request_created` | `request_id: u64`<br>`merchant: Address`<br>`customer: Option<Address>`<br>`amount: i128`<br>`token: Address`<br>`expires_at: u64` | `create_payment_request`, `create_payment_requests_batch` (one per request) |
 | `PaymentRequestPaid` | `payment_request_paid` | `request_id: u64`<br>`payment_id: u64`<br>`customer: Address` | `pay_payment_request`, `do_pay_payment_request_partial` (internal, used by `pay_payment_request`, `pay_payment_request_partial`) |
 | `PaymentRequestPartialRefunded` | `payment_request_partial_refunded` | `request_id: u64`<br>`payer: Address`<br>`amount: i128` | `cancel_payment_request` |
 | `PaymentRequestPartialSet` | `payment_request_partial_set` | `request_id: u64`<br>`merchant: Address`<br>`allow_partial: bool` | `set_payment_request_partial` |
