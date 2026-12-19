@@ -42,7 +42,7 @@ Instance storage is a single ledger entry that is loaded in full on every call a
 
 | Tier | Keys |
 | --- | --- |
-| Instance | All `ConfigKey` values (admin, multi-sig config, fee config, pause state, allowed tokens, schema version, …); global counters (`PaymentKey::Counter`, `RequestCounter`, `NotificationHookCounter`, `LargePaymentCounter`, `AccumulatedFees`, `SubscriptionKey::Counter` / `MeteredCounter` / `GroupCounter`, `FeatureKey::PaymentChannelCounter` / `SweepCounter`, `StateDataKey::PauseHistoryCount` / `ScheduledPaymentCounter`); platform `PaymentAnalytics`; `SweepRecipient`; per-currency `ConversionRate` / `OracleRateConfig`; per-level `VerificationTierLimit`; per-event-type `HooksByEventCount` |
+| Instance | All `ConfigKey` values (admin, multi-sig config, fee config, pause state, allowed tokens, schema version, …); global counters (`PaymentKey::Counter`, `RequestCounter`, `NotificationHookCounter`, `LargePaymentCounter`, `AccumulatedFees`, `SubscriptionKey::Counter` / `MeteredCounter` / `GroupCounter`, `FeatureKey::PaymentChannelCounter` / `SweepCounter`, `StateDataKey::PauseHistoryCount` / `ScheduledPaymentCounter` / `PaymentSeriesCounter`); platform `PaymentAnalytics`; `SweepRecipient`; per-currency `ConversionRate` / `OracleRateConfig`; per-level `VerificationTierLimit`; per-event-type `HooksByEventCount` |
 | Persistent | Every other key: payment, subscription, request, channel, split, proposal and schedule records; all per-customer and per-merchant data and indexes; tags, invoices and `InvoiceCounter` |
 
 `DataKey::is_instance()` in [src/lib.rs](src/lib.rs) is the single source of truth. All contract code goes through the `env.store()` accessor, which routes each key to its tier, so call sites never name the storage type.
@@ -110,6 +110,7 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 | `set_max_open_requests` | `admin: Address`, `max_open_requests: u32` | `Result<(), Error>` | `admin` (must be the contract admin) |
 | `get_max_open_requests` | — | `u32` — the cap, `0` when none is set | — |
 | `get_open_request_count` | `merchant: Address`, `customer: Address` | `u32` — open requests `merchant` has issued to `customer` | — |
+| `announce_expiring_requests` | `within_seconds: u64`, `limit: u32` | `Result<(), Error>` — emits `PaymentRequestExpiringSoon` (Issue #974) | — (keeper-callable) |
 
 - **Creating.** `amount` must be `> 0`; the token, currency and metadata are validated exactly as in `create_payment`. `expires_at` is an absolute ledger timestamp after which the request can no longer be paid; `0` means it never expires. Pass `customer: Some(address)` to restrict the request to one payer, or `None` to let anyone pay it. Request ids start at `1`.
 - **Batch creating (Issue #970).** `create_payment_requests_batch(merchant, requests)` issues 1 to 50 requests in one transaction. Each `PaymentRequestInput` has the fields `amount`, `token`, `currency`, `expires_at`, `metadata` and `customer`, validated exactly as in `create_payment_request`. The batch is atomic: every entry and the open request cap are checked before anything is stored, so one invalid entry rejects the whole batch. The cap is enforced per customer across the batch, so entries count against each other. Batch creation honours the `create_payment_request` function pause.
@@ -117,6 +118,11 @@ Merchants can issue a payable request (an invoice link) that a customer accepts 
 - **Cancelling.** Only the issuing merchant can cancel, and only while the request is `Open` (an expired but unpaid request can still be cancelled).
 - **Open request cap (Issue #903).** The admin can cap how many open requests a merchant may have outstanding for one customer with `set_max_open_requests(admin, n)`; `0` (the default) means no cap. A request counts as open while it is unpaid, uncancelled and unexpired, so paying it, cancelling it, or letting it pass `expires_at` frees its slot. Only requests restricted to a customer (`customer: Some(address)`) are counted; open requests (`customer: None`) are not. Once the merchant has `n` open requests for the customer, `create_payment_request` fails with `OpenRequestLimitReached`. Lowering the cap does not affect requests that already exist; it only blocks new ones until the count drops below the cap.
 - **Pausing.** `create_payment_request` honours the `create_payment_request` function pause; `pay_payment_request` honours both the `pay_payment_request` and `create_payment` function pauses.
+- **Expiry warnings (Issue #974).** `announce_expiring_requests(within_seconds, limit)` lets an off-chain keeper warn customers before a request lapses. It emits `PaymentRequestExpiringSoon { request_id, merchant, customer, expires_at }` for each `Open` request whose `expires_at` falls within `(now, now + within_seconds]`. Requests with no expiry, already expired, not `Open`, or expiring after the window are skipped and not marked.
+  - Each request is announced at most once; a per-request flag records it.
+  - Bounded iteration: each call inspects at most `limit` request ids, starting after an on-chain cursor. When the cursor reaches the last request id it wraps to the start. Call it repeatedly (for example, on every keeper tick) to cover all requests. A request is only checked when the cursor passes its id, so a request created after the cursor has passed it is checked on the next wrap.
+  - `limit` must be `> 0`. `within_seconds` saturates at `u64::MAX`.
+  - Not pausable, matching `announce_upcoming_renewals`.
 
 `PaymentRequest` fields: `id`, `merchant`, `customer: Option<Address>`, `amount`, `token`, `currency`, `expires_at`, `metadata`, `status` (`PaymentRequestStatus::Open | Paid | Cancelled`), `created_at`, `payment_id: Option<u64>`.
 
@@ -382,6 +388,44 @@ for their own books, so the contract keeps a settlement bucket per `(merchant, d
 | `cancel_scheduled_payment(caller, payment_id)`                      | Customer or admin cancels a scheduled payment and reclaims the escrowed tokens.        |
 | `get_scheduled_payment(payment_id)`                                 | Retrieve the `ScheduledPayment` record.                                                |
 
+#### Scheduled Payment Series (Issue #969)
+
+A fixed run of future payments, such as six monthly rent payments, is set up in one call instead of one `schedule_payment` per payment.
+
+| Function | Description |
+| --- | --- |
+| `schedule_payment_series(customer, merchant, token, amount, first_at, interval, count)` | Customer (must authorize) escrows `amount * count` tokens and schedules `count` payments. Returns the `series_id`. |
+| `cancel_payment_series(caller, series_id)` | Customer or admin (must authorize) cancels every payment in the series that has not executed and refunds their escrow. |
+| `get_payment_series(series_id)` | Retrieve the `PaymentSeries` record. |
+
+| Parameter | Type | Rule |
+| --- | --- | --- |
+| `amount` | `i128` | `> 0`, per payment |
+| `first_at` | `u64` | Ledger timestamp of the first payment; must be in the future |
+| `interval` | `u64` | Seconds between payments; `> 0` |
+| `count` | `u32` | `1..=MAX_SERIES_COUNT` (24) |
+
+How it works:
+
+- **Payment IDs.** The payments take consecutive IDs starting at the record's `first_payment_id`. Each one is a normal `ScheduledPayment` (`get_scheduled_payment`), with `series_id` set to the series. A standalone `schedule_payment` has `series_id = None`.
+- **Execution.** Each payment is executed on its own with `execute_scheduled_payment` once due.
+- **Cancellation.** `cancel_payment_series` marks every payment that is neither executed nor cancelled as cancelled and refunds the total in one transfer. Payments already executed or cancelled individually are left alone. Cancelling a series twice fails.
+
+Example: `schedule_payment_series(customer, merchant, token, 100, t, 2_592_000, 6)` escrows `600` now and schedules six payments of `100`, roughly 30 days apart, starting at `t`.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::InvalidAmount` | `121` | `amount` is not positive |
+| `BasicError::InvalidInterval` | `124` | `interval` is `0` |
+| `BasicError::Unauthorized` | `100` | Cancelling by someone other than the customer or admin |
+| `PaymentError::InvalidScheduleTime` | `223` | `first_at` is not in the future |
+| `PaymentError::BillingOverflow` | `221` | `amount * count` or the last payment time overflows |
+| `FeatureExtError::InvalidSeriesCount` | `553` | `count` is `0` or above `MAX_SERIES_COUNT` |
+| `FeatureExtError::SeriesNotFound` | `554` | No series with this ID |
+| `FeatureExtError::SeriesAlreadyCancelled` | `555` | The series was already cancelled |
+
+Emits `PaymentCreated` for each scheduled payment, then `PaymentSeriesScheduled { series_id, customer, merchant, amount, count, first_payment_id }`. `cancel_payment_series` emits `PaymentSeriesCancelled { series_id, cancelled_count, refunded_amount }`.
+
 ### Installment (Partial) Payments
 
 | Function                                                 | Description                                                                             |
@@ -580,6 +624,8 @@ The cross-contract verification flow is exercised by `test_cross_contract_escrow
 | `execute_recurring_payment(subscription_id)`                                                                                        | Execute the next billing cycle for an active subscription.                                                      |
 | `cancel_subscription(caller, subscription_id)`                                                                                      | Cancel a subscription. The cancellation is recorded as `CancellationReason::Unspecified`.                                                                  |
 | `cancel_subscription_with_reason(caller, subscription_id, reason_code)`                                                            | **(Issue #770)** Cancel a subscription and record *why* it was cancelled. The reason is counted per merchant and per reason.                                   |
+| `create_subscription_v2(customer, merchant, amount, token, currency, interval, duration, max_retries, metadata, opts)` | **(Issue #968)** Create a subscription with a minimum term commitment and early cancellation fee. `opts` is a `SubscriptionOptions`. See [Minimum Term Commitment](#minimum-term-commitment-issue-968). |
+| `get_early_cancellation_fee(subscription_id)` | **(Issue #968)** Read-only. The fee the customer would pay if they cancelled now; `0` when cancelling is free. |
 | `pause_subscription(admin, subscription_id)`                                                                                        | Pause a subscription, pausing the billing clock.                                                                |
 | `resume_subscription(admin, subscription_id, proration_enabled)`                                                                    | Resume a paused subscription, optionally prorating the next billing date.                                       |
 | `extend_trial(admin, subscription_id, extension_seconds)`                                                                           | Extend the trial period of a subscription.                                                                      |
@@ -592,6 +638,8 @@ The cross-contract verification flow is exercised by `test_cross_contract_escrow
 | `set_merchant_allowed_tokens(merchant, tokens)`                                                                                     | **(Issue #680)** Set the list of tokens a merchant accepts for subscriptions. Only the merchant may call this. |
 | `set_refund_unused_on_cancel(merchant, enabled)`                                                                                    | **(Issue #681)** Toggle prorated refunds on mid-cycle cancellation for a merchant. When `true`, cancelling a subscription returns the unused fraction of the current cycle to the customer. |
 | `update_subscription_quantity(customer, subscription_id, new_quantity)`                                                             | **(Issue #753)** Change the seat count; the billed amount becomes `unit_amount * new_quantity`. See [Seat-Based Subscriptions](#seat-based-subscriptions-issue-753). |
+| `schedule_quantity_change(customer, subscription_id, new_quantity)`                                                                | **(Issue #973)** Apply a seat count at the next successful renewal instead of now. See [Scheduled Seat Changes](#scheduled-seat-changes-issue-973). |
+| `cancel_scheduled_quantity_change(customer, subscription_id)`                                                                      | **(Issue #973)** Cancel the seat change waiting for the next renewal. |
 | `get_subscription_seats(subscription_id)` / `get_subscription_seat_credit(subscription_id)`                                         | **(Issue #753)** Seat count and per-seat price; unused proration credit from seat decreases. |
 | `get_subscriptions_due_before(timestamp, offset, limit)`                                                                            | **(Issue #775)** Paginated list of **active** subscriptions whose `next_payment_at <= timestamp`, read from a due-date index instead of scanning every subscription. See below. |
 
@@ -816,6 +864,85 @@ Example: a 30-day subscription at 10 per seat, 5 seats (`amount = 50`), with pro
 | `FeatureError::SpendLimitExceeded` | `527` | The prorated charge would exceed the customer's spend limit |
 
 Emits `SubscriptionQuantityChanged { subscription_id, old_quantity, new_quantity, unit_amount, new_amount, proration_amount }`. `proration_amount` is positive when charged, negative when credited, and `0` when nothing was prorated.
+
+#### Scheduled Seat Changes (Issue #973)
+
+A seat change can wait until the next renewal instead of applying now. Nothing is charged or credited when it is scheduled.
+
+| Function | Description |
+| --- | --- |
+| `schedule_quantity_change(customer, subscription_id, new_quantity)` | Customer (must authorize) schedules a seat count for the next successful renewal. |
+| `cancel_scheduled_quantity_change(customer, subscription_id)` | Customer (must authorize) cancels the pending change. |
+
+| Parameter | Type | Rule |
+| --- | --- | --- |
+| `customer` | `Address` | Must be the subscription's customer |
+| `subscription_id` | `u64` | An existing, `Active` subscription |
+| `new_quantity` | `u32` | `>= 1` and within the seat bounds (#902), if any |
+
+How it works:
+
+- **One pending change.** A subscription holds at most one scheduled change. Scheduling another fails with `QuantityChangeAlreadyScheduled`; cancel the pending one first to replace it.
+- **Applied at renewal.** The next recurring charge that succeeds bills `unit_amount * new_quantity`. That charge and every later one use the new count, and `amount` and the stored seat count are updated. If the renewal fails and enters dunning, the change stays pending until a retry succeeds.
+- **Trials.** A trial charges nothing, so a change scheduled during a trial applies at the first successful charge after the trial.
+- **Immediate changes win.** `update_subscription_quantity` applies at once and discards any pending change, so a stale scheduled value cannot override it later.
+- **No proration.** A scheduled change never charges or credits a prorated amount.
+
+Example: a 30-day subscription at 10 per seat with 5 seats (`amount = 50`). On day 5 the customer calls `schedule_quantity_change(customer, id, 3)`. Nothing is charged. At the next renewal, `execute_recurring_payment` charges `10 * 3 = 30`, and the subscription continues at 3 seats.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::Unauthorized` | `100` | Caller is not the subscription's customer |
+| `PaymentError::BillingOverflow` | `221` | `unit_amount * new_quantity` overflows |
+| `SubscriptionError::NotFound` | `300` | No subscription with this ID |
+| `SubscriptionError::NotActive` | `301` | Scheduling requires an `Active` subscription |
+| `SubscriptionError::InvalidQuantity` | `328` | `new_quantity` is `0` |
+| `SubscriptionError::SeatsOutOfBounds` | `335` | `new_quantity` is outside the seat bounds |
+| `SubscriptionError::QuantityChangeAlreadyScheduled` | `337` | A change is already pending for this subscription |
+| `SubscriptionError::NoQuantityChangeScheduled` | `338` | Cancelling when no change is pending |
+
+Emits `QuantityChangeScheduled { subscription_id, current_quantity, new_quantity, effective_at }` when a change is scheduled, where `effective_at` is the subscription's `next_payment_at`. Emits `QuantityChangeApplied { subscription_id, old_quantity, new_quantity, new_amount }` when a successful renewal applies it.
+
+#### Minimum Term Commitment (Issue #968)
+
+A subscription can require a minimum term. A customer who cancels before `min_cycles` successful charges pay an early cancellation fee to the merchant. `create_subscription` itself is unchanged and creates a subscription with no commitment; the Soroban spec allows at most 10 inputs per function, so the commitment is passed in a struct.
+
+```rust
+pub struct SubscriptionOptions {
+    pub trial_period_seconds: u64, // free trial duration in seconds (0 = no trial)
+    pub min_cycles: u64,           // successful charges before cancelling is free (0 = no commitment)
+    pub early_cancel_fee: i128,    // fee paid by the customer to the merchant if cancelled earlier
+}
+```
+
+| Function | Description |
+| --- | --- |
+| `create_subscription_v2(customer, merchant, amount, token, currency, interval, duration, max_retries, metadata, opts)` | Create a subscription with the given trial and commitment. Returns the `subscription_id`. |
+| `get_early_cancellation_fee(subscription_id)` | Read-only. Returns the fee in the subscription's token that cancelling now would charge. |
+
+| Parameter | Type | Rule |
+| --- | --- | --- |
+| `min_cycles` | `u64` | `0` for no commitment, otherwise the number of successful charges before cancelling is free |
+| `early_cancel_fee` | `i128` | `>= 0`, and `0` when `min_cycles` is `0` |
+
+How it works:
+
+- **Customer only.** Only a cancellation by the subscription's customer can pay the fee. Cancellations by the merchant or an admin are never charged. This applies to both `cancel_subscription` and `cancel_subscription_with_reason`.
+- **Fee owed until the term is billed.** The fee applies while `payment_count < min_cycles`. `payment_count` counts successful recurring charges, so a trial does not count toward the term. Once the term is billed, `get_early_cancellation_fee` returns `0` and cancelling is free.
+- **Collected at cancellation.** The contract pulls the fee from the customer to the merchant with `transfer_from`, so the customer must have approved the contract for the amount. The fee is paid before the subscription is cancelled. If the transfer fails, the cancellation is rejected with `EarlyCancellationFeeUnpaid` and the subscription stays active.
+- **Transfers keep the commitment.** The commitment is stored against the subscription ID and `payment_count` is preserved, so a transferred subscription keeps its remaining term. The new customer pays the fee if they cancel inside it.
+- **Cancelled or expired subscriptions** owe no fee.
+
+Example: a 12-month term billed monthly, with `min_cycles = 12` and `early_cancel_fee = 50`. After three charges, `get_early_cancellation_fee` returns `50`. If the customer cancels, `50` moves from the customer to the merchant. After twelve charges the fee is `0`.
+
+| Error | Code | When |
+| --- | --- | --- |
+| `BasicError::InvalidAmount` | `121` | `early_cancel_fee` is negative |
+| `BasicError::InvalidInput` | `127` | `early_cancel_fee > 0` while `min_cycles` is `0` |
+| `SubscriptionError::NotFound` | `300` | `get_early_cancellation_fee` for an unknown subscription |
+| `SubscriptionError::EarlyCancellationFeeUnpaid` | `339` | The customer cancels inside the term and the fee cannot be transferred (for example, no allowance or balance) |
+
+Emits `EarlyCancellationFeeCharged { subscription_id, customer, merchant, fee_amount }` when the customer's cancellation pays the fee. Cancellation events are emitted as before.
 
 #### Price Lock for Existing Subscribers (Issue #906)
 
@@ -1882,6 +2009,9 @@ The contract emits Soroban events for all state-changing operations. Off-chain i
 | `RecurringPaymentFailed`   | `RecurringPaymentFailed`   | `subscription_id`, `retry_count`                                | `execute_recurring_payment()` fails and enters dunning  |
 | `SubscriptionCancelled`    | `SubscriptionCancelled`    | `subscription_id`, `cancelled_by`                               | `cancel_subscription()` terminates subscription         |
 | `SubscriptionQuantityChanged` | `subscription_quantity_changed` | `subscription_id`, `old_quantity`, `new_quantity`, `unit_amount`, `new_amount`, `proration_amount` | `update_subscription_quantity()` changes the seat count |
+| `QuantityChangeScheduled` | `quantity_change_scheduled` | `subscription_id`, `current_quantity`, `new_quantity`, `effective_at` | `schedule_quantity_change()` queues a seat change for renewal |
+| `QuantityChangeApplied` | `quantity_change_applied` | `subscription_id`, `old_quantity`, `new_quantity`, `new_amount` | A successful renewal applies a scheduled seat change |
+| `EarlyCancellationFeeCharged` | `early_cancellation_fee_charged` | `subscription_id`, `customer`, `merchant`, `fee_amount` | The customer cancels inside the minimum term and pays the fee (#968) |
 
 ### Subscription Trial & Pause Events
 

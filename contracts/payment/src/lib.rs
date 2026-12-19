@@ -153,6 +153,8 @@ pub enum SubscriptionKey {
     SeatCredit(u64),
     // Issue #902: merchant-set min/max seat bounds
     SeatBounds(u64),
+    // Issue #973: seat count to apply at the next successful renewal
+    ScheduledQuantity(u64),
     // Issue #770: churn reason recorded on cancellation
     CancellationReason(u64),
     // Issue #967: customer ceiling on a single renewal charge
@@ -183,6 +185,9 @@ pub enum FeatureKey {
     RouteOptions(Address, Address),
     PendingChannelSettlement(u64),
     SubscriptionLastAnnouncedCycle(u64),
+    // Issue #974: request expiry warnings
+    PaymentRequestExpiryAnnounced(u64),
+    PaymentRequestExpiryCursor,
 }
 
 #[derive(Clone)]
@@ -432,6 +437,10 @@ pub enum FeatureExtError {
     // Issue #901: rolling reserve on merchant payouts
     InvalidRollingReserve = 551,
     NoReleasableReserve = 552,
+    // Issue #969: scheduled payment series
+    InvalidSeriesCount = 553,
+    SeriesNotFound = 554,
+    SeriesAlreadyCancelled = 555,
 }
 
 // Payment link errors: kept out of `PaymentError`, which is at the 50-case limit.
@@ -640,6 +649,9 @@ pub enum StateDataKey {
     PartialPaymentRecord(u64, u32), // payment_id, installment_number
     SettlementFinalized(u64),
     ScheduledPaymentCounter,
+    // Issue #969: scheduled payment series
+    PaymentSeries(u64),
+    PaymentSeriesCounter,
     // Issue #775: index of subscriptions by `next_payment_at` so keepers can
     // query due subscriptions without scanning every one.
     SubscriptionDueIndex,
@@ -700,7 +712,9 @@ impl DataKey {
             ),
             DataKey::State(k) => matches!(
                 k,
-                StateDataKey::PauseHistoryCount | StateDataKey::ScheduledPaymentCounter
+                StateDataKey::PauseHistoryCount
+                    | StateDataKey::ScheduledPaymentCounter
+                    | StateDataKey::PaymentSeriesCounter
             ),
         }
     }
@@ -1288,6 +1302,26 @@ pub struct PaymentCreated {
     pub amount: i128,
 }
 
+// Issue #969: scheduled payment series
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentSeriesScheduled {
+    pub series_id: u64,
+    pub customer: Address,
+    pub merchant: Address,
+    pub amount: i128,
+    pub count: u32,
+    pub first_payment_id: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentSeriesCancelled {
+    pub series_id: u64,
+    pub cancelled_count: u32,
+    pub refunded_amount: i128,
+}
+
 // Issue #662: merchant-initiated payment requests
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1349,6 +1383,16 @@ pub struct PaymentRequestPartialRefunded {
     pub request_id: u64,
     pub payer: Address,
     pub amount: i128,
+}
+
+// Issue #974: an open payment request is about to expire (emitted at most once per request)
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentRequestExpiringSoon {
+    pub request_id: u64,
+    pub merchant: Address,
+    pub customer: Option<Address>,
+    pub expires_at: u64,
 }
 
 // Issue #669: merchant registry
@@ -1611,6 +1655,34 @@ pub struct SubscriptionCancelledWithReason {
     pub subscription_id: u64,
     pub cancelled_by: Address,
     pub reason: CancellationReason,
+}
+
+// Issue #968: optional trial and minimum term arguments for `create_subscription_v2`.
+#[derive(Clone)]
+#[contracttype]
+pub struct SubscriptionOptions {
+    pub trial_period_seconds: u64, // free trial duration in seconds (0 = no trial)
+    pub min_cycles: u64,           // successful charges required before cancelling is free (0 = none)
+    pub early_cancel_fee: i128,    // fee paid by the customer to the merchant if cancelled earlier
+}
+
+// Issue #968: minimum term commitment stored per subscription. Kept under its own
+// storage key so existing `Subscription` records keep their layout.
+#[derive(Clone)]
+#[contracttype]
+pub struct SubscriptionCommitment {
+    pub min_cycles: u64,        // successful charges required before cancelling is free
+    pub early_cancel_fee: i128, // paid by the customer to the merchant if cancelled earlier
+}
+
+/// Emitted when a customer cancels inside the minimum term and pays the fee (#968).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EarlyCancellationFeeCharged {
+    pub subscription_id: u64,
+    pub customer: Address,
+    pub merchant: Address,
+    pub fee_amount: i128,
 }
 
 #[contractevent]
@@ -1882,6 +1954,26 @@ pub struct SubscriptionQuantityChanged {
     pub unit_amount: i128,
     pub new_amount: i128,
     pub proration_amount: i128, // positive = charged now, negative = credited to the next charges
+}
+
+// Issue #973: seat change scheduled for the next successful renewal
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuantityChangeScheduled {
+    pub subscription_id: u64,
+    pub current_quantity: u32,
+    pub new_quantity: u32,
+    pub effective_at: u64,
+}
+
+// Issue #973: scheduled seat change applied by a successful renewal
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuantityChangeApplied {
+    pub subscription_id: u64,
+    pub old_quantity: u32,
+    pub new_quantity: u32,
+    pub new_amount: i128,
 }
 
 // issue #665: merchant-proposed price change requiring customer consent
@@ -2356,6 +2448,25 @@ pub struct ScheduledPayment {
     pub amount: i128,
     pub scheduled_at: u64,
     pub executed: bool,
+    pub cancelled: bool,
+    /// The series this payment belongs to (#969), or `None` for a standalone payment.
+    pub series_id: Option<u64>,
+}
+
+// Issue #969: a fixed run of scheduled payments created in one call. Its payments
+// use consecutive IDs starting at `first_payment_id`.
+#[derive(Clone)]
+#[contracttype]
+pub struct PaymentSeries {
+    pub series_id: u64,
+    pub customer: Address,
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub first_at: u64,
+    pub interval: u64,
+    pub count: u32,
+    pub first_payment_id: u64,
     pub cancelled: bool,
 }
 
@@ -3099,6 +3210,8 @@ pub const MAX_MANDATE_MEMO_SIZE: u32 = 256;
 const DEFAULT_MAX_RETRIES: u64 = 3;
 const SECONDS_PER_DAY: u64 = 86400;
 const MAX_TRIAL_DURATION: u64 = 90 * SECONDS_PER_DAY; // 90 days max trial
+/// Maximum number of payments in one scheduled payment series (#969).
+pub const MAX_SERIES_COUNT: u32 = 24;
 
 // Fee tier volume thresholds (raw token units)
 const PREMIUM_VOLUME_THRESHOLD: i128 = 10_000;
@@ -4243,6 +4356,83 @@ impl PaymentContract {
             .ok_or(Error::Payment(PaymentError::RequestNotFound))
     }
 
+    /// Emits `PaymentRequestExpiringSoon` for open payment requests that expire within
+    /// `within_seconds` from now, so a keeper can warn customers before they lapse (#974).
+    ///
+    /// Each request is announced at most once. Requests are visited in id order from an
+    /// on-chain cursor: each call inspects at most `limit` request ids, then advances the
+    /// cursor, wrapping back to the first id after the last one. Call repeatedly to cover
+    /// all requests.
+    ///
+    /// Requests that are not `Open`, have no expiry (`expires_at == 0`), have already
+    /// expired, or expire after the window are skipped and not marked as announced.
+    ///
+    /// # Arguments
+    /// * `within_seconds` - How far ahead (in seconds from now) to look.
+    /// * `limit` - Maximum number of request ids to inspect in this call.
+    ///
+    /// # Errors
+    /// Returns `InvalidBatchSize` if `limit` is `0`.
+    pub fn announce_expiring_requests(
+        env: Env,
+        within_seconds: u64,
+        limit: u32,
+    ) -> Result<(), Error> {
+        if limit == 0 {
+            return Err(Error::Basic(BasicError::InvalidBatchSize));
+        }
+
+        let now = env.ledger().timestamp();
+        let window_end = now.saturating_add(within_seconds);
+        let last_id: u64 = env
+            .store()
+            .get(&DataKey::Payment(PaymentKey::RequestCounter))
+            .unwrap_or(0);
+        let cursor_key = DataKey::Feature(FeatureKey::PaymentRequestExpiryCursor);
+        let cursor: u64 = env.store().get(&cursor_key).unwrap_or(0);
+        let end = cursor.saturating_add(limit as u64).min(last_id);
+
+        for request_id in (cursor + 1)..=end {
+            let request: PaymentRequest =
+                match env
+                    .store()
+                    .get(&DataKey::Payment(PaymentKey::Request(request_id)))
+                {
+                    Some(r) => r,
+                    None => continue,
+                };
+
+            if request.status != PaymentRequestStatus::Open
+                || request.expires_at == 0
+                || now >= request.expires_at
+                || request.expires_at > window_end
+            {
+                continue;
+            }
+
+            let announced_key =
+                DataKey::Feature(FeatureKey::PaymentRequestExpiryAnnounced(request_id));
+            if env.store().has(&announced_key) {
+                continue;
+            }
+            env.store().set(&announced_key, &true);
+
+            (PaymentRequestExpiringSoon {
+                request_id,
+                merchant: request.merchant,
+                customer: request.customer,
+                expires_at: request.expires_at,
+            })
+            .publish(&env);
+        }
+
+        // Start the next call after `end`, or from the beginning once the last id is reached.
+        let next_cursor = if end >= last_id { 0 } else { end };
+        env.store().set(&cursor_key, &next_cursor);
+
+        Ok(())
+    }
+
     /// Creates a reusable payment link with a usage cap.
     ///
     /// # Arguments
@@ -4879,6 +5069,7 @@ impl PaymentContract {
             scheduled_at,
             executed: false,
             cancelled: false,
+            series_id: None,
         };
         env.store().set(
             &DataKey::State(StateDataKey::ScheduledPayment(payment_id)),
@@ -4899,6 +5090,216 @@ impl PaymentContract {
         .publish(&env);
 
         Ok(payment_id)
+    }
+
+    /// Schedules a fixed series of `count` payments, one every `interval` seconds, starting
+    /// at `first_at` (#969). All `count * amount` tokens are escrowed now.
+    ///
+    /// # Arguments
+    /// * `customer` - The customer scheduling the series (must authorize)
+    /// * `merchant` - The merchant who will receive each payment
+    /// * `token` - The token address for the payments
+    /// * `amount` - The amount of each payment in base token units
+    /// * `first_at` - The ledger timestamp of the first payment
+    /// * `interval` - Seconds between consecutive payments
+    /// * `count` - Number of payments, `1..=MAX_SERIES_COUNT`
+    ///
+    /// # Returns
+    /// `Ok(series_id)` on success. Each payment records it in `ScheduledPayment::series_id`.
+    pub fn schedule_payment_series(
+        env: Env,
+        customer: Address,
+        merchant: Address,
+        token: Address,
+        amount: i128,
+        first_at: u64,
+        interval: u64,
+        count: u32,
+    ) -> Result<u64, Error> {
+        Self::require_not_paused(&env, "schedule_payment_series")?;
+        Self::require_registered_merchant(&env, &merchant)?;
+        customer.require_auth();
+        if amount <= 0 {
+            return Err(Error::Basic(BasicError::InvalidAmount));
+        }
+        if count == 0 || count > MAX_SERIES_COUNT {
+            return Err(Error::FeatureExt(FeatureExtError::InvalidSeriesCount));
+        }
+        if interval == 0 {
+            return Err(Error::Basic(BasicError::InvalidInterval));
+        }
+        if first_at <= env.ledger().timestamp() {
+            return Err(Error::Payment(PaymentError::InvalidScheduleTime));
+        }
+        // Every scheduled time lies between `first_at` and `last_at`, so checking the last
+        // one once makes the per-payment arithmetic below safe.
+        (count as u64 - 1)
+            .checked_mul(interval)
+            .and_then(|span| first_at.checked_add(span))
+            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+        let total = amount
+            .checked_mul(count as i128)
+            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+
+        let token_client = token::Client::new(&env, &token);
+        let contract_address = env.current_contract_address();
+        token_client.transfer_from(&contract_address, &customer, &contract_address, &total);
+
+        let last_series_id: u64 = env
+            .store()
+            .get(&DataKey::State(StateDataKey::PaymentSeriesCounter))
+            .unwrap_or(0);
+        let series_id = last_series_id + 1;
+        let counter: u64 = env
+            .store()
+            .get(&DataKey::State(StateDataKey::ScheduledPaymentCounter))
+            .unwrap_or(0);
+        let first_payment_id = counter + 1;
+        for offset in 0..count {
+            let payment_id = first_payment_id + offset as u64;
+            let scheduled = ScheduledPayment {
+                payment_id,
+                customer: customer.clone(),
+                merchant: merchant.clone(),
+                token: token.clone(),
+                amount,
+                scheduled_at: first_at + offset as u64 * interval,
+                executed: false,
+                cancelled: false,
+                series_id: Some(series_id),
+            };
+            env.store().set(
+                &DataKey::State(StateDataKey::ScheduledPayment(payment_id)),
+                &scheduled,
+            );
+            (PaymentCreated {
+                payment_id,
+                payer: customer.clone(),
+                customer: customer.clone(),
+                merchant: merchant.clone(),
+                amount,
+            })
+            .publish(&env);
+        }
+        let last_payment_id = first_payment_id + count as u64 - 1;
+        env.store().set(
+            &DataKey::State(StateDataKey::ScheduledPaymentCounter),
+            &last_payment_id,
+        );
+
+        let series = PaymentSeries {
+            series_id,
+            customer: customer.clone(),
+            merchant: merchant.clone(),
+            token,
+            amount,
+            first_at,
+            interval,
+            count,
+            first_payment_id,
+            cancelled: false,
+        };
+        env.store().set(
+            &DataKey::State(StateDataKey::PaymentSeries(series_id)),
+            &series,
+        );
+        env.store().set(
+            &DataKey::State(StateDataKey::PaymentSeriesCounter),
+            &series_id,
+        );
+
+        (PaymentSeriesScheduled {
+            series_id,
+            customer,
+            merchant,
+            amount,
+            count,
+            first_payment_id,
+        })
+        .publish(&env);
+
+        Ok(series_id)
+    }
+
+    /// Cancels every not-yet-executed payment in a series and refunds the escrowed tokens (#969).
+    /// Payments that were already executed or cancelled individually are left as they are.
+    ///
+    /// # Arguments
+    /// * `caller` - The customer who scheduled the series, or an admin (must authorize)
+    /// * `series_id` - The series to cancel
+    ///
+    /// # Returns
+    /// `Ok(())` on success, or an error if the series is not found, has already been
+    /// cancelled, the caller is unauthorized, or the contract is paused.
+    pub fn cancel_payment_series(env: Env, caller: Address, series_id: u64) -> Result<(), Error> {
+        Self::require_not_paused(&env, "cancel_payment_series")?;
+        caller.require_auth();
+        let mut series: PaymentSeries = env
+            .store()
+            .get(&DataKey::State(StateDataKey::PaymentSeries(series_id)))
+            .ok_or(Error::FeatureExt(FeatureExtError::SeriesNotFound))?;
+        if series.cancelled {
+            return Err(Error::FeatureExt(FeatureExtError::SeriesAlreadyCancelled));
+        }
+        if caller != series.customer {
+            let stored_admin: Address = env
+                .store()
+                .get(&DataKey::Config(ConfigKey::Admin))
+                .ok_or(Error::Basic(BasicError::Unauthorized))?;
+            if caller != stored_admin {
+                return Err(Error::Basic(BasicError::Unauthorized));
+            }
+        }
+
+        let mut refunded_amount: i128 = 0;
+        let mut cancelled_count: u32 = 0;
+        for offset in 0..series.count {
+            let payment_id = series.first_payment_id + offset as u64;
+            let key = DataKey::State(StateDataKey::ScheduledPayment(payment_id));
+            let mut scheduled: ScheduledPayment = env
+                .store()
+                .get(&key)
+                .ok_or(Error::Payment(PaymentError::NotFound))?;
+            if scheduled.executed || scheduled.cancelled {
+                continue;
+            }
+            scheduled.cancelled = true;
+            env.store().set(&key, &scheduled);
+            refunded_amount += scheduled.amount;
+            cancelled_count += 1;
+        }
+        series.cancelled = true;
+        env.store().set(
+            &DataKey::State(StateDataKey::PaymentSeries(series_id)),
+            &series,
+        );
+
+        if refunded_amount > 0 {
+            let token_client = token::Client::new(&env, &series.token);
+            let contract_address = env.current_contract_address();
+            token_client.transfer(&contract_address, &series.customer, &refunded_amount);
+        }
+
+        (PaymentSeriesCancelled {
+            series_id,
+            cancelled_count,
+            refunded_amount,
+        })
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Retrieves the record of a scheduled payment series (#969).
+    ///
+    /// The payments in the series are `ScheduledPayment`s with IDs
+    /// `first_payment_id .. first_payment_id + count`, retrievable with `get_scheduled_payment`.
+    ///
+    /// # Returns
+    /// `Ok(PaymentSeries)` on success, or `FeatureExtError::SeriesNotFound` if not found.
+    pub fn get_payment_series(env: Env, series_id: u64) -> Result<PaymentSeries, Error> {
+        env.store()
+            .get(&DataKey::State(StateDataKey::PaymentSeries(series_id)))
+            .ok_or(Error::FeatureExt(FeatureExtError::SeriesNotFound))
     }
 
     /// Executes a previously scheduled payment once its scheduled time has passed.
@@ -8914,6 +9315,48 @@ impl PaymentContract {
         metadata: String,
         trial_period_seconds: u64,
     ) -> Result<u64, Error> {
+        Self::create_subscription_v2(
+            env,
+            customer,
+            merchant,
+            amount,
+            token,
+            currency,
+            interval,
+            duration,
+            max_retries,
+            metadata,
+            SubscriptionOptions {
+                trial_period_seconds,
+                min_cycles: 0,
+                early_cancel_fee: 0,
+            },
+        )
+    }
+
+    /// Create a new subscription with a minimum term commitment (#968).
+    /// Takes the same arguments as `create_subscription`, with the trial period and
+    /// the commitment in `opts` (the contract spec allows at most 10 inputs).
+    /// `opts.min_cycles`       – successful charges the customer must make before cancelling is free (0 = no commitment)
+    /// `opts.early_cancel_fee` – fee the customer pays the merchant when cancelling inside the minimum term
+    pub fn create_subscription_v2(
+        env: Env,
+        customer: Address,
+        merchant: Address,
+        amount: i128,
+        token: Address,
+        currency: Currency,
+        interval: u64,
+        duration: u64,
+        max_retries: u64,
+        metadata: String,
+        opts: SubscriptionOptions,
+    ) -> Result<u64, Error> {
+        let SubscriptionOptions {
+            trial_period_seconds,
+            min_cycles,
+            early_cancel_fee,
+        } = opts;
         Self::require_not_paused(&env, "create_subscription")?;
         Self::require_merchant_not_paused(&env, &merchant)?;
         Self::require_registered_merchant(&env, &merchant)?;
@@ -8928,6 +9371,13 @@ impl PaymentContract {
         if interval == 0 {
             // return Err(Error::InvalidInterval);
             return Err(Error::Basic(BasicError::InvalidInterval));
+        }
+        if early_cancel_fee < 0 {
+            return Err(Error::Basic(BasicError::InvalidAmount));
+        }
+        if min_cycles == 0 && early_cancel_fee > 0 {
+            // A fee without a commitment term could never be charged.
+            return Err(Error::Basic(BasicError::InvalidInput));
         }
 
         let counter: u64 = env
@@ -8989,6 +9439,17 @@ impl PaymentContract {
         Self::sync_subscription_mrr(&env, sub_id, &sub);
         env.store()
             .set(&DataKey::Subscription(SubscriptionKey::Counter), &sub_id);
+
+        // Issue #968: the commitment is keyed by subscription ID, so a transfer keeps it.
+        if min_cycles > 0 {
+            env.store().set(
+                &DataKey::Subscription(SubscriptionKey::Commitment(sub_id)),
+                &SubscriptionCommitment {
+                    min_cycles,
+                    early_cancel_fee,
+                },
+            );
+        }
 
         // Index by customer
         let c_count: u64 = env
@@ -9221,7 +9682,7 @@ impl PaymentContract {
             let gross_amount = PaymentContract::get_discounted_subscription_amount(
                 &env,
                 subscription_id,
-                sub.amount,
+                Self::renewal_amount(&env, &sub)?,
             );
             // issue #753: deduct any seat-proration credit
             let seat_credit = Self::get_subscription_seat_credit(env.clone(), subscription_id);
@@ -9381,8 +9842,11 @@ impl PaymentContract {
         }
 
         // Check customer spend limit (#282)
-        let gross_amount =
-            PaymentContract::get_discounted_subscription_amount(&env, subscription_id, sub.amount);
+        let gross_amount = PaymentContract::get_discounted_subscription_amount(
+            &env,
+            subscription_id,
+            Self::renewal_amount(&env, &sub)?,
+        );
         // issue #753: deduct any seat-proration credit
         let seat_credit = Self::get_subscription_seat_credit(env.clone(), subscription_id);
         let credit_used = seat_credit.min(gross_amount).max(0);
@@ -9979,6 +10443,32 @@ impl PaymentContract {
             return Err(Error::Payment(PaymentError::InvalidStatus));
         }
 
+        // Issue #968: only the customer pays the early cancellation fee. Merchant and
+        // admin cancellations are never penalised. The fee is pulled before any state
+        // changes, so a failed payment leaves the subscription active.
+        if caller == sub.customer {
+            let fee = Self::early_cancellation_fee_due(&env, &sub);
+            if fee > 0 {
+                let contract_address = env.current_contract_address();
+                let transferred = token::Client::new(&env, &sub.token).try_transfer_from(
+                    &contract_address,
+                    &sub.customer,
+                    &sub.merchant,
+                    &fee,
+                );
+                if !matches!(transferred, Ok(Ok(()))) {
+                    return Err(Error::Subscription(SubscriptionError::EarlyCancellationFeeUnpaid));
+                }
+                (EarlyCancellationFeeCharged {
+                    subscription_id,
+                    customer: sub.customer.clone(),
+                    merchant: sub.merchant.clone(),
+                    fee_amount: fee,
+                })
+                .publish(&env);
+            }
+        }
+
         sub.status = SubscriptionStatus::Cancelled;
         env.store().set(
             &DataKey::Subscription(SubscriptionKey::Data(subscription_id)),
@@ -10069,6 +10559,24 @@ impl PaymentContract {
         Ok(())
     }
 
+    /// Early cancellation fee owed if the customer cancels now (#968).
+    ///
+    /// Zero when there is no commitment, when `min_cycles` successful charges have
+    /// already been made, or when the subscription is already cancelled or expired.
+    fn early_cancellation_fee_due(env: &Env, sub: &Subscription) -> i128 {
+        if sub.status == SubscriptionStatus::Cancelled || sub.status == SubscriptionStatus::Expired
+        {
+            return 0;
+        }
+        let commitment: Option<SubscriptionCommitment> = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Commitment(sub.id)));
+        match commitment {
+            Some(c) if sub.payment_count < c.min_cycles => c.early_cancel_fee,
+            _ => 0,
+        }
+    }
+
     /// Records a subscription cancellation in the merchant's churn counters (#770).
     fn record_churn(env: &Env, merchant: &Address, reason: &CancellationReason) {
         let total: u64 = env
@@ -10150,6 +10658,25 @@ impl PaymentContract {
             .get(&DataKey::Subscription(SubscriptionKey::CancellationReason(
                 subscription_id,
             )))
+    }
+
+    /// Returns the early cancellation fee the customer would pay if they cancelled
+    /// now (#968). Read-only.
+    ///
+    /// # Arguments
+    /// * `subscription_id` - The subscription to inspect.
+    ///
+    /// # Returns
+    /// The fee in the subscription's token, or `0` when cancelling now is free.
+    /// Returns `SubscriptionError::NotFound` if the subscription does not exist.
+    pub fn get_early_cancellation_fee(env: Env, subscription_id: u64) -> Result<i128, Error> {
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+        Ok(Self::early_cancellation_fee_due(&env, &sub))
     }
 
     /// Transfer a subscription to another customer.
@@ -15733,14 +16260,7 @@ impl PaymentContract {
         if sub.status != SubscriptionStatus::Active {
             return Err(Error::Subscription(SubscriptionError::NotActive));
         }
-        // Issue #902: enforce merchant-set seat bounds.
-        if let Some(bounds) = Self::get_subscription_seat_bounds(env.clone(), subscription_id) {
-            let below = bounds.min_seats.is_some_and(|min| new_quantity < min);
-            let above = bounds.max_seats.is_some_and(|max| new_quantity > max);
-            if below || above {
-                return Err(Error::Subscription(SubscriptionError::SeatsOutOfBounds));
-            }
-        }
+        Self::check_seat_bounds(&env, subscription_id, new_quantity)?;
 
         let mut seats = Self::load_subscription_seats(&env, &sub);
         let old_quantity = seats.quantity;
@@ -15824,6 +16344,168 @@ impl PaymentContract {
         })
         .publish(&env);
 
+        Ok(())
+    }
+
+    /// Schedule a seat-count change for the next successful renewal (#973).
+    ///
+    /// Nothing is charged or credited now. When the next recurring charge
+    /// succeeds, that charge and every later one use `unit_amount * new_quantity`.
+    /// Only one change can be pending per subscription: cancel it with
+    /// `cancel_scheduled_quantity_change` before scheduling another. An immediate
+    /// `update_subscription_quantity` discards a pending change. Emits
+    /// `QuantityChangeScheduled`.
+    ///
+    /// # Arguments
+    /// * `customer` - The subscription's customer (must be authorized).
+    /// * `subscription_id` - The subscription to change.
+    /// * `new_quantity` - The seat count to apply at renewal; must be at least 1.
+    ///
+    /// # Errors
+    /// Returns `NotFound` if the subscription does not exist.
+    /// Returns `Unauthorized` if the caller is not the subscription's customer.
+    /// Returns `InvalidQuantity` if `new_quantity` is 0.
+    /// Returns `NotActive` if the subscription is not `Active`.
+    /// Returns `SeatsOutOfBounds` if `new_quantity` is outside the seat bounds.
+    /// Returns `QuantityChangeAlreadyScheduled` if a change is already pending.
+    /// Returns `BillingOverflow` if `unit_amount * new_quantity` overflows.
+    pub fn schedule_quantity_change(
+        env: Env,
+        customer: Address,
+        subscription_id: u64,
+        new_quantity: u32,
+    ) -> Result<(), Error> {
+        customer.require_auth();
+
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+
+        if sub.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        if new_quantity == 0 {
+            return Err(Error::Subscription(SubscriptionError::InvalidQuantity));
+        }
+        if sub.status != SubscriptionStatus::Active {
+            return Err(Error::Subscription(SubscriptionError::NotActive));
+        }
+        Self::check_seat_bounds(&env, subscription_id, new_quantity)?;
+
+        let key = DataKey::Subscription(SubscriptionKey::ScheduledQuantity(subscription_id));
+        if env.store().has(&key) {
+            return Err(Error::Subscription(
+                SubscriptionError::QuantityChangeAlreadyScheduled,
+            ));
+        }
+
+        let seats = Self::load_subscription_seats(&env, &sub);
+        seats
+            .unit_amount
+            .checked_mul(new_quantity as i128)
+            .ok_or(Error::Payment(PaymentError::BillingOverflow))?;
+
+        env.store().set(&key, &new_quantity);
+
+        (QuantityChangeScheduled {
+            subscription_id,
+            current_quantity: seats.quantity,
+            new_quantity,
+            effective_at: sub.next_payment_at,
+        })
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Cancel the seat change scheduled for the next renewal (#973).
+    ///
+    /// # Errors
+    /// Returns `NotFound` if the subscription does not exist.
+    /// Returns `Unauthorized` if the caller is not the subscription's customer.
+    /// Returns `NoQuantityChangeScheduled` if no change is pending.
+    pub fn cancel_scheduled_quantity_change(
+        env: Env,
+        customer: Address,
+        subscription_id: u64,
+    ) -> Result<(), Error> {
+        customer.require_auth();
+
+        let sub: Subscription = env
+            .store()
+            .get(&DataKey::Subscription(SubscriptionKey::Data(
+                subscription_id,
+            )))
+            .ok_or(Error::Subscription(SubscriptionError::NotFound))?;
+
+        if sub.customer != customer {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+
+        let key = DataKey::Subscription(SubscriptionKey::ScheduledQuantity(subscription_id));
+        if !env.store().has(&key) {
+            return Err(Error::Subscription(
+                SubscriptionError::NoQuantityChangeScheduled,
+            ));
+        }
+        env.store().remove(&key);
+        Ok(())
+    }
+
+    /// Amount a successful renewal of `sub` would bill (#973): the scheduled
+    /// seat count times the unit price if a change is pending, otherwise the
+    /// current `amount`.
+    fn renewal_amount(env: &Env, sub: &Subscription) -> Result<i128, Error> {
+        let key = DataKey::Subscription(SubscriptionKey::ScheduledQuantity(sub.id));
+        match env.store().get::<u32>(&key) {
+            Some(new_quantity) => Self::load_subscription_seats(env, sub)
+                .unit_amount
+                .checked_mul(new_quantity as i128)
+                .ok_or(Error::Payment(PaymentError::BillingOverflow)),
+            None => Ok(sub.amount),
+        }
+    }
+
+    /// Applies a pending seat change after a renewal has been charged (#973).
+    /// Called only once the transfer succeeded, so a failed renewal leaves the
+    /// change pending. Emits `QuantityChangeApplied`.
+    fn apply_scheduled_quantity(env: &Env, sub: &mut Subscription) {
+        let key = DataKey::Subscription(SubscriptionKey::ScheduledQuantity(sub.id));
+        let Some(new_quantity) = env.store().get::<u32>(&key) else {
+            return;
+        };
+        env.store().remove(&key);
+
+        let mut seats = Self::load_subscription_seats(env, sub);
+        let old_quantity = seats.quantity;
+        seats.quantity = new_quantity;
+        sub.amount = seats.unit_amount.saturating_mul(new_quantity as i128);
+        env.store().set(
+            &DataKey::Subscription(SubscriptionKey::Seats(sub.id)),
+            &seats,
+        );
+
+        (QuantityChangeApplied {
+            subscription_id: sub.id,
+            old_quantity,
+            new_quantity,
+            new_amount: sub.amount,
+        })
+        .publish(env);
+    }
+
+    /// Enforces the merchant's seat bounds for a subscription, if any (#902).
+    fn check_seat_bounds(env: &Env, subscription_id: u64, new_quantity: u32) -> Result<(), Error> {
+        if let Some(bounds) = Self::get_subscription_seat_bounds(env.clone(), subscription_id) {
+            let below = bounds.min_seats.is_some_and(|min| new_quantity < min);
+            let above = bounds.max_seats.is_some_and(|max| new_quantity > max);
+            if below || above {
+                return Err(Error::Subscription(SubscriptionError::SeatsOutOfBounds));
+            }
+        }
         Ok(())
     }
 
@@ -19342,6 +20024,12 @@ mod test_partial_payment_request;
 
 #[cfg(test)]
 mod test_seat_bounds;
+
+#[cfg(test)]
+mod test_scheduled_quantity;
+
+#[cfg(test)]
+mod test_payment_series;
 
 #[cfg(test)]
 mod test_merchant_registry;
