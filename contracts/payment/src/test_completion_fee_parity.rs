@@ -247,7 +247,7 @@ fn calculate_fee_matches_deducted_fee_including_risk_surcharge() {
     );
 
     // Preview: base 1% + large-amount 0.5% + new-customer 1% = 2.5% of 10_000.
-    let quoted = client.calculate_fee(&10_000, &merchant, &customer, &Currency::USDC);
+    let quoted = client.calculate_fee(&10_000, &merchant, &customer, &Currency::USDC, &token_addr);
     assert_eq!(quoted, 250);
 
     client.complete_payment(&admin, &payment_id);
@@ -266,6 +266,6 @@ fn calculate_fee_has_no_risk_surcharge_when_unconfigured() {
     let merchant = Address::generate(&env);
 
     // No RiskFeeConfig set → only the 1% base fee is quoted.
-    let quoted = client.calculate_fee(&10_000, &merchant, &customer, &Currency::BTC);
+    let quoted = client.calculate_fee(&10_000, &merchant, &customer, &Currency::BTC, &token_addr);
     assert_eq!(quoted, 100);
 }
