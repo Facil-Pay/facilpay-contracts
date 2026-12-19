@@ -1794,7 +1794,14 @@ pub enum RefundExtKey {
     // Issue #915: present (true) while a merchant allows only one open refund
     // request per payment.
     SingleOpenRequest(Address),
+    // Issue #998: refund already announced by `announce_sla_warnings`, and the
+    // next refund ID that `announce_sla_warnings` will scan.
+    RefundSlaWarned(u64),
+    SlaWarningCursor,
 }
+
+/// Maximum refund IDs examined by a single `announce_sla_warnings` call (#998).
+const SLA_WARNING_SCAN_LIMIT: u64 = 200;
 
 // Issue #807: emitted when a merchant sets a category refund percentage cap.
 #[contractevent]
@@ -1926,6 +1933,16 @@ pub struct RefundSlaAutoApproved {
     pub merchant: Address,
     pub sla_deadline: u64,
     pub approved_at: u64,
+}
+
+/// Event emitted once per refund when its response SLA deadline is within the
+/// warning window passed to `announce_sla_warnings` (#998).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefundSlaWarning {
+    pub refund_id: u64,
+    pub merchant: Address,
+    pub sla_deadline: u64,
 }
 
 /// Event emitted when the response SLA configuration changes. `merchant` is
@@ -11157,6 +11174,89 @@ impl RefundContract {
         }
 
         results
+    }
+
+    /// Emit `RefundSlaWarning` for `Requested` refunds whose response SLA
+    /// deadline is at most `within_seconds` away (#998).
+    ///
+    /// Permissionless, intended for keeper bots. Each refund is warned at most
+    /// once. Scanning resumes where the previous call stopped and examines at
+    /// most `SLA_WARNING_SCAN_LIMIT` refund IDs per call, so iteration is bounded.
+    ///
+    /// # Arguments
+    /// * `within_seconds` - Warn about deadlines no further away than this many seconds.
+    /// * `limit` - Maximum number of warnings to emit in this call.
+    ///
+    /// # Errors
+    /// Returns `ContractPaused` or `FunctionPaused` if the contract is paused.
+    pub fn announce_sla_warnings(
+        env: Env,
+        within_seconds: u64,
+        limit: u32,
+    ) -> Result<Vec<u64>, Error> {
+        Self::require_not_paused(&env, "announce_sla_warnings")?;
+
+        let now = env.ledger().timestamp();
+        let horizon = now.saturating_add(within_seconds);
+        let total: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::RefundCounter)
+            .unwrap_or(0);
+        let mut id: u64 = env
+            .storage()
+            .instance()
+            .get(&RefundExtKey::SlaWarningCursor)
+            .unwrap_or(1);
+        if id == 0 || id > total {
+            id = 1;
+        }
+
+        let mut warned = Vec::new(&env);
+        let mut scanned = 0u64;
+        while scanned < SLA_WARNING_SCAN_LIMIT && id <= total && warned.len() < limit {
+            if let Some(deadline) = env
+                .storage()
+                .instance()
+                .get::<RefundExtKey, u64>(&RefundExtKey::RefundSlaDeadline(id))
+            {
+                let already_warned = env
+                    .storage()
+                    .instance()
+                    .has(&RefundExtKey::RefundSlaWarned(id));
+                if now < deadline && deadline <= horizon && !already_warned {
+                    if let Some(refund) = env
+                        .storage()
+                        .instance()
+                        .get::<DataKey, Refund>(&DataKey::Refund(id))
+                    {
+                        if refund.status == RefundStatus::Requested {
+                            env.storage()
+                                .instance()
+                                .set(&RefundExtKey::RefundSlaWarned(id), &true);
+                            RefundSlaWarning {
+                                refund_id: id,
+                                merchant: refund.merchant,
+                                sla_deadline: deadline,
+                            }
+                            .publish(&env);
+                            warned.push_back(id);
+                        }
+                    }
+                }
+            }
+            id += 1;
+            scanned += 1;
+        }
+
+        if id > total {
+            id = 1;
+        }
+        env.storage()
+            .instance()
+            .set(&RefundExtKey::SlaWarningCursor, &id);
+
+        Ok(warned)
     }
 
     // ── Arbitrator availability toggle ────────────────────────────────────

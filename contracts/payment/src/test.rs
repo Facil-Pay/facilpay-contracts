@@ -90,7 +90,7 @@ fn test_immediate_mode_bypasses_accumulation() {
     token::Client::new(&env, &token).approve(&customer, &contract_id, &50, &10000);
 
     // Merchant opts into Immediate payouts
-    client.set_payout_schedule(&merchant, &PayoutFrequency::Immediate, &token);
+    client.set_payout_schedule(&merchant, &PayoutFrequency::Immediate, &token, &0);
 
     // Schedule a payment and execute it
     env.ledger().set_timestamp(1000);
@@ -118,7 +118,7 @@ fn test_batch_accumulation_and_premature_trigger() {
     token::Client::new(&env, &token).approve(&customer, &contract_id, &123, &10000);
 
     // Merchant opts into daily payouts
-    client.set_payout_schedule(&merchant, &PayoutFrequency::Daily, &token);
+    client.set_payout_schedule(&merchant, &PayoutFrequency::Daily, &token, &0);
 
     // Schedule and execute a payment — should accumulate
     env.ledger().set_timestamp(2000);
@@ -151,7 +151,7 @@ fn test_trigger_advances_period_and_resets_accumulated() {
     token::StellarAssetClient::new(&env, &token).mint(&customer, &500);
     token::Client::new(&env, &token).approve(&customer, &contract_id, &500, &10000);
 
-    client.set_payout_schedule(&merchant, &PayoutFrequency::Daily, &token);
+    client.set_payout_schedule(&merchant, &PayoutFrequency::Daily, &token, &0);
 
     // Accumulate some funds
     env.ledger().set_timestamp(3000);
@@ -185,7 +185,7 @@ fn test_complete_payment_honors_payout_schedule() {
     token::StellarAssetClient::new(&env, &token).mint(&customer, &250);
     token::Client::new(&env, &token).approve(&customer, &contract_id, &250, &10000);
 
-    client.set_payout_schedule(&merchant, &PayoutFrequency::Daily, &token);
+    client.set_payout_schedule(&merchant, &PayoutFrequency::Daily, &token, &0);
 
     let payment_id = client.create_payment(
         &customer,

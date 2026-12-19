@@ -4,9 +4,19 @@ use crate::{
     EscrowStatus, Error, MerchantAcceptance, MultiSigConfig, ThirdPartyResolver,
 };
 use soroban_sdk::{
-    testutils::{Address as _, Ledger},
-    token, Address, Env, Vec,
+    testutils::{Address as _, Events, Ledger},
+    token, Address, Env, Symbol, TryFromVal, Vec,
 };
+
+fn has_event(env: &Env, name: &str) -> bool {
+    let expected = Symbol::new(env, name);
+    env.events().all().iter().any(|(_, topics, _)| {
+        topics
+            .get(0)
+            .and_then(|t| Symbol::try_from_val(env, &t).ok())
+            .is_some_and(|s| s == expected)
+    })
+}
 
 fn setup() -> (
     Env,
@@ -48,7 +58,12 @@ fn test_assign_third_party_resolver_by_customer() {
     let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
 
     // Customer assigns a third-party resolver
-    client.assign_third_party_resolver(&customer, &escrow_id, &resolver);
+    client.assign_third_party_resolver(
+        &customer,
+        &escrow_id,
+        &resolver,
+        &(env.ledger().timestamp() + 1000),
+    );
 
     let resolver_info = client.get_third_party_resolver(&escrow_id);
     assert!(resolver_info.is_some());
@@ -69,7 +84,12 @@ fn test_assign_third_party_resolver_by_merchant() {
     let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
 
     // Merchant assigns a third-party resolver
-    client.assign_third_party_resolver(&merchant, &escrow_id, &resolver);
+    client.assign_third_party_resolver(
+        &merchant,
+        &escrow_id,
+        &resolver,
+        &(env.ledger().timestamp() + 1000),
+    );
 
     let resolver_info = client.get_third_party_resolver(&escrow_id);
     assert!(resolver_info.is_some());
@@ -87,7 +107,12 @@ fn test_assign_resolver_fails_for_unauthorized_party() {
     let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
 
     // Unauthorized party cannot assign resolver
-    let result = client.try_assign_third_party_resolver(&unauthorized, &escrow_id, &resolver);
+    let result = client.try_assign_third_party_resolver(
+        &unauthorized,
+        &escrow_id,
+        &resolver,
+        &(env.ledger().timestamp() + 1000),
+    );
     assert!(result.is_err());
     match result.err() {
         Some(Ok(err)) => {
@@ -105,7 +130,12 @@ fn test_assign_resolver_fails_if_resolver_is_customer() {
     let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
 
     // Customer cannot be the resolver
-    let result = client.try_assign_third_party_resolver(&customer, &escrow_id, &customer);
+    let result = client.try_assign_third_party_resolver(
+        &customer,
+        &escrow_id,
+        &customer,
+        &(env.ledger().timestamp() + 1000),
+    );
     assert!(result.is_err());
     match result.err() {
         Some(Ok(err)) => {
@@ -126,7 +156,12 @@ fn test_assign_resolver_fails_if_resolver_is_merchant() {
     let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
 
     // Merchant cannot be the resolver
-    let result = client.try_assign_third_party_resolver(&merchant, &escrow_id, &merchant);
+    let result = client.try_assign_third_party_resolver(
+        &merchant,
+        &escrow_id,
+        &merchant,
+        &(env.ledger().timestamp() + 1000),
+    );
     assert!(result.is_err());
     match result.err() {
         Some(Ok(err)) => {
@@ -150,7 +185,12 @@ fn test_third_party_resolver_can_resolve_dispute() {
     let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
 
     // Assign third-party resolver
-    client.assign_third_party_resolver(&customer, &escrow_id, &resolver);
+    client.assign_third_party_resolver(
+        &customer,
+        &escrow_id,
+        &resolver,
+        &(env.ledger().timestamp() + 1000),
+    );
 
     // Customer disputes
     client.dispute_escrow(&customer, &escrow_id);
@@ -172,7 +212,12 @@ fn test_third_party_resolver_resolves_in_favor_of_customer() {
     let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
 
     // Assign third-party resolver
-    client.assign_third_party_resolver(&merchant, &escrow_id, &resolver);
+    client.assign_third_party_resolver(
+        &merchant,
+        &escrow_id,
+        &resolver,
+        &(env.ledger().timestamp() + 1000),
+    );
 
     // Merchant disputes
     client.dispute_escrow(&merchant, &escrow_id);
@@ -185,6 +230,120 @@ fn test_third_party_resolver_resolves_in_favor_of_customer() {
 }
 
 #[test]
+fn test_assign_resolver_rejects_past_deadline() {
+    let (env, client, _admin, customer, merchant, token) = setup();
+    let resolver = Address::generate(&env);
+
+    env.ledger().set_timestamp(1000);
+
+    let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
+
+    let result = client.try_assign_third_party_resolver(&customer, &escrow_id, &resolver, &1000);
+    match result.err() {
+        Some(Ok(err)) => {
+            let converted: Result<Error, _> = err.try_into();
+            assert_eq!(
+                converted.unwrap(),
+                Error::Action(ActionError::InvalidResolverDeadline)
+            );
+        }
+        _ => panic!("Expected InvalidResolverDeadline error"),
+    }
+}
+
+#[test]
+fn test_revert_to_admin_resolution_before_deadline_fails() {
+    let (env, client, _admin, customer, merchant, token) = setup();
+    let resolver = Address::generate(&env);
+
+    env.ledger().set_timestamp(1000);
+
+    let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
+    client.assign_third_party_resolver(&customer, &escrow_id, &resolver, &2000);
+    client.dispute_escrow(&customer, &escrow_id);
+
+    // At exactly `resolve_by` the deadline has not yet passed.
+    env.ledger().set_timestamp(2000);
+    let result = client.try_revert_to_admin_resolution(&escrow_id);
+    match result.err() {
+        Some(Ok(err)) => {
+            let converted: Result<Error, _> = err.try_into();
+            assert_eq!(
+                converted.unwrap(),
+                Error::Action(ActionError::ResolverDeadlineNotPassed)
+            );
+        }
+        _ => panic!("Expected ResolverDeadlineNotPassed error"),
+    }
+    assert!(client.get_third_party_resolver(&escrow_id).is_some());
+}
+
+#[test]
+fn test_revert_to_admin_resolution_after_deadline_restores_admin() {
+    let (env, client, admin, customer, merchant, token) = setup();
+    let resolver = Address::generate(&env);
+
+    env.ledger().set_timestamp(1000);
+
+    let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
+    client.assign_third_party_resolver(&customer, &escrow_id, &resolver, &2000);
+    client.dispute_escrow(&customer, &escrow_id);
+
+    env.ledger().set_timestamp(2001);
+    client.revert_to_admin_resolution(&escrow_id);
+
+    assert!(client.get_third_party_resolver(&escrow_id).is_none());
+    assert!(has_event(&env, "resolver_deadline_missed"));
+
+    // Admin can now resolve the dispute.
+    client.resolve_dispute(&admin, &escrow_id, &true);
+    assert_eq!(client.get_escrow(&escrow_id).status, EscrowStatus::Released);
+}
+
+#[test]
+fn test_revert_to_admin_resolution_requires_disputed_escrow() {
+    let (env, client, _admin, customer, merchant, token) = setup();
+    let resolver = Address::generate(&env);
+
+    env.ledger().set_timestamp(1000);
+
+    let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
+    client.assign_third_party_resolver(&customer, &escrow_id, &resolver, &2000);
+
+    env.ledger().set_timestamp(3000);
+    let result = client.try_revert_to_admin_resolution(&escrow_id);
+    match result.err() {
+        Some(Ok(err)) => {
+            let converted: Result<Error, _> = err.try_into();
+            assert_eq!(converted.unwrap(), Error::Action(ActionError::NotDisputed));
+        }
+        _ => panic!("Expected NotDisputed error"),
+    }
+}
+
+#[test]
+fn test_revert_to_admin_resolution_without_resolver_fails() {
+    let (env, client, _admin, customer, merchant, token) = setup();
+
+    env.ledger().set_timestamp(1000);
+
+    let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
+    client.dispute_escrow(&customer, &escrow_id);
+
+    let result = client.try_revert_to_admin_resolution(&escrow_id);
+    match result.err() {
+        Some(Ok(err)) => {
+            let converted: Result<Error, _> = err.try_into();
+            assert_eq!(
+                converted.unwrap(),
+                Error::Action(ActionError::ResolverNotAssigned)
+            );
+        }
+        _ => panic!("Expected ResolverNotAssigned error"),
+    }
+}
+
+#[test]
 fn test_admin_cannot_resolve_when_third_party_resolver_assigned() {
     let (env, client, admin, customer, merchant, token) = setup();
     let resolver = Address::generate(&env);
@@ -194,7 +353,12 @@ fn test_admin_cannot_resolve_when_third_party_resolver_assigned() {
     let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
 
     // Assign third-party resolver
-    client.assign_third_party_resolver(&customer, &escrow_id, &resolver);
+    client.assign_third_party_resolver(
+        &customer,
+        &escrow_id,
+        &resolver,
+        &(env.ledger().timestamp() + 1000),
+    );
 
     // Customer disputes
     client.dispute_escrow(&customer, &escrow_id);
@@ -221,7 +385,12 @@ fn test_remove_third_party_resolver_by_customer() {
     let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
 
     // Assign resolver
-    client.assign_third_party_resolver(&customer, &escrow_id, &resolver);
+    client.assign_third_party_resolver(
+        &customer,
+        &escrow_id,
+        &resolver,
+        &(env.ledger().timestamp() + 1000),
+    );
     assert!(client.get_third_party_resolver(&escrow_id).is_some());
 
     // Customer removes resolver
@@ -239,7 +408,12 @@ fn test_remove_third_party_resolver_by_merchant() {
     let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
 
     // Assign resolver
-    client.assign_third_party_resolver(&customer, &escrow_id, &resolver);
+    client.assign_third_party_resolver(
+        &customer,
+        &escrow_id,
+        &resolver,
+        &(env.ledger().timestamp() + 1000),
+    );
 
     // Merchant removes resolver
     client.remove_third_party_resolver(&merchant, &escrow_id);
@@ -256,7 +430,12 @@ fn test_remove_third_party_resolver_by_admin() {
     let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
 
     // Assign resolver
-    client.assign_third_party_resolver(&customer, &escrow_id, &resolver);
+    client.assign_third_party_resolver(
+        &customer,
+        &escrow_id,
+        &resolver,
+        &(env.ledger().timestamp() + 1000),
+    );
 
     // Admin removes resolver
     client.remove_third_party_resolver(&admin, &escrow_id);
@@ -273,7 +452,12 @@ fn test_admin_can_resolve_after_resolver_removed() {
     let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
 
     // Assign and then remove resolver
-    client.assign_third_party_resolver(&customer, &escrow_id, &resolver);
+    client.assign_third_party_resolver(
+        &customer,
+        &escrow_id,
+        &resolver,
+        &(env.ledger().timestamp() + 1000),
+    );
     client.remove_third_party_resolver(&customer, &escrow_id);
 
     // Customer disputes
@@ -297,14 +481,24 @@ fn test_reassign_third_party_resolver() {
     let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
 
     // Assign first resolver
-    client.assign_third_party_resolver(&customer, &escrow_id, &resolver1);
+    client.assign_third_party_resolver(
+        &customer,
+        &escrow_id,
+        &resolver1,
+        &(env.ledger().timestamp() + 1000),
+    );
     let info = client.get_third_party_resolver(&escrow_id).unwrap();
     assert_eq!(info.resolver, resolver1);
 
     env.ledger().set_timestamp(2000);
 
     // Reassign to second resolver
-    client.assign_third_party_resolver(&merchant, &escrow_id, &resolver2);
+    client.assign_third_party_resolver(
+        &merchant,
+        &escrow_id,
+        &resolver2,
+        &(env.ledger().timestamp() + 1000),
+    );
     let info = client.get_third_party_resolver(&escrow_id).unwrap();
     assert_eq!(info.resolver, resolver2);
     assert_eq!(info.assigned_by, merchant);
@@ -445,7 +639,12 @@ fn test_third_party_resolver_handles_partial_dispute() {
     let escrow_id = client.create_escrow(&customer, &merchant, &2000, &token, &5000, &0);
 
     // Assign third-party resolver
-    client.assign_third_party_resolver(&customer, &escrow_id, &resolver);
+    client.assign_third_party_resolver(
+        &customer,
+        &escrow_id,
+        &resolver,
+        &(env.ledger().timestamp() + 1000),
+    );
 
     let token_client = token::Client::new(&env, &token);
     let initial_merchant_balance = token_client.balance(&merchant);
@@ -804,7 +1003,12 @@ fn test_third_party_resolver_with_merchant_acceptance() {
     client.merchant_accept_escrow(&merchant, &escrow_id);
 
     // Assign third-party resolver
-    client.assign_third_party_resolver(&customer, &escrow_id, &resolver);
+    client.assign_third_party_resolver(
+        &customer,
+        &escrow_id,
+        &resolver,
+        &(env.ledger().timestamp() + 1000),
+    );
 
     // Customer disputes
     client.dispute_escrow(&customer, &escrow_id);
@@ -824,7 +1028,12 @@ fn test_mutual_cancel_with_third_party_resolver_assigned() {
     let escrow_id = client.create_escrow(&customer, &merchant, &500, &token, &5000, &0);
 
     // Assign third-party resolver
-    client.assign_third_party_resolver(&customer, &escrow_id, &resolver);
+    client.assign_third_party_resolver(
+        &customer,
+        &escrow_id,
+        &resolver,
+        &(env.ledger().timestamp() + 1000),
+    );
 
     let token_client = token::Client::new(&env, &token);
     let initial_customer_balance = token_client.balance(&customer);
@@ -882,7 +1091,12 @@ fn test_complete_workflow_third_party_resolution() {
     assert!(acceptance.is_some());
 
     // 3. Assign third-party resolver
-    client.assign_third_party_resolver(&merchant, &escrow_id, &resolver);
+    client.assign_third_party_resolver(
+        &merchant,
+        &escrow_id,
+        &resolver,
+        &(env.ledger().timestamp() + 1000),
+    );
     let resolver_info = client.get_third_party_resolver(&escrow_id);
     assert!(resolver_info.is_some());
     assert_eq!(resolver_info.unwrap().resolver, resolver);
