@@ -235,6 +235,8 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `EscrowedPaymentDisputed` | `escrowed_payment_disputed` | `payment_id: u64`<br>`raised_by: Address` | `dispute_escrowed_payment` |
 | `FeeCollected` | `fee_collected` | `payment_id: u64`<br>`fee_amount: i128`<br>`merchant: Address` | `deduct_fee` (internal, used by `complete_batch_payment`, `complete_conditional_payment`, `complete_payment`, `create_payment_batch_optimized`, `execute_action`, `execute_if_condition_met`, `execute_large_payment`) |
 | `FeeConfigUpdated` | `fee_config_updated` | `fee_bps: u32`<br>`treasury: Address` | `set_fee_config` |
+| `FeePromotionCancelled` | `fee_promotion_cancelled` | `cancelled_by: Address` | `cancel_fee_promotion` |
+| `FeePromotionScheduled` | `fee_promotion_scheduled` | `fee_bps: u32`<br>`starts_at: u64`<br>`ends_at: u64`<br>`scheduled_by: Address` | `schedule_fee_promotion` |
 | `FeeWaiverExpired` | `fee_waiver_expired` | `merchant: Address` | `get_fee_waiver` |
 | `FeeWaiverGranted` | `fee_waiver_granted` | `merchant: Address`<br>`waiver_bps: u32`<br>`valid_until: u64` | `grant_fee_waiver` |
 | `FeeWaiverRevoked` | `fee_waiver_revoked` | `merchant: Address`<br>`revoked_by: Address` | `revoke_fee_waiver` |
@@ -252,6 +254,7 @@ Source: [`contracts/payment/src/lib.rs`](../contracts/payment/src/lib.rs).
 | `MandateCreated` | `mandate_created` | `mandate_id: u64`<br>`customer: Address`<br>`merchant: Address`<br>`token: Address`<br>`max_per_charge: i128`<br>`max_total: i128`<br>`period_seconds: u64`<br>`max_per_period: i128`<br>`expires_at: u64` | `create_mandate` |
 | `MandateRevoked` | `mandate_revoked` | `mandate_id: u64`<br>`customer: Address`<br>`merchant: Address` | `revoke_mandate` |
 | `MaxOpenRequestsSet` | `max_open_requests_set` | `max_open_requests: u32`<br>`set_by: Address` | `set_max_open_requests` |
+| `MerchantCategorySet` | `merchant_category_set` | `merchant: Address`<br>`category: u32` | `set_merchant_category` |
 | `MerchantDeactivated` | `merchant_deactivated` | `merchant: Address`<br>`admin: Address` | `deactivate_merchant` |
 | `MerchantDefaultExpirySet` | `merchant_default_expiry_set` | `merchant: Address`<br>`seconds: u64` | `set_default_payment_expiry` |
 | `MerchantProfileUpdated` | `merchant_profile_updated` | `merchant: Address`<br>`name: String`<br>`metadata_hash: BytesN<32>` | `update_merchant_profile` |
