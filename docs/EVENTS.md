@@ -175,6 +175,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `SuccessorDesignated` | `successor_designated` | `successor: Address`<br>`activatable_after: u64` | `designate_successor` |
 | `TemplateCreated` | `template_created` | `template_id: u64`<br>`owner: Address` | `create_template` |
 | `TemplateDeactivated` | `template_deactivated` | `template_id: u64` | `deactivate_template` |
+| `TemplateUpdated` | `template_updated` | `template_id: u64`<br>`owner: Address`<br>`version: u32` | `update_template` |
 | `TenureBonusGranted` | `tenure_bonus_granted` | `escrow_id: u64`<br>`participant: Address`<br>`bonus: u32` | `apply_tenure_bonus` |
 | `TenureConfigUpdated` | `tenure_config_updated` | `base_score: u32`<br>`weight_per_day: u32`<br>`max_bonus_days: u32` | `set_tenure_reputation_config` |
 | `TermsAmendmentApproved` | `terms_amendment_approved` | `escrow_id: u64`<br>`amendment_index: u64`<br>`approved_by: Address` | `approve_terms_amendment` |
@@ -183,6 +184,7 @@ Source: [`contracts/escrow/src/lib.rs`](../contracts/escrow/src/lib.rs).
 | `TermsHashSet` | `terms_hash_set` | `escrow_id: u64`<br>`hash: BytesN<32>` | `set_terms_hash` |
 | `ThirdPartyResolverAssigned` | `third_party_resolver_assigned` | `escrow_id: u64`<br>`resolver: Address`<br>`assigned_by: Address` | `assign_third_party_resolver` |
 | `ThirdPartyResolverRemoved` | `third_party_resolver_removed` | `escrow_id: u64`<br>`resolver: Address` | `remove_third_party_resolver` |
+| `ResolverDeadlineMissed` | `resolver_deadline_missed` | `escrow_id: u64`<br>`resolver: Address`<br>`resolve_by: u64` | `revert_to_admin_resolution` |
 | `ThresholdUpdated` | `threshold_updated` | `escrow_id: u64`<br>`threshold_bps: u32` | `update_approval_threshold_bps` |
 | `TimeLockActionCancelled` | `time_lock_action_cancelled` | `action_id: u64`<br>`cancelled_by: Address` | `cancel_queued_action` |
 | `TimeLockActionExecuted` | `time_lock_action_executed` | `action_id: u64`<br>`escrow_id: u64`<br>`executed_at: u64` | `execute_queued_action` |
