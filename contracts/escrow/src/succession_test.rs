@@ -151,3 +151,98 @@ fn valid_succession_transfer_completes() {
     let plan = client.get_succession_plan().unwrap();
     assert!(plan.activated);
 }
+
+#[test]
+fn test_activated_succession_cannot_be_revoked() {
+    let (env, client, admin) = setup();
+    let successor = Address::generate(&env);
+
+    env.ledger().set_timestamp(18_000);
+    client.designate_successor(&admin, &successor, &100_u64);
+
+    env.ledger().set_timestamp(18_100);
+    client.activate_succession(&successor);
+
+    // Try to revoke after activation - should fail
+    let result = client.try_revoke_succession(&admin);
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_non_designated_successor_cannot_activate() {
+    let (env, client, admin) = setup();
+    let successor = Address::generate(&env);
+    let imposter = Address::generate(&env);
+
+    env.ledger().set_timestamp(20_000);
+    client.designate_successor(&admin, &successor, &100_u64);
+
+    env.ledger().set_timestamp(20_100);
+    let result = client.try_activate_succession(&imposter);
+    assert_eq!(result, Err(Ok(Error::Action(ActionError::NotAuthorized))));
+}
+
+#[test]
+fn test_succession_plan_replaced_after_revocation() {
+    let (env, client, admin) = setup();
+    let first_successor = Address::generate(&env);
+    let second_successor = Address::generate(&env);
+
+    // Designate first successor
+    env.ledger().set_timestamp(22_000);
+    client.designate_successor(&admin, &first_successor, &200_u64);
+
+    let plan = client.get_succession_plan().unwrap();
+    assert_eq!(plan.successor, first_successor);
+
+    // Revoke and designate a different successor
+    client.revoke_succession(&admin);
+    assert!(client.get_succession_plan().is_none());
+
+    env.ledger().set_timestamp(22_100);
+    client.designate_successor(&admin, &second_successor, &150_u64);
+
+    let new_plan = client.get_succession_plan().unwrap();
+    assert_eq!(new_plan.successor, second_successor);
+    assert_eq!(new_plan.designated_at, 22_100);
+    assert_eq!(new_plan.activatable_after, 22_250);
+}
+
+#[test]
+fn test_non_admin_cannot_designate_successor() {
+    let (env, client, _admin) = setup();
+    let non_admin = Address::generate(&env);
+    let successor = Address::generate(&env);
+
+    env.ledger().set_timestamp(24_000);
+    let result = client.try_designate_successor(&non_admin, &successor, &100_u64);
+    assert_eq!(result, Err(Ok(Error::Action(ActionError::NotAuthorized))));
+    assert!(client.get_succession_plan().is_none());
+}
+
+#[test]
+fn test_succession_delay_calculated_correctly() {
+    let (env, client, admin) = setup();
+    let successor = Address::generate(&env);
+
+    env.ledger().set_timestamp(26_000);
+    let delay_seconds = 500_u64;
+    client.designate_successor(&admin, &successor, &delay_seconds);
+
+    let plan = client.get_succession_plan().unwrap();
+    assert_eq!(plan.designated_at, 26_000);
+    assert_eq!(plan.activatable_after, 26_000 + delay_seconds);
+    assert_eq!(plan.activatable_after, 26_500);
+
+    // Verify activation fails 1 second before deadline
+    env.ledger().set_timestamp(26_499);
+    let result = client.try_activate_succession(&successor);
+    assert_eq!(result, Err(Ok(Error::Action(ActionError::NotReady))));
+
+    // Verify activation succeeds exactly at deadline
+    env.ledger().set_timestamp(26_500);
+    client.activate_succession(&successor);
+
+    let updated_plan = client.get_succession_plan().unwrap();
+    assert!(updated_plan.activated);
+}
