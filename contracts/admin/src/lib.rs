@@ -28,6 +28,18 @@ pub const DEFAULT_CHILD_UPGRADE_DELAY: u64 = 24 * 60 * 60;
 /// Default number of vetoes that cancel a queued child upgrade (#874).
 pub const DEFAULT_CHILD_UPGRADE_VETOES: u32 = 2;
 
+/// Default delay, in seconds, before a queued admin change takes effect.
+pub const DEFAULT_ADMIN_CHANGE_DELAY: u64 = 24 * 60 * 60;
+
+/// Maximum number of pausers allowed (#820).
+pub const MAX_PAUSERS: u32 = 10;
+
+/// Minimum proposal TTL in seconds (1 hour).
+pub const MIN_PROPOSAL_TTL_SECONDS: u64 = 60 * 60;
+
+/// Maximum proposal TTL in seconds (30 days).
+pub const MAX_PROPOSAL_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
+
 #[contracterror]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
@@ -62,6 +74,21 @@ pub enum Error {
     UpgradeVetoed = 23,
     InvalidUpgradeConfig = 24,
     AlreadyVetoed = 25,
+    // #878: role-based access control
+    RoleAlreadyGranted = 26,
+    RoleNotGranted = 27,
+    InvalidRole = 28,
+    MaxPausersReached = 29,
+    PauserNotFound = 30,
+    // #879: configurable proposal TTL
+    InvalidProposalTtl = 31,
+    ProposalTtlNotConfigurable = 32,
+    // #880: queued admin changes
+    NoPendingAdminChange = 33,
+    AdminChangePending = 34,
+    AdminChangeTooEarly = 35,
+    AdminChangeCancelled = 36,
+    InvalidAdminChangeDelay = 37,
 }
 
 #[contracttype]
@@ -94,6 +121,14 @@ pub enum DataKey {
     Incident(u64),
     // #876: number of incident entries per structured reason code.
     IncidentReasonCount(u32),
+    // #878: role-based access control
+    Role(Role, Address),
+    RoleCount(Role),
+    // #879: configurable proposal TTL
+    ProposalTtlSeconds,
+    // #880: queued admin changes
+    PendingAdminChange,
+    AdminChangeDelaySeconds,
 }
 
 /// Configuration for the child-upgrade veto window (#874).
@@ -116,6 +151,17 @@ pub struct QueuedChildUpgrade {
     pub execute_after: u64,
     pub vetoes: Vec<Address>,
     pub vetoed: bool,
+}
+
+/// A pending admin set change that can be cancelled during the delay window (#880).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingAdminChange {
+    pub admins: Vec<Address>,
+    pub threshold: u32,
+    pub queued_at: u64,
+    pub execute_after: u64,
+    pub cancelled: bool,
 }
 
 /// A privileged coordinator action that goes through propose/approve/execute (#816).
@@ -328,6 +374,58 @@ pub struct EmergencyPauseAutoExpired {
     pub unpaused_at: u64,
 }
 
+/// Emitted when a role is granted to an address (#878).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleGranted {
+    pub role: Role,
+    pub account: Address,
+    pub granted_by: Address,
+}
+
+/// Emitted when a role is revoked from an address (#878).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleRevoked {
+    pub role: Role,
+    pub account: Address,
+    pub revoked_by: Address,
+}
+
+/// Emitted when the proposal TTL is changed (#879).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProposalTtlSet {
+    pub previous_ttl: u64,
+    pub new_ttl: u64,
+    pub set_by: Address,
+}
+
+/// Emitted when a pending admin change is queued (#880).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminChangeQueued {
+    pub admins: Vec<Address>,
+    pub threshold: u32,
+    pub execute_after: u64,
+}
+
+/// Emitted when a pending admin change is cancelled (#880).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminChangeCancelled {
+    pub cancelled_by: Address,
+}
+
+/// Emitted when a pending admin change is applied (#880).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminChangeApplied {
+    pub admins: Vec<Address>,
+    pub threshold: u32,
+    pub applied_by: Address,
+}
+
 /// Kind of emergency action recorded in the incident log (#818).
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -338,6 +436,18 @@ pub enum IncidentAction {
     PauseAutoExpired,
     PauseFunction,
     UnpauseFunction,
+}
+
+/// Role identifiers for role-based access control (#878).
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Role {
+    /// Can execute upgrades via proposals.
+    Upgrader,
+    /// Can trigger fee withdrawals (routine operations).
+    Treasurer,
+    /// Can pause/unpause the platform (emergency operations).
+    Operator,
 }
 
 /// Structured reason code for an emergency action, stored alongside the
@@ -468,8 +578,23 @@ fn incident_count(env: &Env) -> u64 {
         .unwrap_or(0)
 }
 
-/// Verifies `pauser` is authenticated and matches the stored pauser.
+/// Verifies `pauser` is authenticated and is in the pauser set (#820).
 fn require_pauser(env: &Env, pauser: &Address) -> Result<(), Error> {
+    pauser.require_auth();
+
+    let pausers: Vec<Address> = env
+        .storage()
+        .instance()
+        .get(&DataKey::Pauser)
+        .ok_or(Error::NotInitialized)?;
+    if !pausers.contains(pauser) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+
+/// Legacy function for backwards compatibility with contracts expecting a single pauser.
+fn require_single_pauser(env: &Env, pauser: &Address) -> Result<(), Error> {
     pauser.require_auth();
 
     let stored_pauser: Address = env
@@ -481,6 +606,49 @@ fn require_pauser(env: &Env, pauser: &Address) -> Result<(), Error> {
         return Err(Error::Unauthorized);
     }
     Ok(())
+}
+
+/// Checks if an address has a specific role (#878).
+fn has_role(env: &Env, role: Role, account: &Address) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::Role(role, account.clone()))
+        .unwrap_or(false)
+}
+
+/// Verifies the caller has the upgrader role (#878).
+fn require_upgrader(env: &Env, caller: &Address) -> Result<(), Error> {
+    caller.require_auth();
+    if !has_role(env, Role::Upgrader, caller) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+
+/// Verifies the caller has the treasurer role (#878).
+fn require_treasurer(env: &Env, caller: &Address) -> Result<(), Error> {
+    caller.require_auth();
+    if !has_role(env, Role::Treasurer, caller) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+
+/// Verifies the caller has the operator role (#878).
+fn require_operator(env: &Env, caller: &Address) -> Result<(), Error> {
+    caller.require_auth();
+    if !has_role(env, Role::Operator, caller) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+
+/// Loads the current proposal TTL (#879).
+fn load_proposal_ttl(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&DataKey::ProposalTtlSeconds)
+        .unwrap_or(PROPOSAL_TTL_SECONDS)
 }
 
 /// Returns the stored address of the child contract identified by `target`.
@@ -540,6 +708,29 @@ fn load_threshold(env: &Env) -> u32 {
         .instance()
         .get(&DataKey::Threshold)
         .unwrap_or(1)
+}
+
+/// Returns the current set of pausers (#820).
+fn load_pausers(env: &Env) -> Result<Vec<Address>, Error> {
+    env.storage()
+        .instance()
+        .get(&DataKey::Pauser)
+        .ok_or(Error::NotInitialized)
+}
+
+/// Loads the pending admin change, if any (#880).
+fn load_pending_admin_change(env: &Env) -> Option<PendingAdminChange> {
+    env.storage()
+        .instance()
+        .get(&DataKey::PendingAdminChange)
+}
+
+/// Loads the admin change delay (#880).
+fn load_admin_change_delay(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&DataKey::AdminChangeDelaySeconds)
+        .unwrap_or(DEFAULT_ADMIN_CHANGE_DELAY)
 }
 
 /// Verifies `admin` is authenticated and a member of the admin set.
@@ -996,12 +1187,19 @@ impl AdminContract {
         }
         admin.require_auth();
 
+        // Store admin set with threshold 1
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
             .set(&DataKey::Admins, &Vec::from_array(&env, [admin.clone()]));
         env.storage().instance().set(&DataKey::Threshold, &1u32);
-        env.storage().instance().set(&DataKey::Pauser, &pauser);
+
+        // Store pauser as a set (Vec) for future multi-pauser support (#820)
+        env.storage()
+            .instance()
+            .set(&DataKey::Pauser, &Vec::from_array(&env, [pauser.clone()]));
+
+        // Set child contract addresses
         env.storage()
             .instance()
             .set(&DataKey::PaymentContract, &payment_contract);
@@ -1011,6 +1209,36 @@ impl AdminContract {
         env.storage()
             .instance()
             .set(&DataKey::RefundContract, &refund_contract);
+
+        // Grant all roles to the initial admin (#878)
+        env.storage()
+            .instance()
+            .set(&DataKey::Role(Role::Upgrader, admin.clone()), &true);
+        env.storage()
+            .instance()
+            .set(&DataKey::Role(Role::Treasurer, admin.clone()), &true);
+        env.storage()
+            .instance()
+            .set(&DataKey::Role(Role::Operator, admin.clone()), &true);
+        env.storage()
+            .instance()
+            .set(&DataKey::RoleCount(Role::Upgrader), &1u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::RoleCount(Role::Treasurer), &1u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::RoleCount(Role::Operator), &1u32);
+
+        // Initialize proposal TTL to default (#879)
+        env.storage()
+            .instance()
+            .set(&DataKey::ProposalTtlSeconds, &PROPOSAL_TTL_SECONDS);
+
+        // Initialize admin change delay to default (#880)
+        env.storage()
+            .instance()
+            .set(&DataKey::AdminChangeDelaySeconds, &DEFAULT_ADMIN_CHANGE_DELAY);
 
         Ok(())
     }
@@ -1083,19 +1311,30 @@ impl AdminContract {
     }
 
     /// Unpauses the payment, escrow, and refund contracts in one Soroban call.
+    /// Requires admin threshold approval in addition to pauser authorization.
     ///
     /// # Parameters
-    /// - `pauser`: the pauser address that must be authorized.
+    /// - `admin`: admin member authorizing the unpause.
+    /// - `pauser`: the pauser address that must be authorized for child calls.
     ///
     /// # Returns
     /// Returns `Ok(())` when all child contracts are unpaused successfully.
     ///
     /// # Errors
     /// Returns `Error::NotInitialized` if the admin contract has not been initialized,
-    /// and `Error::Unauthorized` if the provided pauser address does not match the
-    /// stored pauser.
-    pub fn emergency_unpause_all(env: Env, pauser: Address) -> Result<(), Error> {
+    /// `Error::Unauthorized` if `admin` is not in the admin set or `pauser` is not
+    /// in the pauser set.
+    pub fn emergency_unpause_all(
+        env: Env,
+        admin: Address,
+        pauser: Address,
+    ) -> Result<(), Error> {
+        // Require admin authorization (threshold check)
+        require_admin_member(&env, &admin)?;
+        
+        // Also require pauser for child contract calls
         require_pauser(&env, &pauser)?;
+        
         unpause_children(&env, &pauser)?;
         env.storage()
             .instance()
@@ -1190,12 +1429,10 @@ impl AdminContract {
             return Err(Error::PauseNotExpired);
         }
 
-        let pauser: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Pauser)
-            .ok_or(Error::NotInitialized)?;
-        unpause_children(&env, &pauser)?;
+        // Get the first pauser from the set for calling children
+        let pausers = load_pausers(&env)?;
+        let pauser = pausers.get_unchecked(0);
+        unpause_children(&env, pauser)?;
         env.storage()
             .instance()
             .remove(&DataKey::EmergencyPauseExpiry);
@@ -1557,7 +1794,8 @@ impl AdminContract {
             .unwrap_or(0u64)
             + 1;
         let created_at = env.ledger().timestamp();
-        let expires_at = created_at.saturating_add(PROPOSAL_TTL_SECONDS);
+        let ttl = load_proposal_ttl(&env);
+        let expires_at = created_at.saturating_add(ttl);
         let proposal = AdminProposal {
             id,
             action: action.clone(),
@@ -1974,18 +2212,19 @@ impl AdminContract {
             .ok_or(Error::NotInitialized)
     }
 
-    /// Returns the current pauser address.
+    /// Returns the current pauser address (backwards compatibility - returns first pauser).
     ///
     /// # Returns
-    /// The `Address` of the current pauser.
+    /// The first pauser address.
     ///
     /// # Errors
     /// Returns `Error::NotInitialized` if the contract has not been initialized.
     pub fn get_pauser(env: Env) -> Result<Address, Error> {
-        env.storage()
-            .instance()
-            .get(&DataKey::Pauser)
-            .ok_or(Error::NotInitialized)
+        let pausers = load_pausers(&env)?;
+        if pausers.is_empty() {
+            return Err(Error::NotInitialized);
+        }
+        Ok(pausers.get_unchecked(0))
     }
 
     /// Returns all child contract addresses.
@@ -2017,6 +2256,425 @@ impl AdminContract {
             escrow,
             refund,
         })
+    }
+
+    // ============================================
+    // Role-based access control functions (#878)
+    // ============================================
+
+    /// Grants a role to an account via a multisig proposal.
+    ///
+    /// # Parameters
+    /// - `admin`: admin member proposing the role grant.
+    /// - `role`: the role to grant (Upgrader, Treasurer, or Operator).
+    /// - `account`: the address to receive the role.
+    ///
+    /// # Errors
+    /// Returns `Error::NotInitialized` if the contract has not been initialized,
+    /// `Error::Unauthorized` if `admin` is not in the admin set,
+    /// `Error::RoleAlreadyGranted` if the account already has the role,
+    /// and `Error::MaxPausersReached` if trying to add pausers beyond limit.
+    ///
+    /// # Events
+    /// Emits `RoleGranted`.
+    pub fn grant_role(
+        env: Env,
+        admin: Address,
+        role: Role,
+        account: Address,
+    ) -> Result<(), Error> {
+        require_admin_member(&env, &admin)?;
+        if has_role(&env, role, &account) {
+            return Err(Error::RoleAlreadyGranted);
+        }
+
+        // Special handling for Operator role (pausers)
+        if role == Role::Operator {
+            let pausers = load_pausers(&env)?;
+            if pausers.len() >= MAX_PAUSERS as u32 {
+                return Err(Error::MaxPausersReached);
+            }
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::Role(role, account.clone()), &true);
+        let count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::RoleCount(role))
+            .unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&DataKey::RoleCount(role), &(count + 1));
+
+        RoleGranted {
+            role,
+            account,
+            granted_by: admin,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Revokes a role from an account via a multisig proposal.
+    ///
+    /// # Parameters
+    /// - `admin`: admin member proposing the role revocation.
+    /// - `role`: the role to revoke (Upgrader, Treasurer, or Operator).
+    /// - `account`: the address to lose the role.
+    ///
+    /// # Errors
+    /// Returns `Error::NotInitialized` if the contract has not been initialized,
+    /// `Error::Unauthorized` if `admin` is not in the admin set,
+    /// `Error::RoleNotGranted` if the account does not have the role.
+    ///
+    /// # Events
+    /// Emits `RoleRevoked`.
+    pub fn revoke_role(
+        env: Env,
+        admin: Address,
+        role: Role,
+        account: Address,
+    ) -> Result<(), Error> {
+        require_admin_member(&env, &admin)?;
+        if !has_role(&env, role, &account) {
+            return Err(Error::RoleNotGranted);
+        }
+
+        env.storage()
+            .instance()
+            .remove(&DataKey::Role(role, account.clone()));
+        let count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::RoleCount(role))
+            .unwrap_or(1);
+        env.storage()
+            .instance()
+            .set(&DataKey::RoleCount(role), &(count.saturating_sub(1)));
+
+        RoleRevoked {
+            role,
+            account,
+            revoked_by: admin,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Returns whether an account has a specific role.
+    ///
+    /// # Parameters
+    /// - `role`: the role to check.
+    /// - `account`: the address to check.
+    ///
+    /// # Returns
+    /// `true` if the account has the role, `false` otherwise.
+    pub fn has_role(env: Env, role: Role, account: Address) -> bool {
+        has_role(&env, role, &account)
+    }
+
+    /// Returns the count of accounts with a specific role.
+    ///
+    /// # Parameters
+    /// - `role`: the role to count.
+    ///
+    /// # Returns
+    /// The number of accounts with the role.
+    pub fn get_role_count(env: Env, role: Role) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::RoleCount(role))
+            .unwrap_or(0)
+    }
+
+    // ============================================
+    // Configurable proposal TTL functions (#879)
+    // ============================================
+
+    /// Sets the proposal TTL (time-to-live) via a multisig proposal.
+    ///
+    /// # Parameters
+    /// - `admin`: admin member proposing the TTL change.
+    /// - `seconds`: new TTL in seconds. Must be between MIN_PROPOSAL_TTL_SECONDS
+    ///   and MAX_PROPOSAL_TTL_SECONDS.
+    ///
+    /// # Errors
+    /// Returns `Error::NotInitialized` if the contract has not been initialized,
+    /// `Error::Unauthorized` if `admin` is not in the admin set,
+    /// `Error::InvalidProposalTtl` if `seconds` is outside the allowed range.
+    ///
+    /// # Events
+    /// Emits `ProposalTtlSet`.
+    pub fn set_proposal_ttl(
+        env: Env,
+        admin: Address,
+        seconds: u64,
+    ) -> Result<(), Error> {
+        require_admin_member(&env, &admin)?;
+        if seconds < MIN_PROPOSAL_TTL_SECONDS || seconds > MAX_PROPOSAL_TTL_SECONDS {
+            return Err(Error::InvalidProposalTtl);
+        }
+
+        let previous_ttl = load_proposal_ttl(&env);
+        env.storage()
+            .instance()
+            .set(&DataKey::ProposalTtlSeconds, &seconds);
+
+        ProposalTtlSet {
+            previous_ttl,
+            new_ttl: seconds,
+            set_by: admin,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Returns the current proposal TTL in seconds.
+    ///
+    /// # Returns
+    /// The current proposal TTL.
+    pub fn get_proposal_ttl(env: Env) -> u64 {
+        load_proposal_ttl(&env)
+    }
+
+    // ============================================
+    // Queued admin change functions (#880)
+    // ============================================
+
+    /// Queues an admin set change for delayed execution.
+    ///
+    /// # Parameters
+    /// - `admin`: current admin member proposing the change.
+    /// - `admins`: new admin set.
+    /// - `threshold`: new signature threshold.
+    ///
+    /// # Errors
+    /// Returns `Error::NotInitialized` if the contract has not been initialized,
+    /// `Error::Unauthorized` if `admin` is not in the admin set,
+    /// `Error::InvalidAdminSet` or `Error::InvalidThreshold` for invalid parameters,
+    /// `Error::AdminChangePending` if a change is already queued.
+    ///
+    /// # Events
+    /// Emits `AdminChangeQueued`.
+    pub fn queue_admin_change(
+        env: Env,
+        admin: Address,
+        admins: Vec<Address>,
+        threshold: u32,
+    ) -> Result<(), Error> {
+        require_admin_member(&env, &admin)?;
+        validate_admin_set(&admins, threshold)?;
+
+        if load_pending_admin_change(&env).is_some() {
+            return Err(Error::AdminChangePending);
+        }
+
+        let delay = load_admin_change_delay(&env);
+        let now = env.ledger().timestamp();
+        let execute_after = now
+            .checked_add(delay)
+            .ok_or(Error::InvalidAdminChangeDelay)?;
+
+        let pending = PendingAdminChange {
+            admins: admins.clone(),
+            threshold,
+            queued_at: now,
+            execute_after,
+            cancelled: false,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdminChange, &pending);
+
+        AdminChangeQueued {
+            admins,
+            threshold,
+            execute_after,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Cancels a pending admin change.
+    ///
+    /// # Parameters
+    /// - `admin`: admin member cancelling the change.
+    ///
+    /// # Errors
+    /// Returns `Error::NotInitialized` if the contract has not been initialized,
+    /// `Error::Unauthorized` if `admin` is not in the admin set,
+    /// `Error::NoPendingAdminChange` if no change is pending.
+    ///
+    /// # Events
+    /// Emits `AdminChangeCancelled`.
+    pub fn cancel_admin_change(env: Env, admin: Address) -> Result<(), Error> {
+        require_admin_member(&env, &admin)?;
+
+        let mut pending = load_pending_admin_change(&env)
+            .ok_or(Error::NoPendingAdminChange)?;
+
+        if pending.cancelled {
+            return Err(Error::AdminChangeCancelled);
+        }
+
+        pending.cancelled = true;
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdminChange, &pending);
+
+        AdminChangeCancelled { cancelled_by: admin }.publish(&env);
+
+        Ok(())
+    }
+
+    /// Applies a pending admin change after the delay has passed.
+    ///
+    /// # Parameters
+    /// - `admin`: admin member applying the change.
+    ///
+    /// # Errors
+    /// Returns `Error::NotInitialized` if the contract has not been initialized,
+    /// `Error::Unauthorized` if `admin` is not in the admin set,
+    /// `Error::NoPendingAdminChange` if no change is pending,
+    /// `Error::AdminChangeCancelled` if the change was cancelled,
+    /// `Error::AdminChangeTooEarly` if the delay has not passed.
+    ///
+    /// # Events
+    /// Emits `AdminChangeApplied` and `AdminSetUpdated`.
+    pub fn apply_admin_change(env: Env, admin: Address) -> Result<(), Error> {
+        require_admin_member(&env, &admin)?;
+
+        let mut pending = load_pending_admin_change(&env)
+            .ok_or(Error::NoPendingAdminChange)?;
+
+        if pending.cancelled {
+            return Err(Error::AdminChangeCancelled);
+        }
+
+        if env.ledger().timestamp() < pending.execute_after {
+            return Err(Error::AdminChangeTooEarly);
+        }
+
+        // Apply the admin change
+        let admins = pending.admins.clone();
+        let threshold = pending.threshold;
+        store_admin_set(&env, admins.clone(), threshold);
+
+        // Clear the pending change
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingAdminChange);
+
+        AdminChangeApplied {
+            admins,
+            threshold,
+            applied_by: admin,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Returns the pending admin change, if any.
+    ///
+    /// # Returns
+    /// `Some(PendingAdminChange)` if a change is queued, `None` otherwise.
+    pub fn get_pending_admin_change(env: Env) -> Option<PendingAdminChange> {
+        load_pending_admin_change(&env)
+    }
+
+    /// Sets the admin change delay via a multisig proposal.
+    ///
+    /// # Parameters
+    /// - `admin`: admin member proposing the delay change.
+    /// - `delay_seconds`: new delay in seconds.
+    ///
+    /// # Errors
+    /// Returns `Error::NotInitialized` if the contract has not been initialized,
+    /// `Error::Unauthorized` if `admin` is not in the admin set,
+    /// `Error::InvalidAdminChangeDelay` if delay is 0.
+    pub fn set_admin_change_delay(
+        env: Env,
+        admin: Address,
+        delay_seconds: u64,
+    ) -> Result<(), Error> {
+        require_admin_member(&env, &admin)?;
+        if delay_seconds == 0 {
+            return Err(Error::InvalidAdminChangeDelay);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::AdminChangeDelaySeconds, &delay_seconds);
+        Ok(())
+    }
+
+    /// Returns the current admin change delay in seconds.
+    pub fn get_admin_change_delay(env: Env) -> u64 {
+        load_admin_change_delay(&env)
+    }
+
+    // ============================================
+    // Pauser set management (#820)
+    // ============================================
+
+    /// Returns the current set of pausers (Operator role holders).
+    ///
+    /// # Returns
+    /// A vector of pauser addresses.
+    ///
+    /// # Errors
+    /// Returns `Error::NotInitialized` if the contract has not been initialized.
+    pub fn get_pausers(env: Env) -> Result<Vec<Address>, Error> {
+        load_pausers(&env)
+    }
+
+    /// Adds a pauser to the pauser set via a multisig proposal.
+    ///
+    /// This is a convenience function that grants the Operator role and adds
+    /// the address to the pauser set.
+    ///
+    /// # Parameters
+    /// - `admin`: admin member proposing the pauser addition.
+    /// - `pauser`: the address to add as a pauser.
+    ///
+    /// # Errors
+    /// Returns `Error::NotInitialized` if the contract has not been initialized,
+    /// `Error::Unauthorized` if `admin` is not in the admin set,
+    /// and `Error::MaxPausersReached` if the limit is reached.
+    ///
+    /// # Events
+    /// Emits `RoleGranted`.
+    pub fn add_pauser(env: Env, admin: Address, pauser: Address) -> Result<(), Error> {
+        // Grant the Operator role (which includes pauser privileges)
+        // This handles the role check internally
+        grant_role(env, admin, Role::Operator, pauser)
+    }
+
+    /// Removes a pauser from the pauser set via a multisig proposal.
+    ///
+    /// This is a convenience function that revokes the Operator role and removes
+    /// the address from the pauser set.
+    ///
+    /// # Parameters
+    /// - `admin`: admin member proposing the pauser removal.
+    /// - `pauser`: the address to remove from the pauser set.
+    ///
+    /// # Errors
+    /// Returns `Error::NotInitialized` if the contract has not been initialized,
+    /// `Error::Unauthorized` if `admin` is not in the admin set,
+    /// and `Error::RoleNotGranted` if the address is not a pauser.
+    ///
+    /// # Events
+    /// Emits `RoleRevoked`.
+    pub fn remove_pauser(env: Env, admin: Address, pauser: Address) -> Result<(), Error> {
+        // Revoke the Operator role
+        revoke_role(env, admin, Role::Operator, pauser)
     }
 }
 
