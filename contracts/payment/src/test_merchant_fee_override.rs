@@ -149,7 +149,9 @@ mod tests {
 
         assert_eq!(
             client.try_set_merchant_fee_override(&admin, &merchant, &50, &1_000),
-            Err(Ok(Error::FeatureExt(FeatureExtError::InvalidFeeOverrideExpiry)))
+            Err(Ok(Error::FeatureExt(
+                FeatureExtError::InvalidFeeOverrideExpiry
+            )))
         );
         assert!(client.get_merchant_fee_override(&merchant).is_none());
     }

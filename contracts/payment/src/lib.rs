@@ -646,6 +646,8 @@ pub enum MerchantDataKey {
     RollingReserveHeld(Address, Address),
     // Issue #965: monthly recurring revenue of active subscriptions, per (merchant, token)
     MrrTotal(Address, Address),
+    // Rolling reserve held across all merchants, per token (solvency reporting).
+    RollingReserveHeldTotal(Address),
 }
 
 // State and proposal data keys
@@ -1716,8 +1718,8 @@ pub struct SubscriptionCancelledWithReason {
 #[contracttype]
 pub struct SubscriptionOptions {
     pub trial_period_seconds: u64, // free trial duration in seconds (0 = no trial)
-    pub min_cycles: u64,           // successful charges required before cancelling is free (0 = none)
-    pub early_cancel_fee: i128,    // fee paid by the customer to the merchant if cancelled earlier
+    pub min_cycles: u64, // successful charges required before cancelling is free (0 = none)
+    pub early_cancel_fee: i128, // fee paid by the customer to the merchant if cancelled earlier
 }
 
 // Issue #968: minimum term commitment stored per subscription. Kept under its own
@@ -1725,7 +1727,7 @@ pub struct SubscriptionOptions {
 #[derive(Clone)]
 #[contracttype]
 pub struct SubscriptionCommitment {
-    pub min_cycles: u64,        // successful charges required before cancelling is free
+    pub min_cycles: u64, // successful charges required before cancelling is free
     pub early_cancel_fee: i128, // paid by the customer to the merchant if cancelled earlier
 }
 
@@ -4608,14 +4610,13 @@ impl PaymentContract {
         let end = cursor.saturating_add(limit as u64).min(last_id);
 
         for request_id in (cursor + 1)..=end {
-            let request: PaymentRequest =
-                match env
-                    .store()
-                    .get(&DataKey::Payment(PaymentKey::Request(request_id)))
-                {
-                    Some(r) => r,
-                    None => continue,
-                };
+            let request: PaymentRequest = match env
+                .store()
+                .get(&DataKey::Payment(PaymentKey::Request(request_id)))
+            {
+                Some(r) => r,
+                None => continue,
+            };
 
             if request.status != PaymentRequestStatus::Open
                 || request.expires_at == 0
@@ -4755,7 +4756,9 @@ impl PaymentContract {
 
         let count = tokens.len();
         if count == 0 || count > MAX_PAYMENT_LINK_TOKENS {
-            return Err(Error::PaymentLink(PaymentLinkError::InvalidPaymentLinkTokens));
+            return Err(Error::PaymentLink(
+                PaymentLinkError::InvalidPaymentLinkTokens,
+            ));
         }
         for (i, (token, amount)) in tokens.iter().enumerate() {
             if amount <= 0 {
@@ -4766,7 +4769,9 @@ impl PaymentContract {
             }
             for (earlier, _) in tokens.iter().take(i) {
                 if earlier == token {
-                    return Err(Error::PaymentLink(PaymentLinkError::InvalidPaymentLinkTokens));
+                    return Err(Error::PaymentLink(
+                        PaymentLinkError::InvalidPaymentLinkTokens,
+                    ));
                 }
             }
         }
@@ -4803,8 +4808,10 @@ impl PaymentContract {
 
         env.store()
             .set(&DataKey::Payment(PaymentKey::PaymentLink(link_id)), &link);
-        env.store()
-            .set(&DataKey::Payment(PaymentKey::PaymentLinkTokens(link_id)), &tokens);
+        env.store().set(
+            &DataKey::Payment(PaymentKey::PaymentLinkTokens(link_id)),
+            &tokens,
+        );
 
         MultiTokenPaymentLinkCreated {
             link_id,
@@ -5050,7 +5057,9 @@ impl PaymentContract {
             .get(&DataKey::Payment(PaymentKey::PaymentLink(link_id)))
             .ok_or(Error::Payment(PaymentError::PaymentLinkNotFound))?;
         if Self::is_multi_token_link(&env, link_id) {
-            return Err(Error::PaymentLink(PaymentLinkError::MultiTokenStatsRequired));
+            return Err(Error::PaymentLink(
+                PaymentLinkError::MultiTokenStatsRequired,
+            ));
         }
         Ok(Self::load_payment_link_stats(&env, &link))
     }
@@ -5709,6 +5718,7 @@ impl PaymentContract {
         ));
         let total: i128 = env.store().get(&held_key).unwrap_or(0);
         env.store().set(&held_key, &(total + held));
+        PaymentContract::adjust_rolling_reserve_total(env, token, held);
 
         (RollingReserveWithheld {
             merchant: merchant.clone(),
@@ -5934,9 +5944,10 @@ impl PaymentContract {
         merchant: Address,
         token: Address,
     ) -> Option<Vec<(Address, u32)>> {
-        env.store().get(&DataKey::Merchant(MerchantDataKey::PayoutSplit(
-            merchant, token,
-        )))
+        env.store()
+            .get(&DataKey::Merchant(MerchantDataKey::PayoutSplit(
+                merchant, token,
+            )))
     }
 
     /// Transfers a merchant payout of `amount` in `token`, applying the merchant's
@@ -6383,11 +6394,7 @@ impl PaymentContract {
             &DataKey::Customer(CustomerDataKey::Analytics(payment.customer.clone())),
             &c_analytics,
         );
-        PaymentContract::sync_loyalty_tier(
-            env,
-            payment.customer.clone(),
-            c_analytics.total_volume,
-        );
+        PaymentContract::sync_loyalty_tier(env, payment.customer.clone(), c_analytics.total_volume);
 
         PaymentContract::update_merchant_bucket(
             env,
@@ -7905,7 +7912,11 @@ impl PaymentContract {
                 first
             }
         };
-        if now <= first_referral.started_at.saturating_add(program.duration_seconds) {
+        if now
+            <= first_referral
+                .started_at
+                .saturating_add(program.duration_seconds)
+        {
             env.store().set(
                 &DataKey::Payment(PaymentKey::Referral(payment_id)),
                 &PaymentReferral {
@@ -10308,7 +10319,9 @@ impl PaymentContract {
             return Err(Error::Basic(BasicError::MetadataTooLarge));
         }
         if trial_seconds > MAX_TRIAL_DURATION {
-            return Err(Error::Subscription(SubscriptionError::MaxTrialDurationExceeded));
+            return Err(Error::Subscription(
+                SubscriptionError::MaxTrialDurationExceeded,
+            ));
         }
 
         let counter: u64 = env
@@ -10329,10 +10342,14 @@ impl PaymentContract {
             active: true,
             created_at: env.ledger().timestamp(),
         };
-        env.store()
-            .set(&DataKey::Subscription(SubscriptionKey::Plan(plan_id)), &plan);
-        env.store()
-            .set(&DataKey::Subscription(SubscriptionKey::PlanCounter), &plan_id);
+        env.store().set(
+            &DataKey::Subscription(SubscriptionKey::Plan(plan_id)),
+            &plan,
+        );
+        env.store().set(
+            &DataKey::Subscription(SubscriptionKey::PlanCounter),
+            &plan_id,
+        );
 
         // Index by merchant
         let count: u64 = env
@@ -10345,10 +10362,7 @@ impl PaymentContract {
             merchant.clone(),
             count / PLAN_PAGE_SIZE,
         ));
-        let mut page: Vec<u64> = env
-            .store()
-            .get(&page_key)
-            .unwrap_or_else(|| Vec::new(&env));
+        let mut page: Vec<u64> = env.store().get(&page_key).unwrap_or_else(|| Vec::new(&env));
         page.push_back(plan_id);
         env.store().set(&page_key, &page);
         env.store().set(
@@ -10401,8 +10415,10 @@ impl PaymentContract {
             return Err(Error::Plan(PlanError::PlanInactive));
         }
         plan.active = false;
-        env.store()
-            .set(&DataKey::Subscription(SubscriptionKey::Plan(plan_id)), &plan);
+        env.store().set(
+            &DataKey::Subscription(SubscriptionKey::Plan(plan_id)),
+            &plan,
+        );
         (PlanDeactivated { plan_id, merchant }).publish(&env);
         Ok(())
     }
@@ -10590,7 +10606,9 @@ impl PaymentContract {
                 .ok_or(Error::Subscription(SubscriptionError::NotAwaitingApproval))?;
 
             if now < pending.grace_ends_at {
-                return Err(Error::Subscription(SubscriptionError::RenewalAwaitingApproval));
+                return Err(Error::Subscription(
+                    SubscriptionError::RenewalAwaitingApproval,
+                ));
             }
 
             PaymentContract::enter_dunning(
@@ -11378,13 +11396,15 @@ impl PaymentContract {
     ) -> Result<i128, Error> {
         let overflow = || Error::Payment(PaymentError::BillingOverflow);
 
-        let tiers: Option<Vec<MeteredPriceTier>> = env
-            .store()
-            .get(&DataKey::Subscription(SubscriptionKey::MeteredTiers(
-                subscription_id,
-            )));
+        let tiers: Option<Vec<MeteredPriceTier>> =
+            env.store()
+                .get(&DataKey::Subscription(SubscriptionKey::MeteredTiers(
+                    subscription_id,
+                )));
         let Some(tiers) = tiers else {
-            return (units as i128).checked_mul(price_per_unit).ok_or_else(overflow);
+            return (units as i128)
+                .checked_mul(price_per_unit)
+                .ok_or_else(overflow);
         };
 
         let mut amount: i128 = 0;
@@ -11561,7 +11581,9 @@ impl PaymentContract {
                     &fee,
                 );
                 if !matches!(transferred, Ok(Ok(()))) {
-                    return Err(Error::Subscription(SubscriptionError::EarlyCancellationFeeUnpaid));
+                    return Err(Error::Subscription(
+                        SubscriptionError::EarlyCancellationFeeUnpaid,
+                    ));
                 }
                 (EarlyCancellationFeeCharged {
                     subscription_id,
@@ -12313,8 +12335,8 @@ impl PaymentContract {
 
                     if first <= limit {
                         let cycles = ((limit - first) / sub.interval + 1) as i128;
-                        next_30_days_due = next_30_days_due
-                            .saturating_add(sub.amount.saturating_mul(cycles));
+                        next_30_days_due =
+                            next_30_days_due.saturating_add(sub.amount.saturating_mul(cycles));
                     }
                 }
             }
@@ -13612,8 +13634,10 @@ impl PaymentContract {
         }
         Self::validate_bps(fee_bps)?;
 
-        env.store()
-            .set(&DataKey::Feature(FeatureKey::TokenFeeBps(token.clone())), &fee_bps);
+        env.store().set(
+            &DataKey::Feature(FeatureKey::TokenFeeBps(token.clone())),
+            &fee_bps,
+        );
         (TokenFeeBpsSet { token, fee_bps }).publish(&env);
         Ok(())
     }
@@ -15350,7 +15374,9 @@ impl PaymentContract {
     /// The MRR as `i128` in the token's smallest unit. Returns 0 if none exists.
     pub fn get_merchant_mrr(env: Env, merchant: Address, token: Address) -> i128 {
         env.store()
-            .get(&DataKey::Merchant(MerchantDataKey::MrrTotal(merchant, token)))
+            .get(&DataKey::Merchant(MerchantDataKey::MrrTotal(
+                merchant, token,
+            )))
             .unwrap_or(0)
     }
 
@@ -16309,7 +16335,8 @@ impl PaymentContract {
 
     /// Returns the fee category of `merchant`, or `None` if it has none (#962).
     pub fn get_merchant_category(env: Env, merchant: Address) -> Option<u32> {
-        env.store().get(&DataKey::Merchant(MerchantDataKey::Category(merchant)))
+        env.store()
+            .get(&DataKey::Merchant(MerchantDataKey::Category(merchant)))
     }
 
     /// Returns a page of the merchants assigned to `category` (#962).
@@ -16369,13 +16396,17 @@ impl PaymentContract {
         if fee_bps > 10000 {
             return Err(Error::Basic(BasicError::InvalidBps));
         }
-        env.store().set(&DataKey::Feature(FeatureKey::CategoryFeeBps(category)), &fee_bps);
+        env.store().set(
+            &DataKey::Feature(FeatureKey::CategoryFeeBps(category)),
+            &fee_bps,
+        );
         Ok(())
     }
 
     /// Returns the fee rate set for a merchant category, or `None` if unset (#962).
     pub fn get_category_fee_bps(env: Env, category: u32) -> Option<u32> {
-        env.store().get(&DataKey::Feature(FeatureKey::CategoryFeeBps(category)))
+        env.store()
+            .get(&DataKey::Feature(FeatureKey::CategoryFeeBps(category)))
     }
 
     /// Turns enforcement of the merchant registry on or off (#669).
@@ -16896,7 +16927,11 @@ impl PaymentContract {
             return;
         };
         let count_key = DataKey::Merchant(MerchantDataKey::CategoryCount(category));
-        let last_index = env.store().get::<u64>(&count_key).unwrap_or(0).saturating_sub(1);
+        let last_index = env
+            .store()
+            .get::<u64>(&count_key)
+            .unwrap_or(0)
+            .saturating_sub(1);
 
         if position != last_index {
             let last_key =
@@ -19222,7 +19257,9 @@ impl PaymentContract {
         let min_split: Option<i128> = env.store().get(&DataKey::Config(ConfigKey::MinSplitAmount));
         if let Some(min_amount) = min_split {
             for r in recipients.iter() {
-                let share = r.fixed_amount.unwrap_or((remainder * r.share_bps as i128) / 10000);
+                let share = r
+                    .fixed_amount
+                    .unwrap_or((remainder * r.share_bps as i128) / 10000);
                 if share < min_amount {
                     return Err(Error::Feature(FeatureError::BelowMinSplitAmount));
                 }
@@ -19515,7 +19552,11 @@ impl PaymentContract {
         let token_client = token::Client::new(&env, &payment.token);
         let contract_address = env.current_contract_address();
 
-        let fixed_total: i128 = config.recipients.iter().filter_map(|r| r.fixed_amount).sum();
+        let fixed_total: i128 = config
+            .recipients
+            .iter()
+            .filter_map(|r| r.fixed_amount)
+            .sum();
         let remainder = payment.amount - fixed_total;
         for recipient in config.recipients.iter() {
             let share = recipient
@@ -20272,6 +20313,110 @@ impl PaymentContract {
             .unwrap_or(0)
     }
 
+    /// Adds `delta` (negative to subtract) to the all-merchant rolling reserve
+    /// total for `token`, never letting it drop below zero.
+    fn adjust_rolling_reserve_total(env: &Env, token: &Address, delta: i128) {
+        let key = DataKey::Merchant(MerchantDataKey::RollingReserveHeldTotal(token.clone()));
+        let total: i128 = env.store().get(&key).unwrap_or(0);
+        let updated = total.saturating_add(delta).max(0);
+        if updated > 0 {
+            env.store().set(&key, &updated);
+        } else {
+            env.store().remove(&key);
+        }
+    }
+
+    /// Returns the amount of `token` this contract has recorded as owed to
+    /// others: rolling reserve held for all merchants in `token`, plus the
+    /// accumulated platform fees when `token` is the configured fee token.
+    ///
+    /// Used by the admin coordinator's `check_solvency`. Read-only.
+    ///
+    /// Note: rolling reserve withheld before this total existed is not
+    /// included until it is released.
+    pub fn get_token_liabilities(env: Env, token: Address) -> i128 {
+        let reserve: i128 = env
+            .store()
+            .get(&DataKey::Merchant(
+                MerchantDataKey::RollingReserveHeldTotal(token.clone()),
+            ))
+            .unwrap_or(0);
+        let fees: i128 = match env
+            .store()
+            .get::<FeeConfig>(&DataKey::Config(ConfigKey::FeeConfig))
+        {
+            Some(config) if config.fee_token == token => env
+                .store()
+                .get(&DataKey::Payment(PaymentKey::AccumulatedFees))
+                .unwrap_or(0),
+            _ => 0,
+        };
+        reserve.saturating_add(fees)
+    }
+
+    /// Admin withdraws every accumulated platform fee held in `token` to `to`.
+    ///
+    /// Unlike `withdraw_fees`, the destination is chosen by the caller, which
+    /// lets the admin coordinator sweep fees to a treasury of its choosing.
+    ///
+    /// # Arguments
+    /// * `admin` - A multisig admin (must authorize).
+    /// * `token` - The token to withdraw; only the configured fee token holds fees.
+    /// * `to` - The address that receives the fees.
+    ///
+    /// # Returns
+    /// The amount transferred; `0` when `token` is not the fee token or no
+    /// fees have accumulated.
+    ///
+    /// # Errors
+    /// * `MultiSigNotInitialized` / `Unauthorized` - caller is not an admin.
+    /// * `FeeConfigNotFound` - no fee configuration has been set.
+    ///
+    /// # Events
+    /// Emits `FeesWithdrawn` when an amount is transferred.
+    pub fn withdraw_fees_to(
+        env: Env,
+        admin: Address,
+        token: Address,
+        to: Address,
+    ) -> Result<i128, Error> {
+        admin.require_auth();
+        let multisig: MultiSigConfig = env
+            .store()
+            .get(&DataKey::Config(ConfigKey::MultiSigConfig))
+            .ok_or(Error::Basic(BasicError::MultiSigNotInitialized))?;
+        if !multisig.admins.contains(&admin) {
+            return Err(Error::Basic(BasicError::Unauthorized));
+        }
+        let fee_config: FeeConfig = env
+            .store()
+            .get(&DataKey::Config(ConfigKey::FeeConfig))
+            .ok_or(Error::Feature(FeatureError::FeeConfigNotFound))?;
+        if fee_config.fee_token != token {
+            return Ok(0);
+        }
+        let accumulated: i128 = env
+            .store()
+            .get(&DataKey::Payment(PaymentKey::AccumulatedFees))
+            .unwrap_or(0);
+        if accumulated <= 0 {
+            return Ok(0);
+        }
+        env.store()
+            .set(&DataKey::Payment(PaymentKey::AccumulatedFees), &0i128);
+        token::Client::new(&env, &token).transfer(
+            &env.current_contract_address(),
+            &to,
+            &accumulated,
+        );
+        (FeesWithdrawn {
+            amount: accumulated,
+            treasury: to,
+        })
+        .publish(&env);
+        Ok(accumulated)
+    }
+
     /// Returns the merchant's unreleased rolling reserve slices, oldest first,
     /// up to `MAX_RESERVE_RELEASE_SLICES` entries.
     pub fn get_rolling_reserve_slices(env: Env, merchant: Address) -> Vec<RollingReserveSlice> {
@@ -20372,6 +20517,7 @@ impl PaymentContract {
             } else {
                 env.store().remove(&held_key);
             }
+            Self::adjust_rolling_reserve_total(&env, &token, -amount);
             Self::transfer_merchant_payout(&env, &merchant, &token, amount);
             (RollingReserveReleased {
                 merchant: merchant.clone(),
@@ -21786,4 +21932,3 @@ mod test_renewal_ceiling;
 
 #[cfg(test)]
 mod test_merchant_mrr;
-

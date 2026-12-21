@@ -43,13 +43,7 @@ fn test_schedule_series_creates_linked_payments() {
     let (client, _id, _admin, merchant, customer, token) = setup(&env);
 
     let series_id = client.schedule_payment_series(
-        &customer,
-        &merchant,
-        &token,
-        &100i128,
-        &5_000u64,
-        &1_000u64,
-        &3u32,
+        &customer, &merchant, &token, &100i128, &5_000u64, &1_000u64, &3u32,
     );
     assert_eq!(series_id, 1);
 
@@ -93,13 +87,7 @@ fn test_schedule_series_count_bounds() {
     let (client, _id, _admin, merchant, customer, token) = setup(&env);
 
     let zero = client.try_schedule_payment_series(
-        &customer,
-        &merchant,
-        &token,
-        &100i128,
-        &5_000u64,
-        &1_000u64,
-        &0u32,
+        &customer, &merchant, &token, &100i128, &5_000u64, &1_000u64, &0u32,
     );
     assert_eq!(
         zero,
@@ -140,13 +128,7 @@ fn test_schedule_series_invalid_inputs_rejected() {
     let (client, _id, _admin, merchant, customer, token) = setup(&env);
 
     let zero_interval = client.try_schedule_payment_series(
-        &customer,
-        &merchant,
-        &token,
-        &100i128,
-        &5_000u64,
-        &0u64,
-        &2u32,
+        &customer, &merchant, &token, &100i128, &5_000u64, &0u64, &2u32,
     );
     assert_eq!(
         zero_interval,
@@ -154,13 +136,7 @@ fn test_schedule_series_invalid_inputs_rejected() {
     );
 
     let zero_amount = client.try_schedule_payment_series(
-        &customer,
-        &merchant,
-        &token,
-        &0i128,
-        &5_000u64,
-        &1_000u64,
-        &2u32,
+        &customer, &merchant, &token, &0i128, &5_000u64, &1_000u64, &2u32,
     );
     assert_eq!(
         zero_amount,
@@ -168,13 +144,7 @@ fn test_schedule_series_invalid_inputs_rejected() {
     );
 
     let past = client.try_schedule_payment_series(
-        &customer,
-        &merchant,
-        &token,
-        &100i128,
-        &1_000u64,
-        &1_000u64,
-        &2u32,
+        &customer, &merchant, &token, &100i128, &1_000u64, &1_000u64, &2u32,
     );
     assert_eq!(
         past,
@@ -191,13 +161,7 @@ fn test_cancel_series_refunds_unexecuted_payments() {
     let token_client = token::Client::new(&env, &token);
 
     let series_id = client.schedule_payment_series(
-        &customer,
-        &merchant,
-        &token,
-        &100i128,
-        &5_000u64,
-        &1_000u64,
-        &3u32,
+        &customer, &merchant, &token, &100i128, &5_000u64, &1_000u64, &3u32,
     );
     // Payment 2 is cancelled on its own, so the series must not refund it twice.
     client.cancel_scheduled_payment(&customer, &2u64);
@@ -235,13 +199,7 @@ fn test_cancel_series_authorization() {
     let (client, _id, admin, merchant, customer, token) = setup(&env);
 
     let series_id = client.schedule_payment_series(
-        &customer,
-        &merchant,
-        &token,
-        &100i128,
-        &5_000u64,
-        &1_000u64,
-        &2u32,
+        &customer, &merchant, &token, &100i128, &5_000u64, &1_000u64, &2u32,
     );
 
     let stranger = Address::generate(&env);
@@ -260,20 +218,16 @@ fn test_cancel_series_twice_rejected() {
     let (client, _id, _admin, merchant, customer, token) = setup(&env);
 
     let series_id = client.schedule_payment_series(
-        &customer,
-        &merchant,
-        &token,
-        &100i128,
-        &5_000u64,
-        &1_000u64,
-        &2u32,
+        &customer, &merchant, &token, &100i128, &5_000u64, &1_000u64, &2u32,
     );
     client.cancel_payment_series(&customer, &series_id);
 
     let result = client.try_cancel_payment_series(&customer, &series_id);
     assert_eq!(
         result,
-        Err(Ok(Error::FeatureExt(FeatureExtError::SeriesAlreadyCancelled)))
+        Err(Ok(Error::FeatureExt(
+            FeatureExtError::SeriesAlreadyCancelled
+        )))
     );
 }
 

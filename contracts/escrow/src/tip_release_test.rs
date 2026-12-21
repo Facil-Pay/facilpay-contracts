@@ -80,7 +80,10 @@ fn test_release_with_tip_pays_tip_from_customer_fee_exempt() {
     // Fee is 2.5% of the escrow amount only; the tip is not charged a fee.
     let fee = ESCROW_AMOUNT * 250 / 10_000;
     assert_eq!(s.token_client.balance(&fee_recipient), fee);
-    assert_eq!(s.token_client.balance(&s.merchant), ESCROW_AMOUNT - fee + TIP);
+    assert_eq!(
+        s.token_client.balance(&s.merchant),
+        ESCROW_AMOUNT - fee + TIP
+    );
     assert_eq!(s.token_client.balance(&s.customer), 0);
     assert!(s.client.is_escrow_released(&escrow_id));
 }
@@ -93,7 +96,10 @@ fn test_release_with_tip_rejects_non_positive_tip() {
     let result = s
         .client
         .try_release_escrow_with_tip(&s.customer, &escrow_id, &0_i128);
-    assert_eq!(result, Err(Ok(Error::Action(ActionError::InvalidTipAmount))));
+    assert_eq!(
+        result,
+        Err(Ok(Error::Action(ActionError::InvalidTipAmount)))
+    );
     assert!(!s.client.is_escrow_released(&escrow_id));
 }
 

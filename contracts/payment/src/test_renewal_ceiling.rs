@@ -120,7 +120,9 @@ fn test_unapproved_renewal_enters_dunning_after_grace_period() {
     let result = client.try_execute_recurring_payment(&sub_id);
     assert_eq!(
         result,
-        Err(Ok(Error::Subscription(SubscriptionError::RenewalAwaitingApproval)))
+        Err(Ok(Error::Subscription(
+            SubscriptionError::RenewalAwaitingApproval
+        )))
     );
 
     // Once the grace period has passed it enters the dunning flow.
@@ -187,7 +189,9 @@ fn test_renewal_approval_errors() {
     // Nothing is awaiting approval yet.
     assert_eq!(
         client.try_approve_pending_renewal(&customer, &sub_id),
-        Err(Ok(Error::Subscription(SubscriptionError::NotAwaitingApproval)))
+        Err(Ok(Error::Subscription(
+            SubscriptionError::NotAwaitingApproval
+        )))
     );
 
     client.set_renewal_ceiling(&customer, &sub_id, &400i128);
