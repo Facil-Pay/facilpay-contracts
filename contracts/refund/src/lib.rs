@@ -256,6 +256,26 @@ pub enum VoucherKey {
     MergedInto(u64),
 }
 
+/// Storage keys for voucher redemption history, notice-period reserve
+/// withdrawals and per-merchant refund pauses. Kept apart from the older key
+/// enums so none of them approaches the 50-variant spec limit.
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub enum RefundAuxKey {
+    // Ring buffer of a voucher's redemptions: (voucher_id, slot).
+    VoucherRedemption(u64, u32),
+    // Total redemptions ever recorded for a voucher (not capped).
+    VoucherRedemptionCount(u64),
+    // Admin-set notice period, in seconds, for reserve withdrawals.
+    ReserveWithdrawalNotice,
+    ReserveWithdrawalCounter,
+    ReserveWithdrawal(u64),
+    // Sum of pending (requested, not executed or cancelled) withdrawals per (merchant, token).
+    PendingReserveWithdrawals(Address, Address),
+    // Present while new refund requests for the merchant are paused.
+    MerchantRefundPause(Address),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[contracttype]
 pub enum TokenKey {
@@ -450,6 +470,14 @@ pub enum AuxError {
     TooManyNonRefundableReasons = 103,
     // Issue #907: arbitrator recusal
     RecusalAfterVote = 104,
+    // Notice-period reserve withdrawals
+    ReserveWithdrawalNoticeRequired = 105,
+    ReserveWithdrawalNotFound = 106,
+    ReserveWithdrawalNotReady = 107,
+    // Per-merchant refund pause
+    MerchantRefundsPaused = 108,
+    MerchantRefundsAlreadyPaused = 109,
+    MerchantRefundsNotPaused = 110,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1398,6 +1426,8 @@ pub struct RefundPolicy {
     pub created_at: u64,
     pub updated_at: u64,
     pub default_window_seconds: u64,
+    /// Hash of the human-readable refund terms shown to customers, if any.
+    pub terms_hash: Option<BytesN<32>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2265,6 +2295,100 @@ pub struct RefundPolicyChangeActivated {
     pub effective_at: u64,
 }
 
+/// One recorded voucher redemption.
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct VoucherRedemption {
+    pub voucher_id: u64,
+    pub amount: i128,
+    pub remaining_balance: i128,
+    pub timestamp: u64,
+    /// Payment the voucher was redeemed against; `None` for partial
+    /// redemptions made without one (`redeem_voucher_amount`).
+    pub payment_id: Option<u64>,
+}
+
+/// A requested reserve withdrawal waiting out the notice period.
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct ReserveWithdrawalRequest {
+    pub withdrawal_id: u64,
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub requested_at: u64,
+    pub executable_at: u64,
+}
+
+/// Why and when an admin paused new refund requests for a merchant.
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct MerchantRefundPause {
+    pub reason_code: u32,
+    pub paused_at: u64,
+    pub paused_by: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReserveWithdrawalNoticeSet {
+    pub seconds: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReserveWithdrawalRequested {
+    pub withdrawal_id: u64,
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub executable_at: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReserveWithdrawalExecuted {
+    pub withdrawal_id: u64,
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub new_balance: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReserveWithdrawalCancelled {
+    pub withdrawal_id: u64,
+    pub merchant: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefundPolicyTermsHashSet {
+    pub merchant: Address,
+    pub terms_hash: Option<BytesN<32>>,
+    pub version: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantRefundPaused {
+    pub merchant: Address,
+    pub reason_code: u32,
+    pub paused_by: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MerchantRefundUnpaused {
+    pub merchant: Address,
+    /// The reason code the pause was placed with.
+    pub reason_code: u32,
+    pub unpaused_by: Address,
+}
+
 #[contract]
 pub struct RefundContract;
 
@@ -2314,6 +2438,7 @@ impl RefundContract {
             created_at: env.ledger().timestamp(),
             updated_at: env.ledger().timestamp(),
             default_window_seconds: 30 * 24 * 60 * 60, // 30 days
+            terms_hash: None,
         };
         env.storage()
             .instance()
@@ -2520,6 +2645,12 @@ impl RefundContract {
         Self::require_not_paused(&env, "request_refund")?;
         // Require merchant authentication
         merchant.require_auth();
+
+        // New requests stop while the admin pauses this merchant's refunds;
+        // requests already open keep moving through approval and processing.
+        if Self::is_merchant_refunds_paused(&env, &merchant) {
+            return Err(Error::Aux(AuxError::MerchantRefundsPaused));
+        }
 
         // Issue #191: validate token against supported registry if registry is non-empty
         let token_count: u64 = env
@@ -3551,6 +3682,8 @@ impl RefundContract {
     /// Returns `ReserveBelowMinimum` if the withdrawal breaches the minimum.
     /// Returns `ThirdPartyReserveLocked` if the withdrawal would dip into
     /// unreleased third-party contributions (#920).
+    /// Returns `ReserveWithdrawalNoticeRequired` if the admin set a withdrawal
+    /// notice period; use `request_reserve_withdrawal` instead.
     pub fn withdraw_refund_reserve(
         env: Env,
         merchant: Address,
@@ -3562,21 +3695,14 @@ impl RefundContract {
         if amount <= 0 {
             return Err(Error::Core(CoreError::InvalidAmount));
         }
+        if Self::get_reserve_withdrawal_notice(env.clone()) > 0 {
+            return Err(Error::Aux(AuxError::ReserveWithdrawalNoticeRequired));
+        }
 
         let balance = Self::get_refund_reserve(env.clone(), merchant.clone(), token.clone());
-        if amount > balance {
-            return Err(Error::Ext(ExtError::InsufficientRefundReserve));
-        }
+        // Amounts already requested under the notice period stay reserved.
+        Self::check_reserve_withdrawable(&env, &merchant, &token, balance, amount, true)?;
         let new_balance = balance - amount;
-        let min_amount = Self::get_min_refund_reserve(env.clone(), merchant.clone(), token.clone());
-        if new_balance < min_amount {
-            return Err(Error::Ext(ExtError::ReserveBelowMinimum));
-        }
-        // Issue #920: platform-funded amounts stay locked until the admin releases them.
-        let locked = Self::get_locked_refund_reserve(env.clone(), merchant.clone(), token.clone());
-        if new_balance < locked {
-            return Err(Error::Core(CoreError::ThirdPartyReserveLocked));
-        }
 
         // Issue #647: Extend TTL on persistent entry reads (if they exist)
         if env
@@ -5468,6 +5594,7 @@ impl RefundContract {
             created_at: env.ledger().timestamp(),
             updated_at: env.ledger().timestamp(),
             default_window_seconds: 30 * 24 * 60 * 60,
+            terms_hash: Self::current_terms_hash(&env, &merchant),
         };
 
         Self::set_requires_admin_approval_inner(&env, &merchant, true);
@@ -6587,6 +6714,8 @@ impl RefundContract {
             created_at: now,
             updated_at: now,
             default_window_seconds: 30 * 24 * 60 * 60,
+            // Changing the tiers keeps the terms the merchant already linked.
+            terms_hash: Self::current_terms_hash(&env, &merchant),
         };
 
         Self::write_versioned_policy(&env, &merchant, &policy, now, merchant.clone());
@@ -6818,9 +6947,9 @@ impl RefundContract {
         scheduled: &ScheduledRefundPolicy,
         existing: Option<RefundPolicy>,
     ) -> RefundPolicy {
-        let (created_at, default_window_seconds) = match existing {
-            Some(p) => (p.created_at, p.default_window_seconds),
-            None => (scheduled.effective_at, 30 * 24 * 60 * 60),
+        let (created_at, default_window_seconds, terms_hash) = match existing {
+            Some(p) => (p.created_at, p.default_window_seconds, p.terms_hash),
+            None => (scheduled.effective_at, 30 * 24 * 60 * 60, None),
         };
         RefundPolicy {
             merchant: scheduled.merchant.clone(),
@@ -6829,7 +6958,62 @@ impl RefundContract {
             created_at,
             updated_at: scheduled.effective_at,
             default_window_seconds,
+            terms_hash,
         }
+    }
+
+    /// The terms hash on the merchant's stored policy, if any.
+    fn current_terms_hash(env: &Env, merchant: &Address) -> Option<BytesN<32>> {
+        env.storage()
+            .instance()
+            .get::<_, RefundPolicy>(&DataKey::RefundPolicy(merchant.clone()))
+            .and_then(|p| p.terms_hash)
+    }
+
+    /// Link the merchant's refund policy to a hash of its human-readable
+    /// terms, or clear the link with `None`. A change writes a new policy
+    /// version; setting the hash already in place changes nothing.
+    ///
+    /// # Returns
+    /// The merchant's policy version after the call.
+    ///
+    /// # Errors
+    /// Returns `PolicyNotFound` if the merchant has no refund policy.
+    pub fn set_refund_policy_terms_hash(
+        env: Env,
+        merchant: Address,
+        terms_hash: Option<BytesN<32>>,
+    ) -> Result<u32, Error> {
+        merchant.require_auth();
+        // Record a change that already came due first, so history stays ordered.
+        Self::apply_due_scheduled_policy(&env, &merchant);
+
+        let mut policy: RefundPolicy = env
+            .storage()
+            .instance()
+            .get(&DataKey::RefundPolicy(merchant.clone()))
+            .ok_or(Error::Core(CoreError::PolicyNotFound))?;
+        if policy.terms_hash == terms_hash {
+            return Ok(env
+                .storage()
+                .instance()
+                .get(&PolicyKey::RefundPolicyVersionCount(merchant))
+                .unwrap_or(0));
+        }
+
+        let now = env.ledger().timestamp();
+        policy.terms_hash = terms_hash.clone();
+        policy.updated_at = now;
+        let version = Self::write_versioned_policy(&env, &merchant, &policy, now, merchant.clone());
+
+        (RefundPolicyTermsHashSet {
+            merchant,
+            terms_hash,
+            version,
+        })
+        .publish(&env);
+
+        Ok(version)
     }
 
     // ── Issue #134: Policy versioning query functions ──────────────────────
@@ -12585,6 +12769,7 @@ impl RefundContract {
             .instance()
             .remove(&VoucherKey::RemainingBalance(voucher_id));
         Self::release_voucher_liability(&env, &voucher, balance, true);
+        Self::record_voucher_redemption(&env, voucher_id, balance, 0, Some(payment_id));
 
         Ok(())
     }
@@ -12623,6 +12808,32 @@ impl RefundContract {
         amount: i128,
     ) -> Result<i128, Error> {
         Self::require_not_paused(&env, "redeem_voucher_amount")?;
+        Self::redeem_voucher_amount_inner(env, customer, voucher_id, amount, None)
+    }
+
+    /// Same as `redeem_voucher_amount`, but records `payment_id` (the
+    /// payment the credit is spent on) in the voucher's redemption history.
+    ///
+    /// # Errors
+    /// The same errors as `redeem_voucher_amount`.
+    pub fn redeem_voucher_amount_for_payment(
+        env: Env,
+        customer: Address,
+        voucher_id: u64,
+        amount: i128,
+        payment_id: u64,
+    ) -> Result<i128, Error> {
+        Self::require_not_paused(&env, "redeem_voucher_amount_for_payment")?;
+        Self::redeem_voucher_amount_inner(env, customer, voucher_id, amount, Some(payment_id))
+    }
+
+    fn redeem_voucher_amount_inner(
+        env: Env,
+        customer: Address,
+        voucher_id: u64,
+        amount: i128,
+        payment_id: Option<u64>,
+    ) -> Result<i128, Error> {
         customer.require_auth();
 
         if amount <= 0 {
@@ -12674,6 +12885,7 @@ impl RefundContract {
             env.storage().instance().set(&balance_key, &remaining);
         }
         Self::release_voucher_liability(&env, &voucher, amount, remaining == 0);
+        Self::record_voucher_redemption(&env, voucher_id, amount, remaining, payment_id);
 
         VoucherAmountRedeemed {
             voucher_id,
@@ -13735,6 +13947,477 @@ impl RefundContract {
             .get(&VoucherKey::MergedInto(voucher_id))
     }
 
+    // ── Voucher redemption history ────────────────────────────────────────
+
+    /// Redemptions kept per voucher; older ones are overwritten.
+    const MAX_VOUCHER_REDEMPTION_HISTORY: u32 = 20;
+
+    /// Append a redemption to the voucher's bounded history. History is keyed
+    /// by voucher ID, so a merged voucher starts its own history and the
+    /// consumed sources keep theirs.
+    fn record_voucher_redemption(
+        env: &Env,
+        voucher_id: u64,
+        amount: i128,
+        remaining_balance: i128,
+        payment_id: Option<u64>,
+    ) {
+        let count_key = RefundAuxKey::VoucherRedemptionCount(voucher_id);
+        let count: u64 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let slot = (count % Self::MAX_VOUCHER_REDEMPTION_HISTORY as u64) as u32;
+        let entry_key = RefundAuxKey::VoucherRedemption(voucher_id, slot);
+        let entry = VoucherRedemption {
+            voucher_id,
+            amount,
+            remaining_balance,
+            timestamp: env.ledger().timestamp(),
+            payment_id,
+        };
+        env.storage().persistent().set(&entry_key, &entry);
+        Self::extend_aux_ttl(env, &entry_key);
+        env.storage().persistent().set(&count_key, &(count + 1));
+        Self::extend_aux_ttl(env, &count_key);
+    }
+
+    /// Total redemptions ever recorded for a voucher, including ones that no
+    /// longer fit in the bounded history.
+    pub fn get_voucher_redemption_count(env: Env, voucher_id: u64) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&RefundAuxKey::VoucherRedemptionCount(voucher_id))
+            .unwrap_or(0)
+    }
+
+    /// A page of a voucher's retained redemptions, oldest first. At most
+    /// `MAX_VOUCHER_REDEMPTION_HISTORY` of the most recent redemptions are
+    /// kept; `offset` counts from the oldest retained one, and `limit` is
+    /// capped at `MAX_VOUCHER_REDEMPTION_HISTORY`.
+    ///
+    /// # Errors
+    /// Returns `VoucherNotFound` if the voucher does not exist.
+    pub fn get_voucher_redemptions(
+        env: Env,
+        voucher_id: u64,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<VoucherRedemption>, Error> {
+        if !env
+            .storage()
+            .instance()
+            .has(&VoucherKey::Voucher(voucher_id))
+        {
+            return Err(Error::Ext(ExtError::VoucherNotFound));
+        }
+
+        let max = Self::MAX_VOUCHER_REDEMPTION_HISTORY as u64;
+        let total = Self::get_voucher_redemption_count(env.clone(), voucher_id);
+        let retained = total.min(max);
+        let oldest = total - retained;
+        let start = (offset as u64).min(retained);
+        let end = start
+            .saturating_add(limit.min(Self::MAX_VOUCHER_REDEMPTION_HISTORY) as u64)
+            .min(retained);
+
+        let mut page = Vec::new(&env);
+        for i in start..end {
+            let slot = ((oldest + i) % max) as u32;
+            if let Some(entry) = env
+                .storage()
+                .persistent()
+                .get::<_, VoucherRedemption>(&RefundAuxKey::VoucherRedemption(voucher_id, slot))
+            {
+                page.push_back(entry);
+            }
+        }
+        Ok(page)
+    }
+
+    // ── Notice-period refund reserve withdrawals ──────────────────────────
+
+    /// Set how long, in seconds, a merchant must wait between requesting and
+    /// executing a reserve withdrawal. Admin-only. While it is non-zero,
+    /// `withdraw_refund_reserve` is refused. Requests already made keep the
+    /// execution time they were given. Emits `ReserveWithdrawalNoticeSet`.
+    ///
+    /// # Errors
+    /// Returns `Unauthorized` if the caller is not the admin.
+    pub fn set_reserve_withdrawal_notice(
+        env: Env,
+        admin: Address,
+        seconds: u64,
+    ) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        env.storage()
+            .instance()
+            .set(&RefundAuxKey::ReserveWithdrawalNotice, &seconds);
+        (ReserveWithdrawalNoticeSet { seconds }).publish(&env);
+        Ok(())
+    }
+
+    /// The reserve withdrawal notice period in seconds (0 if none).
+    pub fn get_reserve_withdrawal_notice(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&RefundAuxKey::ReserveWithdrawalNotice)
+            .unwrap_or(0)
+    }
+
+    /// Sum of the merchant's pending withdrawal requests for `token`.
+    pub fn get_pending_reserve_withdrawals(env: Env, merchant: Address, token: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&RefundAuxKey::PendingReserveWithdrawals(merchant, token))
+            .unwrap_or(0)
+    }
+
+    /// How much more of its reserve the merchant may request to withdraw:
+    /// the balance less pending requests, the admin minimum and any locked
+    /// third-party funds (never negative).
+    pub fn get_available_refund_reserve(env: Env, merchant: Address, token: Address) -> i128 {
+        let balance = Self::get_refund_reserve(env.clone(), merchant.clone(), token.clone());
+        let pending =
+            Self::get_pending_reserve_withdrawals(env.clone(), merchant.clone(), token.clone());
+        let min_amount = Self::get_min_refund_reserve(env.clone(), merchant.clone(), token.clone());
+        let locked = Self::get_locked_refund_reserve(env, merchant, token);
+        (balance - pending - min_amount.max(locked)).max(0)
+    }
+
+    /// Get a pending reserve withdrawal request.
+    pub fn get_reserve_withdrawal(
+        env: Env,
+        withdrawal_id: u64,
+    ) -> Option<ReserveWithdrawalRequest> {
+        env.storage()
+            .persistent()
+            .get(&RefundAuxKey::ReserveWithdrawal(withdrawal_id))
+    }
+
+    /// Check that `amount` can leave a reserve holding `balance`. With
+    /// `count_pending`, amounts already requested are treated as gone.
+    fn check_reserve_withdrawable(
+        env: &Env,
+        merchant: &Address,
+        token: &Address,
+        balance: i128,
+        amount: i128,
+        count_pending: bool,
+    ) -> Result<(), Error> {
+        let pending = if count_pending {
+            Self::get_pending_reserve_withdrawals(env.clone(), merchant.clone(), token.clone())
+        } else {
+            0
+        };
+        let free = balance - pending;
+        if amount > free {
+            return Err(Error::Ext(ExtError::InsufficientRefundReserve));
+        }
+        let left = free - amount;
+        let min_amount = Self::get_min_refund_reserve(env.clone(), merchant.clone(), token.clone());
+        if left < min_amount {
+            return Err(Error::Ext(ExtError::ReserveBelowMinimum));
+        }
+        // Issue #920: platform-funded amounts stay locked until the admin releases them.
+        let locked = Self::get_locked_refund_reserve(env.clone(), merchant.clone(), token.clone());
+        if left < locked {
+            return Err(Error::Core(CoreError::ThirdPartyReserveLocked));
+        }
+        Ok(())
+    }
+
+    fn set_pending_reserve_withdrawals(
+        env: &Env,
+        merchant: &Address,
+        token: &Address,
+        pending: i128,
+    ) {
+        let key = RefundAuxKey::PendingReserveWithdrawals(merchant.clone(), token.clone());
+        if pending <= 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &pending);
+            Self::extend_aux_ttl(env, &key);
+        }
+    }
+
+    /// Ask to withdraw `amount` from the merchant's refund reserve once the
+    /// notice period has passed. The amount is reserved at once: it no longer
+    /// counts toward what later requests or immediate withdrawals may take,
+    /// but stays in the reserve (and can still fund refunds) until executed.
+    /// Emits `ReserveWithdrawalRequested`.
+    ///
+    /// # Returns
+    /// The withdrawal request ID.
+    ///
+    /// # Errors
+    /// Returns `InvalidAmount` if `amount` is not positive.
+    /// Returns `InsufficientRefundReserve` if `amount` exceeds the balance
+    /// not already requested.
+    /// Returns `ReserveBelowMinimum` if the request would breach the minimum.
+    /// Returns `ThirdPartyReserveLocked` if it would dip into locked funds.
+    pub fn request_reserve_withdrawal(
+        env: Env,
+        merchant: Address,
+        token: Address,
+        amount: i128,
+    ) -> Result<u64, Error> {
+        Self::require_not_paused(&env, "request_reserve_withdrawal")?;
+        merchant.require_auth();
+        if amount <= 0 {
+            return Err(Error::Core(CoreError::InvalidAmount));
+        }
+
+        let balance = Self::get_refund_reserve(env.clone(), merchant.clone(), token.clone());
+        Self::check_reserve_withdrawable(&env, &merchant, &token, balance, amount, true)?;
+
+        let now = env.ledger().timestamp();
+        let executable_at = now.saturating_add(Self::get_reserve_withdrawal_notice(env.clone()));
+        let withdrawal_id: u64 = env
+            .storage()
+            .instance()
+            .get::<_, u64>(&RefundAuxKey::ReserveWithdrawalCounter)
+            .unwrap_or(0)
+            + 1;
+        env.storage()
+            .instance()
+            .set(&RefundAuxKey::ReserveWithdrawalCounter, &withdrawal_id);
+
+        let request = ReserveWithdrawalRequest {
+            withdrawal_id,
+            merchant: merchant.clone(),
+            token: token.clone(),
+            amount,
+            requested_at: now,
+            executable_at,
+        };
+        let key = RefundAuxKey::ReserveWithdrawal(withdrawal_id);
+        env.storage().persistent().set(&key, &request);
+        Self::extend_aux_ttl(&env, &key);
+
+        let pending =
+            Self::get_pending_reserve_withdrawals(env.clone(), merchant.clone(), token.clone());
+        Self::set_pending_reserve_withdrawals(&env, &merchant, &token, pending + amount);
+
+        (ReserveWithdrawalRequested {
+            withdrawal_id,
+            merchant,
+            token,
+            amount,
+            executable_at,
+        })
+        .publish(&env);
+
+        Ok(withdrawal_id)
+    }
+
+    /// Pay out a reserve withdrawal request whose notice period has passed.
+    /// The reserve is checked again: refunds may have drawn it down since
+    /// the request. Emits `ReserveWithdrawalExecuted` and `RefundReserveWithdrawn`.
+    ///
+    /// # Returns
+    /// The reserve balance after the withdrawal.
+    ///
+    /// # Errors
+    /// Returns `ReserveWithdrawalNotFound` if there is no such pending request.
+    /// Returns `Unauthorized` if `merchant` did not make the request.
+    /// Returns `ReserveWithdrawalNotReady` before the notice period has passed.
+    /// Returns `InsufficientRefundReserve`, `ReserveBelowMinimum` or
+    /// `ThirdPartyReserveLocked` if the reserve no longer covers it.
+    pub fn execute_reserve_withdrawal(
+        env: Env,
+        merchant: Address,
+        withdrawal_id: u64,
+    ) -> Result<i128, Error> {
+        Self::require_not_paused(&env, "execute_reserve_withdrawal")?;
+        merchant.require_auth();
+
+        let key = RefundAuxKey::ReserveWithdrawal(withdrawal_id);
+        let request: ReserveWithdrawalRequest = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::Aux(AuxError::ReserveWithdrawalNotFound))?;
+        if request.merchant != merchant {
+            return Err(Error::Core(CoreError::Unauthorized));
+        }
+        if env.ledger().timestamp() < request.executable_at {
+            return Err(Error::Aux(AuxError::ReserveWithdrawalNotReady));
+        }
+
+        let token = request.token.clone();
+        let amount = request.amount;
+        let balance = Self::get_refund_reserve(env.clone(), merchant.clone(), token.clone());
+        // Other pending requests don't block this one: it was reserved first.
+        Self::check_reserve_withdrawable(&env, &merchant, &token, balance, amount, false)?;
+        let new_balance = balance - amount;
+
+        env.storage().persistent().remove(&key);
+        let pending =
+            Self::get_pending_reserve_withdrawals(env.clone(), merchant.clone(), token.clone());
+        Self::set_pending_reserve_withdrawals(&env, &merchant, &token, pending - amount);
+        Self::set_refund_reserve(&env, &merchant, &token, new_balance);
+        token::Client::new(&env, &token).transfer(
+            &env.current_contract_address(),
+            &merchant,
+            &amount,
+        );
+
+        (ReserveWithdrawalExecuted {
+            withdrawal_id,
+            merchant: merchant.clone(),
+            token: token.clone(),
+            amount,
+            new_balance,
+        })
+        .publish(&env);
+        (RefundReserveWithdrawn {
+            merchant,
+            token,
+            amount,
+            new_balance,
+        })
+        .publish(&env);
+
+        Ok(new_balance)
+    }
+
+    /// Cancel a pending reserve withdrawal request, returning its amount to
+    /// the available reserve. Emits `ReserveWithdrawalCancelled`.
+    ///
+    /// # Errors
+    /// Returns `ReserveWithdrawalNotFound` if there is no such pending request.
+    /// Returns `Unauthorized` if `merchant` did not make the request.
+    pub fn cancel_reserve_withdrawal(
+        env: Env,
+        merchant: Address,
+        withdrawal_id: u64,
+    ) -> Result<(), Error> {
+        merchant.require_auth();
+        let key = RefundAuxKey::ReserveWithdrawal(withdrawal_id);
+        let request: ReserveWithdrawalRequest = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::Aux(AuxError::ReserveWithdrawalNotFound))?;
+        if request.merchant != merchant {
+            return Err(Error::Core(CoreError::Unauthorized));
+        }
+
+        env.storage().persistent().remove(&key);
+        let pending = Self::get_pending_reserve_withdrawals(
+            env.clone(),
+            merchant.clone(),
+            request.token.clone(),
+        );
+        Self::set_pending_reserve_withdrawals(
+            &env,
+            &merchant,
+            &request.token,
+            pending - request.amount,
+        );
+
+        (ReserveWithdrawalCancelled {
+            withdrawal_id,
+            merchant,
+            token: request.token,
+            amount: request.amount,
+        })
+        .publish(&env);
+
+        Ok(())
+    }
+
+    // ── Per-merchant refund pause ─────────────────────────────────────────
+
+    /// Stop new refund requests for one merchant (e.g. while offboarding it)
+    /// without pausing the whole contract. Refunds already requested keep
+    /// moving through approval, arbitration and processing. Admin-only.
+    /// Emits `MerchantRefundPaused`.
+    ///
+    /// # Errors
+    /// Returns `Unauthorized` if the caller is not the admin.
+    /// Returns `MerchantRefundsAlreadyPaused` if the merchant is already paused.
+    pub fn pause_merchant_refunds(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+        reason_code: u32,
+    ) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        let key = RefundAuxKey::MerchantRefundPause(merchant.clone());
+        if env.storage().instance().has(&key) {
+            return Err(Error::Aux(AuxError::MerchantRefundsAlreadyPaused));
+        }
+        let state = MerchantRefundPause {
+            reason_code,
+            paused_at: env.ledger().timestamp(),
+            paused_by: admin.clone(),
+        };
+        env.storage().instance().set(&key, &state);
+
+        (MerchantRefundPaused {
+            merchant,
+            reason_code,
+            paused_by: admin,
+        })
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Let a paused merchant receive new refund requests again. Admin-only.
+    /// Emits `MerchantRefundUnpaused` with the reason code of the pause.
+    ///
+    /// # Errors
+    /// Returns `Unauthorized` if the caller is not the admin.
+    /// Returns `MerchantRefundsNotPaused` if the merchant is not paused.
+    pub fn unpause_merchant_refunds(
+        env: Env,
+        admin: Address,
+        merchant: Address,
+    ) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        let key = RefundAuxKey::MerchantRefundPause(merchant.clone());
+        let state: MerchantRefundPause = env
+            .storage()
+            .instance()
+            .get(&key)
+            .ok_or(Error::Aux(AuxError::MerchantRefundsNotPaused))?;
+        env.storage().instance().remove(&key);
+
+        (MerchantRefundUnpaused {
+            merchant,
+            reason_code: state.reason_code,
+            unpaused_by: admin,
+        })
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// The merchant's refund pause, or `None` if new requests are accepted.
+    pub fn get_merchant_refund_pause_state(
+        env: Env,
+        merchant: Address,
+    ) -> Option<MerchantRefundPause> {
+        env.storage()
+            .instance()
+            .get(&RefundAuxKey::MerchantRefundPause(merchant))
+    }
+
+    fn is_merchant_refunds_paused(env: &Env, merchant: &Address) -> bool {
+        env.storage()
+            .instance()
+            .has(&RefundAuxKey::MerchantRefundPause(merchant.clone()))
+    }
+
+    fn extend_aux_ttl(env: &Env, key: &RefundAuxKey) {
+        env.storage().persistent().extend_ttl(
+            key,
+            Self::PERSISTENT_TTL_THRESHOLD,
+            Self::PERSISTENT_TTL_EXTEND_TO,
+        );
+    }
+
     // ── Issue #194: Tiered arbitration escalation ─────────────────────────
 
     /// Add an arbitrator to the senior arbitrator list for tiered escalation.
@@ -14522,3 +15205,6 @@ mod test_non_refundable_reasons;
 
 #[cfg(test)]
 mod test_arbitrator_recusal;
+
+#[cfg(test)]
+mod test_merchant_controls;
