@@ -623,6 +623,8 @@ stellar contract invoke --id <REFUND_CONTRACT_ID> --source <ADMIN_SECRET> --netw
 - `process_refund_batch()` — Processes multiple approved refunds in a single batch.
 - `batch_reject_refunds()` — Batch rejects multiple refunds.
 
+These functions act on refunds that already exist. There is no batch entry point for creating refund requests: `request_refund()` takes a single `payment_id`, so a refund covering several payments needs one `request_refund()` call per payment. Each call runs its own checks (pause state, supported tokens, non-refundable reasons, the single-open-request rule, rate limits, cooldowns and policy limits) and returns its own refund ID.
+
 ### Cross-Contract
 
 - `set_payment_contract_address()` — Admin sets the payment contract address for cross-contract calls.
@@ -1041,6 +1043,8 @@ client.enforce_processing_deadline(&customer, &refund_id);
 - `submit_refund_evidence()` — Customer or merchant submits evidence for a refund dispute.
 - `get_refund_evidence()` — Gets evidence submitted by a specific party.
 - `get_all_refund_evidence()` — Gets all evidence entries for a refund dispute.
+
+Evidence is optional for every `RefundReasonCode`. `request_refund()` takes no evidence hash and does not check for evidence, so a refund can be created and decided with no evidence at all. Evidence is added afterwards with `submit_refund_evidence()`: the refund's customer and merchant can each submit one SHA-256 `evidence_hash`. It is stored as a `RefundEvidence` entry (`refund_id`, `submitter`, `evidence_hash`, `submitted_at`), separately from the `Refund` record. A second submission from the same party fails with `EvidenceAlreadySubmitted`.
 
 ### Refund Messages
 
