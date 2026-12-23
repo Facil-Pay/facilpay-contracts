@@ -2220,3 +2220,45 @@ fn test_resolve_appeal_rejected_keeps_refund_rejected() {
     assert_eq!(resolved.resolved, true);
     assert_eq!(resolved.outcome, Some(false));
 }
+
+// Issue #1012: baseline for a refundable appeal deposit. Filing an appeal
+// today takes no deposit, so neither the customer's nor the contract's token
+// balance changes.
+#[test]
+fn test_file_appeal_takes_no_deposit() {
+    let env = Env::default();
+    let contract_id = env.register(RefundContract, ());
+    let client = RefundContractClient::new(&env, &contract_id);
+
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1_000);
+
+    let admin = Address::generate(&env);
+    client.initialize(&admin);
+
+    let merchant = Address::generate(&env);
+    let customer = Address::generate(&env);
+    let token = crate::test_funded_token(&env, &customer);
+    let token_client = token::Client::new(&env, &token);
+
+    let refund_id = client.request_refund(
+        &merchant,
+        &5u64,
+        &customer,
+        &400i128,
+        &400i128,
+        &token,
+        &String::from_str(&env, "request"),
+        &RefundReasonCode::Other,
+        &env.ledger().timestamp(),
+    );
+    client.reject_refund(&admin, &refund_id, &String::from_str(&env, "rejected"));
+
+    let customer_before = token_client.balance(&customer);
+    let contract_before = token_client.balance(&contract_id);
+
+    client.file_appeal(&customer, &refund_id, &String::from_str(&env, "challenge"));
+
+    assert_eq!(token_client.balance(&customer), customer_before);
+    assert_eq!(token_client.balance(&contract_id), contract_before);
+}
