@@ -6068,3 +6068,484 @@ fn test_merchant_performance_unknown_merchant_is_zeroed() {
     assert_eq!(perf.total_releases, 0);
     assert_eq!(perf.avg_time_to_release_seconds, 0);
 }
+
+// ── ADDITIONAL NEW TESTS ─────────────────────────────────────────────────────
+
+#[test]
+fn test_concurrent_escrow_operations_with_different_tokens() {
+    // Tests handling multiple escrows with different tokens simultaneously
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(EscrowContract, ());
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let customer = Address::generate(&env);
+    let merchant1 = Address::generate(&env);
+    let merchant2 = Address::generate(&env);
+    
+    // Create three different token contracts
+    let token_admin = Address::generate(&env);
+    let token1 = env.register_stellar_asset_contract_v2(token_admin.clone()).address();
+    let token2 = env.register_stellar_asset_contract_v2(token_admin.clone()).address();
+    let token3 = env.register_stellar_asset_contract_v2(token_admin.clone()).address();
+    
+    let token1_client = token::StellarAssetClient::new(&env, &token1);
+    let token2_client = token::StellarAssetClient::new(&env, &token2);
+    let token3_client = token::StellarAssetClient::new(&env, &token3);
+    
+    client.initialize(&admin);
+    
+    // Mint tokens to customer
+    token1_client.mint(&customer, &10000);
+    token2_client.mint(&customer, &20000);
+    token3_client.mint(&customer, &30000);
+    
+    env.ledger().set_timestamp(1000);
+    
+    // Create multiple escrows with different tokens
+    let escrow1 = client.create_escrow(&customer, &merchant1, &5000, &token1, &2000, &0);
+    let escrow2 = client.create_escrow(&customer, &merchant2, &15000, &token2, &3000, &0);
+    let escrow3 = client.create_escrow(&customer, &merchant1, &25000, &token3, &4000, &0);
+    
+    // Verify all escrows are independent
+    let e1 = client.get_escrow(&escrow1);
+    let e2 = client.get_escrow(&escrow2);
+    let e3 = client.get_escrow(&escrow3);
+    
+    assert_eq!(e1.amount, 5000);
+    assert_eq!(e2.amount, 15000);
+    assert_eq!(e3.amount, 25000);
+    
+    // Release escrows at different times
+    env.ledger().set_timestamp(2500);
+    client.release_escrow(&admin, &escrow1, &false);
+    
+    env.ledger().set_timestamp(3500);
+    client.dispute_escrow(&customer, &escrow2);
+    client.resolve_dispute(&admin, &escrow2, &false);
+    
+    env.ledger().set_timestamp(4500);
+    client.release_escrow(&admin, &escrow3, &false);
+    
+    // Verify final states
+    let final1 = client.get_escrow(&escrow1);
+    let final2 = client.get_escrow(&escrow2);
+    let final3 = client.get_escrow(&escrow3);
+    
+    assert_eq!(final1.status, EscrowStatus::Released);
+    assert_eq!(final2.status, EscrowStatus::Resolved);
+    assert_eq!(final3.status, EscrowStatus::Released);
+    
+    // Verify analytics tracked all operations
+    let analytics = client.get_escrow_analytics();
+    assert_eq!(analytics.total_escrows_created, 3);
+    assert_eq!(analytics.total_disputes, 1);
+}
+
+#[test]
+fn test_vesting_schedule_with_acceleration_and_missed_milestones() {
+    // Tests complex vesting scenario with both acceleration and missed milestones
+    let env = Env::default();
+    env.ledger().set_timestamp(1000);
+    let contract_id = env.register(EscrowContract, ());
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let customer = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_asset_client = token::StellarAssetClient::new(&env, &token_id);
+    let token_user_client = token::Client::new(&env, &token_id);
+
+    env.mock_all_auths();
+    client.initialize(&admin);
+    
+    token_asset_client.mint(&customer, &100000);
+
+    // Create vesting schedule with 4 milestones
+    let milestones = vec![
+        &env,
+        VestingMilestone {
+            milestone_id: 1,
+            unlock_timestamp: 2000,
+            amount: 20000,
+            released: false,
+            description: String::from_str(&env, "Q1 Deliverable"),
+            approved_by: None,
+            approved_at: None,
+            deadline: Some(2500),
+            claimed_missed: false,
+            deliverable_hash: None,
+        },
+        VestingMilestone {
+            milestone_id: 2,
+            unlock_timestamp: 3000,
+            amount: 25000,
+            released: false,
+            description: String::from_str(&env, "Q2 Deliverable"),
+            approved_by: None,
+            approved_at: None,
+            deadline: Some(3500),
+            claimed_missed: false,
+            deliverable_hash: None,
+        },
+        VestingMilestone {
+            milestone_id: 3,
+            unlock_timestamp: 4000,
+            amount: 30000,
+            released: false,
+            description: String::from_str(&env, "Q3 Deliverable"),
+            approved_by: None,
+            approved_at: None,
+            deadline: Some(4500),
+            claimed_missed: false,
+            deliverable_hash: None,
+        },
+        VestingMilestone {
+            milestone_id: 4,
+            unlock_timestamp: 5000,
+            amount: 25000,
+            released: false,
+            description: String::from_str(&env, "Q4 Deliverable"),
+            approved_by: None,
+            approved_at: None,
+            deadline: Some(5500),
+            claimed_missed: false,
+            deliverable_hash: None,
+        },
+    ];
+
+    let escrow_id = client.create_vesting_escrow(
+        &customer,
+        &merchant,
+        &100000,
+        &token_id,
+        &1500,
+        &5500,
+        &milestones,
+    );
+
+    // Configure acceleration: 10% per milestone, max 20% total
+    client.set_vesting_acceleration_config(&admin, &escrow_id, &1000, &2000).unwrap();
+
+    // Successfully complete milestone 1 early
+    env.ledger().set_timestamp(2200);
+    client.approve_milestone(&admin, &escrow_id, &1);
+    client.release_milestone(&escrow_id, &1);
+    client.mark_milestone_complete(&admin, &escrow_id).unwrap();
+    
+    assert_eq!(token_user_client.balance(&merchant), 20000);
+
+    // Miss milestone 2 deadline
+    env.ledger().set_timestamp(3600);
+    // Milestone 2 not approved/released - deadline passed
+
+    // Successfully complete milestone 3 on time with acceleration
+    env.ledger().set_timestamp(4200);
+    client.approve_milestone(&admin, &escrow_id, &3);
+    client.release_milestone(&escrow_id, &3);
+    client.mark_milestone_complete(&admin, &escrow_id).unwrap();
+    
+    // Should have released 50000 total now (20000 + 30000)
+    assert_eq!(token_user_client.balance(&merchant), 50000);
+
+    // Complete milestone 4
+    env.ledger().set_timestamp(5200);
+    client.approve_milestone(&admin, &escrow_id, &4);
+    client.release_milestone(&escrow_id, &4);
+    
+    // Total released: 75000 (missed milestone 2's 25000)
+    assert_eq!(token_user_client.balance(&merchant), 75000);
+    
+    // Verify contract still holds the missed milestone funds
+    assert_eq!(token_user_client.balance(&contract_id), 25000);
+
+    // Verify acceleration config
+    let accel_config = client.get_acceleration_config(&escrow_id).unwrap();
+    assert_eq!(accel_config.total_accelerated_bps, 2000); // Hit the cap
+}
+
+#[test]
+fn test_multi_party_escrow_with_participant_role_based_dispute_resolution() {
+    // Tests multi-party escrow with role-based dispute resolution logic
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(EscrowContract, ());
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_client = token::StellarAssetClient::new(&env, &token_id);
+    let token_user_client = token::Client::new(&env, &token_id);
+
+    let customer = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let arbitrator1 = Address::generate(&env);
+    let arbitrator2 = Address::generate(&env);
+    let service_provider = Address::generate(&env);
+    let admin = Address::generate(&env);
+
+    client.initialize(&admin);
+    token_client.mint(&customer, &50000);
+
+    // Create a 5-party escrow with specific role distribution
+    let mut participants = Vec::new(&env);
+    participants.push_back(Participant {
+        address: merchant.clone(),
+        role: ParticipantRole::Merchant,
+        share_bps: 4000, // 40%
+        weight_bps: 3000, // 30% voting weight
+        approved: false,
+        approved_at: None,
+    });
+    participants.push_back(Participant {
+        address: service_provider.clone(),
+        role: ParticipantRole::ServiceProvider,
+        share_bps: 2000, // 20%
+        weight_bps: 2000, // 20% voting weight
+        approved: false,
+        approved_at: None,
+    });
+    participants.push_back(Participant {
+        address: arbitrator1.clone(),
+        role: ParticipantRole::Arbitrator,
+        share_bps: 2000, // 20%
+        weight_bps: 2500, // 25% voting weight (arbitrators have more weight)
+        approved: false,
+        approved_at: None,
+    });
+    participants.push_back(Participant {
+        address: arbitrator2.clone(),
+        role: ParticipantRole::Arbitrator,
+        share_bps: 2000, // 20%
+        weight_bps: 2500, // 25% voting weight
+        approved: false,
+        approved_at: None,
+    });
+
+    env.ledger().set_timestamp(1000);
+    let escrow_id = client.create_multi_party_escrow(
+        &customer,
+        &participants,
+        &50000,
+        &token_id,
+        &5000,
+    );
+
+    // Set threshold to 50% (5000 bps) - requires majority consensus
+    client.update_approval_threshold_bps(&admin, &escrow_id, &5000);
+
+    // Scenario: Both arbitrators approve (50% weight total)
+    client.approve_release(&arbitrator1, &escrow_id);
+    client.approve_release(&arbitrator2, &escrow_id);
+
+    let (current_weight, required_weight) = client.get_approval_weight(&escrow_id);
+    assert_eq!(current_weight, 5000); // 25% + 25%
+    assert_eq!(required_weight, 5000);
+
+    // Should be able to release with arbitrator consensus
+    env.ledger().set_timestamp(5001);
+    client.release_multi_party_escrow(&escrow_id);
+
+    // Verify distribution according to share_bps
+    assert_eq!(token_user_client.balance(&merchant), 20000);
+    assert_eq!(token_user_client.balance(&service_provider), 10000);
+    assert_eq!(token_user_client.balance(&arbitrator1), 10000);
+    assert_eq!(token_user_client.balance(&arbitrator2), 10000);
+    assert_eq!(token_user_client.balance(&contract_id), 0);
+
+    let escrow = client.get_multi_party_escrow(&escrow_id);
+    assert_eq!(escrow.status, EscrowStatus::Released);
+}
+
+#[test]
+fn test_reputation_system_with_decay_and_dispute_history() {
+    // Comprehensive test of reputation system including decay over time
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(EscrowContract, ());
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let merchant1 = Address::generate(&env);
+    let merchant2 = Address::generate(&env);
+    let customer = Address::generate(&env);
+    let token = Address::generate(&env);
+
+    env.ledger().set_timestamp(0);
+    client.initialize(&admin);
+
+    // Configure reputation with specific rewards/penalties
+    client.set_reputation_config(
+        &admin,
+        &ReputationConfig {
+            win_reward: 500,
+            loss_penalty: 300,
+            completion_reward: 50,
+            dispute_initiation_penalty: 25,
+        },
+    );
+
+    // Configure decay: 1% per day, 10-day threshold, floor 2000
+    client.update_decay_config(
+        &admin,
+        &ReputationDecayConfig {
+            decay_rate_bps: 100,
+            decay_threshold_days: 10,
+            min_score: 2000,
+            max_score: 10000,
+        },
+    );
+
+    // Build reputation for merchant1 through successful transactions
+    for _ in 0..5 {
+        env.ledger().set_timestamp(env.ledger().timestamp() + 1);
+        let eid = client.create_escrow(&customer, &merchant1, &1000, &token, &100, &0);
+        client.release_escrow(&admin, &eid, &true);
+    }
+
+    let m1_rep_initial = client.get_reputation(&merchant1);
+    assert_eq!(m1_rep_initial.score, 5250); // 5000 + (5 * 50)
+    assert_eq!(m1_rep_initial.total_transactions, 5);
+
+    // Merchant1 wins 2 disputes
+    for _ in 0..2 {
+        env.ledger().set_timestamp(env.ledger().timestamp() + 1);
+        let eid = client.create_escrow(&customer, &merchant1, &1000, &token, &5000, &0);
+        client.dispute_escrow(&customer, &eid);
+        client.resolve_dispute(&admin, &eid, &true);
+    }
+
+    let m1_rep_after_wins = client.get_reputation(&merchant1);
+    assert_eq!(m1_rep_after_wins.score, 6250); // 5250 + (2 * 500)
+    assert_eq!(m1_rep_after_wins.disputes_won, 2);
+
+    // Merchant1 loses 1 dispute
+    env.ledger().set_timestamp(env.ledger().timestamp() + 1);
+    let lost_eid = client.create_escrow(&customer, &merchant1, &1000, &token, &5000, &0);
+    client.dispute_escrow(&merchant1, &lost_eid);
+    client.resolve_dispute(&admin, &lost_eid, &false);
+
+    let m1_rep_after_loss = client.get_reputation(&merchant1);
+    assert_eq!(m1_rep_after_loss.score, 5950); // 6250 - 300
+    assert_eq!(m1_rep_after_loss.disputes_lost, 1);
+
+    // Advance time by 30 days to trigger decay
+    let last_update = m1_rep_after_loss.last_updated;
+    env.ledger().set_timestamp(last_update + (30 * 86400));
+
+    // Calculate expected decay: 20 days beyond threshold (30 - 10)
+    let effective_rep = client.get_effective_reputation(&merchant1);
+    let decay_days = 20;
+    let expected_decay = (5950 * 100 * decay_days) / 10000;
+    let expected_score = 5950 - expected_decay;
+    assert_eq!(effective_rep, expected_score);
+
+    // Apply decay to persist the change
+    client.apply_reputation_decay(&merchant1);
+    let m1_rep_decayed = client.get_reputation(&merchant1);
+    assert_eq!(m1_rep_decayed.score as i128, expected_score);
+
+    // Compare with merchant2 who has no history (neutral score with decay)
+    env.ledger().set_timestamp(env.ledger().timestamp() + (30 * 86400));
+    let m2_effective = client.get_effective_reputation(&merchant2);
+    let m2_rep = client.get_reputation(&merchant2);
+    
+    // Merchant2 should decay from neutral 5000
+    let m2_decay_days = 50; // 60 days total - 10 threshold
+    let m2_expected_decay = (5000 * 100 * m2_decay_days) / 10000;
+    let m2_expected = i128::max(5000 - m2_expected_decay, 2000); // Respect floor
+    assert_eq!(m2_effective, m2_expected);
+}
+
+#[test]
+fn test_timelock_and_multisig_coordination_for_critical_actions() {
+    // Tests coordination between timelock delay and multisig approval for critical actions
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(EscrowContract, ());
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin1 = Address::generate(&env);
+    let admin2 = Address::generate(&env);
+    let admin3 = Address::generate(&env);
+    let customer = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+
+    env.ledger().set_timestamp(1000);
+    client.initialize(&admin1);
+
+    // Set up 3-admin multisig with 2-of-3 threshold
+    client.add_admin(&admin1, &admin2);
+    client.add_admin(&admin1, &admin3);
+    client.update_required_signatures(&admin1, &2);
+
+    // Configure timelock: 24 hour delay, 48 hour grace period
+    client.set_timelock_config(
+        &admin1,
+        &TimeLockConfig {
+            delay: 86400,       // 24 hours
+            grace_period: 172800, // 48 hours
+        },
+    );
+
+    // Create escrow and dispute it
+    let escrow_id = client.create_escrow(&customer, &merchant, &10000, &token, &99999, &0);
+    client.dispute_escrow(&customer, &escrow_id);
+
+    // Admin1 proposes resolution via multisig
+    let mut data_bytes = [0u8; 9];
+    let id_bytes = escrow_id.to_be_bytes();
+    data_bytes[..8].copy_from_slice(&id_bytes);
+    data_bytes[8] = 1u8; // release_to_merchant = true
+
+    let data = soroban_sdk::Bytes::from_slice(&env, &data_bytes);
+    let proposal_id = client.propose_action(&admin1, &ActionType::ResolveDispute, &merchant, &data);
+
+    // Admin2 approves to meet threshold
+    client.approve_action(&admin2, &proposal_id);
+
+    // Execute multisig action which queues timelock action
+    client.execute_action(&proposal_id);
+
+    // Try to execute immediately - should fail (delay not met)
+    let action_id = String::from_str(&env, "1"); // First queued action
+    env.ledger().set_timestamp(1000 + 1000); // Only 1000 seconds later
+    let result = client.try_execute_queued_action(&action_id);
+    assert!(result.is_err());
+
+    // Wait for delay period to pass
+    env.ledger().set_timestamp(1000 + 86400 + 100); // Past delay
+
+    // Now execution should succeed
+    client.execute_queued_action(&action_id);
+
+    let escrow = client.get_escrow(&escrow_id);
+    assert_eq!(escrow.status, EscrowStatus::Released);
+
+    // Verify no one can execute past grace period
+    let escrow_id2 = client.create_escrow(&customer, &merchant, &5000, &token, &99999, &0);
+    client.dispute_escrow(&customer, &escrow_id2);
+
+    let action_id2 = client.queue_action(
+        &admin1,
+        &escrow_id2,
+        &EscrowActionType::ResolveDispute(false),
+        &soroban_sdk::Bytes::new(&env),
+    );
+
+    // Advance past both delay AND grace period
+    env.ledger().set_timestamp(env.ledger().timestamp() + 86400 + 172800 + 1000);
+
+    let result = client.try_execute_queued_action(&action_id2);
+    assert_eq!(result, Err(Ok(Error::ActionExpired)));
+
+    // Verify governance analytics
+    let multisig_config = client.get_multisig_config();
+    assert_eq!(multisig_config.total_admins, 3);
+    assert_eq!(multisig_config.required_signatures, 2);
+}
