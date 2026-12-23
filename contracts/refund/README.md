@@ -623,6 +623,8 @@ stellar contract invoke --id <REFUND_CONTRACT_ID> --source <ADMIN_SECRET> --netw
 - `process_refund_batch()` — Processes multiple approved refunds in a single batch.
 - `batch_reject_refunds()` — Batch rejects multiple refunds.
 
+These functions act on refunds that already exist. There is no batch entry point for creating refund requests: `request_refund()` takes a single `payment_id`, so a refund covering several payments needs one `request_refund()` call per payment. Each call runs its own checks (pause state, supported tokens, non-refundable reasons, the single-open-request rule, rate limits, cooldowns and policy limits) and returns its own refund ID.
+
 ### Cross-Contract
 
 - `set_payment_contract_address()` — Admin sets the payment contract address for cross-contract calls.
