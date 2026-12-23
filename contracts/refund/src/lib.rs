@@ -1824,6 +1824,8 @@ pub enum RefundExtKey {
     // Per-merchant refund reserve: balance and admin-set floor per (merchant, token).
     MerchantRefundReserve(Address, Address),
     MinRefundReserve(Address, Address),
+    // Sum of every merchant's refund reserve, per token (solvency reporting).
+    TotalRefundReserve(Address),
     // Issue #814: admin-set low-reserve alert level per (merchant, token).
     RefundReserveWarningLevel(Address, Address),
     // Pending future-dated refund policy change for a merchant.
@@ -3759,6 +3761,37 @@ impl RefundContract {
             env,
             &RefundExtKey::MerchantRefundReserve(merchant.clone(), token.clone()),
         );
+
+        // Keep the all-merchant total for `token` in step (solvency reporting).
+        let total_key = RefundExtKey::TotalRefundReserve(token.clone());
+        let total: i128 = env.storage().persistent().get(&total_key).unwrap_or(0);
+        let updated = total
+            .saturating_add(balance.saturating_sub(old_balance))
+            .max(0);
+        env.storage().persistent().set(&total_key, &updated);
+        Self::extend_refund_ext_ttl(env, &total_key);
+    }
+
+    /// Returns the amount of `token` this contract has recorded as owed to
+    /// others: the sum of every merchant's refund reserve in `token`, plus
+    /// slashed arbitrator bonds held for the treasury in `token`.
+    ///
+    /// Used by the admin coordinator's `check_solvency`. Read-only.
+    ///
+    /// Note: reserve balances last changed before this total existed are only
+    /// counted after their next deposit, withdrawal or debit.
+    pub fn get_token_liabilities(env: Env, token: Address) -> i128 {
+        let reserves: i128 = env
+            .storage()
+            .persistent()
+            .get(&RefundExtKey::TotalRefundReserve(token.clone()))
+            .unwrap_or(0);
+        let slashed: i128 = env
+            .storage()
+            .instance()
+            .get(&ArbitrationKey::SlashedBondTreasury(token))
+            .unwrap_or(0);
+        reserves.saturating_add(slashed)
     }
 
     /// Fund a processed refund from the merchant's reserve. A no-op for

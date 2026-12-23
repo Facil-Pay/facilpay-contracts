@@ -86,7 +86,8 @@ fn trigger_err(s: &Setup) -> Option<Error> {
 #[test]
 fn held_settlement_accumulates_and_is_visible_in_balance() {
     let s = setup();
-    s.client.set_payout_schedule(&s.merchant, &PayoutFrequency::Daily, &s.token, &0);
+    s.client
+        .set_payout_schedule(&s.merchant, &PayoutFrequency::Daily, &s.token, &0);
     s.client.hold_merchant_payouts(&s.admin, &s.merchant, &7);
 
     pay(&s, 1_000);
@@ -99,7 +100,8 @@ fn held_settlement_accumulates_and_is_visible_in_balance() {
 #[test]
 fn held_immediate_schedule_still_accumulates() {
     let s = setup();
-    s.client.set_payout_schedule(&s.merchant, &PayoutFrequency::Immediate, &s.token, &0);
+    s.client
+        .set_payout_schedule(&s.merchant, &PayoutFrequency::Immediate, &s.token, &0);
     s.client.hold_merchant_payouts(&s.admin, &s.merchant, &7);
 
     pay(&s, 500);
@@ -111,12 +113,16 @@ fn held_immediate_schedule_still_accumulates() {
 #[test]
 fn held_trigger_is_rejected_then_pays_out_after_release() {
     let s = setup();
-    s.client.set_payout_schedule(&s.merchant, &PayoutFrequency::Daily, &s.token, &0);
+    s.client
+        .set_payout_schedule(&s.merchant, &PayoutFrequency::Daily, &s.token, &0);
     s.client.hold_merchant_payouts(&s.admin, &s.merchant, &7);
     pay(&s, 1_000);
 
     s.env.ledger().set_timestamp(10_000 + DAY);
-    assert_eq!(trigger_err(&s), Some(Error::FeatureExt(FeatureExtError::PayoutsHeld)));
+    assert_eq!(
+        trigger_err(&s),
+        Some(Error::FeatureExt(FeatureExtError::PayoutsHeld))
+    );
     assert_eq!(merchant_balance(&s), 0);
     assert_eq!(s.client.get_accumulated_balance(&s.merchant), 1_000);
 
@@ -131,7 +137,8 @@ fn held_trigger_is_rejected_then_pays_out_after_release() {
 #[test]
 fn held_merchant_cannot_release_rolling_reserve() {
     let s = setup();
-    s.client.set_payout_schedule(&s.merchant, &PayoutFrequency::Daily, &s.token, &0);
+    s.client
+        .set_payout_schedule(&s.merchant, &PayoutFrequency::Daily, &s.token, &0);
     s.client.hold_merchant_payouts(&s.admin, &s.merchant, &7);
 
     let res = s.client.try_release_rolling_reserve(&s.merchant);
@@ -165,7 +172,8 @@ fn hold_requires_admin_and_a_payout_schedule() {
 #[test]
 fn double_hold_and_release_without_hold_are_rejected() {
     let s = setup();
-    s.client.set_payout_schedule(&s.merchant, &PayoutFrequency::Daily, &s.token, &0);
+    s.client
+        .set_payout_schedule(&s.merchant, &PayoutFrequency::Daily, &s.token, &0);
 
     assert_eq!(
         s.client

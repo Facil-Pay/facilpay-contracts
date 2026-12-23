@@ -325,7 +325,8 @@ fn test_create_payment_requests_batch_returns_ids_in_order() {
         batch_input(&f, 200, Some(f.customer.clone())),
     ];
     assert_eq!(
-        f.client.create_payment_requests_batch(&f.merchant, &requests),
+        f.client
+            .create_payment_requests_batch(&f.merchant, &requests),
         vec![&f.env, 1u64, 2u64]
     );
     assert_last_event(
@@ -351,7 +352,8 @@ fn test_create_payment_requests_batch_is_atomic() {
     let f = setup();
     let requests = vec![&f.env, batch_input(&f, 100, None), batch_input(&f, 0, None)];
     assert_eq!(
-        f.client.try_create_payment_requests_batch(&f.merchant, &requests),
+        f.client
+            .try_create_payment_requests_batch(&f.merchant, &requests),
         Err(Ok(Error::Basic(BasicError::InvalidAmount)))
     );
     assert_eq!(
@@ -367,7 +369,8 @@ fn test_create_payment_requests_batch_rejects_empty_batch() {
     let f = setup();
     let requests = vec![&f.env];
     assert_eq!(
-        f.client.try_create_payment_requests_batch(&f.merchant, &requests),
+        f.client
+            .try_create_payment_requests_batch(&f.merchant, &requests),
         Err(Ok(Error::Basic(BasicError::InvalidBatchSize)))
     );
 }
@@ -385,8 +388,11 @@ fn test_create_payment_requests_batch_open_cap_applies_across_batch() {
         batch_input(&f, 100, Some(f.customer.clone())),
     ];
     assert_eq!(
-        f.client.try_create_payment_requests_batch(&f.merchant, &three),
-        Err(Ok(Error::FeatureExt(FeatureExtError::OpenRequestLimitReached)))
+        f.client
+            .try_create_payment_requests_batch(&f.merchant, &three),
+        Err(Ok(Error::FeatureExt(
+            FeatureExtError::OpenRequestLimitReached
+        )))
     );
     assert_eq!(f.client.get_open_request_count(&f.merchant, &f.customer), 0);
 
@@ -397,7 +403,12 @@ fn test_create_payment_requests_batch_open_cap_applies_across_batch() {
         batch_input(&f, 100, None),
         batch_input(&f, 100, Some(f.customer.clone())),
     ];
-    assert_eq!(f.client.create_payment_requests_batch(&f.merchant, &mixed).len(), 3);
+    assert_eq!(
+        f.client
+            .create_payment_requests_batch(&f.merchant, &mixed)
+            .len(),
+        3
+    );
     assert_eq!(f.client.get_open_request_count(&f.merchant, &f.customer), 2);
     assert_eq!(
         f.client.try_create_payment_request(
@@ -409,6 +420,8 @@ fn test_create_payment_requests_batch_open_cap_applies_across_batch() {
             &String::from_str(&f.env, "invoice-batch"),
             &Some(f.customer.clone()),
         ),
-        Err(Ok(Error::FeatureExt(FeatureExtError::OpenRequestLimitReached)))
+        Err(Ok(Error::FeatureExt(
+            FeatureExtError::OpenRequestLimitReached
+        )))
     );
 }

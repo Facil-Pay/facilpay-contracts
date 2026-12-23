@@ -67,10 +67,9 @@ fn test_discount_tiers_are_sorted_on_store() {
 #[test]
 fn test_discount_above_10000_bps_is_rejected() {
     let s = setup();
-    let result = s.client.try_set_reputation_fee_discounts(
-        &s.admin,
-        &vec![&s.env, (5000_u32, 10_001_u32)],
-    );
+    let result = s
+        .client
+        .try_set_reputation_fee_discounts(&s.admin, &vec![&s.env, (5000_u32, 10_001_u32)]);
     assert_eq!(result, Err(Ok(Error::Basic(BasicError::InvalidBps))));
 }
 
@@ -103,7 +102,9 @@ fn test_effective_fee_config_reflects_merchant_discount() {
         300
     );
     assert_eq!(
-        s.client.get_effective_escrow_fee_config(&s.usdc, &None).fee_bps,
+        s.client
+            .get_effective_escrow_fee_config(&s.usdc, &None)
+            .fee_bps,
         400
     );
 }

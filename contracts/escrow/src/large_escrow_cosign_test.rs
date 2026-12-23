@@ -6,7 +6,14 @@ use soroban_sdk::{testutils::Address as _, Address, Env};
 
 const THRESHOLD: i128 = 1000;
 
-fn setup() -> (Env, EscrowContractClient<'static>, Address, Address, Address, Address) {
+fn setup() -> (
+    Env,
+    EscrowContractClient<'static>,
+    Address,
+    Address,
+    Address,
+    Address,
+) {
     let env = Env::default();
     let contract_id = env.register(EscrowContract, ());
     let client = EscrowContractClient::new(&env, &contract_id);
@@ -50,7 +57,10 @@ fn test_large_release_blocked_until_admin_cosigns() {
     env.ledger().set_timestamp(3000);
 
     let result = client.try_release_escrow(&admin, &escrow_id, &false);
-    assert_eq!(result, Err(Ok(Error::Action(ActionError::LargeEscrowCosignRequired))));
+    assert_eq!(
+        result,
+        Err(Ok(Error::Action(ActionError::LargeEscrowCosignRequired)))
+    );
 
     client.admin_cosign_release(&admin, &escrow_id);
     client.release_escrow(&admin, &escrow_id, &false);
@@ -73,7 +83,10 @@ fn test_cosign_below_threshold_rejected() {
     let escrow_id = create(&client, &customer, &merchant, &token, THRESHOLD - 1);
 
     let result = client.try_admin_cosign_release(&admin, &escrow_id);
-    assert_eq!(result, Err(Ok(Error::Action(ActionError::LargeEscrowCosignNotRequired))));
+    assert_eq!(
+        result,
+        Err(Ok(Error::Action(ActionError::LargeEscrowCosignNotRequired)))
+    );
 }
 
 #[test]
@@ -83,7 +96,10 @@ fn test_cosign_twice_rejected() {
 
     client.admin_cosign_release(&admin, &escrow_id);
     let result = client.try_admin_cosign_release(&admin, &escrow_id);
-    assert_eq!(result, Err(Ok(Error::Action(ActionError::LargeEscrowAlreadyCosigned))));
+    assert_eq!(
+        result,
+        Err(Ok(Error::Action(ActionError::LargeEscrowAlreadyCosigned)))
+    );
 }
 
 #[test]

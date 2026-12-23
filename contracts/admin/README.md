@@ -70,6 +70,7 @@ Every privileged function performs two authorization checks:
 | `get_incident_count_by_reason(reason)` | Number of incident log entries with the given reason code. | `u64` |
 | `get_schema_version()` | The coordinator's own schema version (`ADMIN_SCHEMA_VERSION`). | `u32` |
 | `get_platform_versions()` | The coordinator's version and each child's `get_schema_version`. See [Platform Versions](#platform-versions). | `PlatformVersions` |
+| `check_solvency(token)` | Each child's balance of `token` against what it records as owed in `token`. Never panics on a deficit. See [Solvency Check](#solvency-check). | `Vec<ChildSolvency>` |
 | `get_platform_status()` | Returns the current pause state of all three child contracts. If a child contract is unreachable, it is reported as `Unknown` rather than causing a panic. | `PlatformStatus` containing the address and pause status of each child. |
 
 ### `PlatformStatus` Return Type
@@ -120,6 +121,10 @@ Each field is a `ChildContractStatus` enum that can be:
 | 23 | `UpgradeVetoed` | The queued upgrade was cancelled by the required number of vetoes. |
 | 24 | `InvalidUpgradeConfig` | Invalid veto threshold, or the queued upgrade timestamp overflowed. |
 | 25 | `AlreadyVetoed` | The same admin tried to veto a queued upgrade twice. |
+| 26 | `CoordinatorNotChildAdmin` | A `SetPaymentFee` / `SetEscrowFee` action targets a child whose multisig admin list does not include the coordinator's address. |
+| 27 | `InvalidFeeSettings` | Fee settings out of range: `fee_bps` above 10000 (or negative for escrow), negative `min_fee` / `max_fee`, or `max_fee < min_fee`. |
+| 28 | `InvalidBatch` | An `AdminAction::Batch` is empty or holds more than `MAX_BATCH_ACTIONS` (10) actions. |
+| 29 | `NestedBatch` | An `AdminAction::Batch` contains another `Batch`. |
 
 ## Multisig Admin
 
@@ -140,6 +145,10 @@ Privileged coordinator calls (child contract setters, `upgrade`, and changing th
 | `Upgrade(BytesN<32>)` | Replaces the coordinator WASM (emits `AdminContractUpgraded` with `upgraded_by` = executor). |
 | `SetAdmins(Vec<Address>, u32)` | Replaces the admin set and threshold (emits `AdminSetUpdated`). |
 | `UpgradeChildren(BytesN<32>, BytesN<32>, BytesN<32>)` | Upgrades the payment, escrow and refund contracts (in that order of hashes) exactly like `upgrade_children`, with `upgraded_by` = executor. If any child call fails, the whole `execute_action` reverts and the proposal stays unexecuted. |
+| `SetPaymentFee(PaymentFeeSettings)` | Replaces the payment contract's `FeeConfig`. See [Child Fee Actions](#child-fee-actions). |
+| `SetEscrowFee(EscrowFeeSettings)` | Replaces the escrow contract's global `EscrowFeeConfig`. See [Child Fee Actions](#child-fee-actions). |
+| `WithdrawChildFees(Address, Address)` | Withdraws every child's fees in `token` (first field) to `treasury` (second field); a failing child is reported, not fatal. See [Child Fee Withdrawal](#child-fee-withdrawal). |
+| `Batch(Vec<AdminAction>)` | Runs 1–10 actions in order, all or none. See [Batched Actions](#batched-actions). |
 
 ### `set_admins(admin, admins, threshold)`
 
@@ -153,7 +162,7 @@ Errors: `NotInitialized`, `Unauthorized`, `MultisigRequired`, `InvalidAdminSet`,
 
 ### `propose_action(proposer, action, description_hash) -> u64`
 
-Creates a proposal and records the proposer's approval. The proposal expires `PROPOSAL_TTL_SECONDS` (7 days) after creation. `SetAdmins` proposals are validated up front.
+Creates a proposal and records the proposer's approval. The proposal expires `PROPOSAL_TTL_SECONDS` (7 days) after creation. `SetAdmins`, `SetPaymentFee`, `SetEscrowFee` and `Batch` proposals (including every action inside a batch) are validated up front.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -161,7 +170,7 @@ Creates a proposal and records the proposer's approval. The proposal expires `PR
 | `action` | `AdminAction` | Privileged action to execute after approval. |
 | `description_hash` | `Option<BytesN<32>>` | Optional SHA-256 hash of the off-chain rationale/review for the proposal. Stored on the proposal and emitted in the event; `None` when no rationale is linked. |
 
-Errors: `NotInitialized`, `Unauthorized`, `InvalidAdminSet`, `InvalidThreshold`. Event: `AdminProposalCreated`. Proposals stored before this parameter was added remain readable and report `description_hash: None`.
+Errors: `NotInitialized`, `Unauthorized`, `InvalidAdminSet`, `InvalidThreshold`, `InvalidFeeSettings`, `InvalidBatch`, `NestedBatch`. Event: `AdminProposalCreated`. Proposals stored before this parameter was added remain readable and report `description_hash: None`.
 
 ### `approve_action(approver, proposal_id)`
 
@@ -171,7 +180,7 @@ Adds an approval. Errors: `NotInitialized`, `Unauthorized`, `ProposalNotFound`, 
 
 Runs the action if approvals from **current** admin members reach the threshold. Approvals from addresses removed from the set since they approved do not count. Each proposal runs at most once.
 
-Errors: `NotInitialized`, `Unauthorized`, `ProposalNotFound`, `ProposalAlreadyExecuted`, `ProposalExpired`, `ThresholdNotMet`. Event: `AdminProposalExecuted`, plus the action's own event where it has one.
+Errors: `NotInitialized`, `Unauthorized`, `ProposalNotFound`, `ProposalAlreadyExecuted`, `ProposalExpired`, `ThresholdNotMet`, `CoordinatorNotChildAdmin`. Any error, from the coordinator or from a child it calls, reverts the whole call and leaves the proposal unexecuted. Event: `AdminProposalExecuted`, plus the action's own event where it has one (`AdminContractUpgraded`, `AdminSetUpdated`, `ChildFeeConfigured`, `ChildFeesWithdrawn`, `AdminBatchExecuted`).
 
 ### `AdminProposal`
 
@@ -542,3 +551,131 @@ Events:
 A successful execution also emits `ChildContractUpgraded` and the child's own
 pause/unpause events. As with `upgrade_children`, the coordinator must be an
 authorized admin on the child contract and the WASM must already be uploaded.
+
+## Solvency Check
+
+`check_solvency` checks, without changing anything, that each child holds enough of a token to cover what it owes in that token.
+
+### `check_solvency(token) -> Vec<ChildSolvency>`
+
+| Parameter | Type | Description |
+|---|---|---|
+| `token` | `Address` | The token contract to check. |
+
+Returns one `ChildSolvency` per child, in the order payment, escrow, refund. No authorization is needed.
+
+- **Read-only:** writes no storage and emits no events.
+- **A deficit is reported, not raised:** a child short of funds comes back with `status: Deficit` and a negative `surplus`.
+- **Calls that fail are reported:** if the child's `get_token_liabilities` call fails (e.g. a child not yet upgraded) or the token's `balance` call fails (e.g. `token` is not a token contract), that child comes back as `Unknown`.
+
+Errors: `NotInitialized` if a child address is not set.
+
+```rust
+pub struct ChildSolvency {
+    pub child_kind: ChildKind,
+    pub contract: Address,
+    pub balance: i128,      // the child's token balance (0 if unreadable)
+    pub liabilities: i128,  // what the child records as owed (0 if unreadable)
+    pub surplus: i128,      // balance - liabilities; negative = deficit
+    pub status: SolvencyStatus, // Solvent | Deficit | Unknown
+}
+```
+
+### Child liability getters
+
+Each child has a read-only `get_token_liabilities(token) -> i128`, built from totals it already keeps:
+
+| Child | Counted as owed in `token` |
+|---|---|
+| payment | Rolling reserve held for all merchants (`RollingReserveHeldTotal(token)`), plus accumulated platform fees when `token` is the configured `fee_token`. |
+| escrow | Escrow principal still locked (`volume - released - refunded` from `get_escrow_analytics_by_token`, floored at 0), plus escrow fees accumulated in `token` and not withdrawn. |
+| refund | The sum of every merchant's refund reserve in `token` (`TotalRefundReserve(token)`), plus slashed arbitrator bonds held for the treasury. |
+
+The payment and refund totals start at zero when this version is deployed. Rolling reserve withheld before then is not counted. Each refund reserve is counted from its next deposit, withdrawal or debit onward. Funds held for other reasons (e.g. arbitrator bonds, voucher backing, payment channel deposits) are not counted, so a `Solvent` result is a lower bound, not a full audit.
+
+## Child Fee Actions
+
+Changing fees on payment and escrow no longer needs a separate admin transaction on each child. Both go through the multisig flow (`propose_action` → `approve_action` → `execute_action`).
+
+| Variant | Child call |
+|---|---|
+| `SetPaymentFee(PaymentFeeSettings)` | `payment.set_fee_config(coordinator, FeeConfig)` |
+| `SetEscrowFee(EscrowFeeSettings)` | `escrow.set_escrow_fee_config(coordinator, EscrowFeeConfig)` |
+
+```rust
+pub struct PaymentFeeSettings {
+    pub fee_bps: u32,      // 0..=10000
+    pub min_fee: i128,     // >= 0
+    pub max_fee: i128,     // >= min_fee
+    pub treasury: Address,
+    pub fee_token: Address,
+    pub active: bool,
+}
+
+pub struct EscrowFeeSettings {
+    pub fee_bps: i128,          // 0..=10000
+    pub fee_recipient: Address,
+    pub enabled: bool,
+    pub max_fee: Option<i128>,  // >= 0 when set
+}
+```
+
+**Requirement:** the coordinator's own contract address must be in the child's multisig admin list. Before it calls the child, the coordinator reads `get_multisig_config` and fails with `CoordinatorNotChildAdmin` (26) if it is not listed.
+
+Errors: `InvalidFeeSettings` (27) at proposal time (and again at execution); `CoordinatorNotChildAdmin` (26) at execution; a child error (e.g. escrow paused) aborts the call.
+
+Event: `ChildFeeConfigured`:
+
+| Field | Type | Description |
+|---|---|---|
+| `child_kind` | `ChildKind` | `Payment` or `Escrow`. |
+| `fee_bps` | `i128` | New fee rate. |
+| `recipient` | `Address` | Payment `treasury` or escrow `fee_recipient`. |
+| `enabled` | `bool` | Payment `active` or escrow `enabled`. |
+| `configured_by` | `Address` | The executor of the proposal. |
+| `configured_at` | `u64` | Ledger timestamp. |
+
+The children also emit their own `FeeConfigUpdated` / `EscrowFeeConfigUpdated`.
+
+## Child Fee Withdrawal
+
+`AdminAction::WithdrawChildFees(token, treasury)` withdraws every child's fees in `token` to `treasury` in one proposal.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `token` | `Address` | Token to withdraw. |
+| `treasury` | `Address` | Recipient of all withdrawn fees. |
+
+| Child | Child call | Notes |
+|---|---|---|
+| payment | `withdraw_fees_to(coordinator, token, treasury)` (new) | Withdraws all accumulated platform fees; returns 0 if `token` is not the fee token. |
+| escrow | `withdraw_escrow_fees(coordinator, token, treasury)` | Withdraws accumulated escrow fees in `token`. |
+| refund | `withdraw_slashed_bonds(coordinator, token, treasury)` | Only called when `get_slashed_bond_balance(token) > 0`. Refund and arbitration fees are paid to the treasury when charged, so refund holds no other fee balance. |
+
+**One failure does not block the others:** each child is called with `try_`, so a child that rejects the call (coordinator not its admin, no fee config, paused, …) is rolled back on its own and reported with `succeeded: false`. The remaining children are still withdrawn and the proposal still executes. The coordinator must be an admin of each child (multisig admin on payment and escrow, the stored admin on refund) for that child's withdrawal to succeed.
+
+Event: `ChildFeesWithdrawn` (summary):
+
+| Field | Type | Description |
+|---|---|---|
+| `token` | `Address` | Token withdrawn. |
+| `treasury` | `Address` | Recipient. |
+| `withdrawals` | `Vec<ChildFeeWithdrawal>` | One entry per child: `child_kind`, `contract`, `amount`, `succeeded`. |
+| `total` | `i128` | Sum of all amounts withdrawn. |
+| `failed` | `u32` | Number of children whose call failed. |
+| `executed_by` | `Address` | The executor of the proposal. |
+
+No new error codes; `NotInitialized` if a child address is not set.
+
+## Batched Actions
+
+`AdminAction::Batch(Vec<AdminAction>)` lets related changes (e.g. set a new refund contract **and** upgrade payment) be proposed and approved once, and land together.
+
+- **All or none:** the actions run in order inside one `execute_action`. If any of them fails, the whole call reverts, including every earlier action in the batch, and the proposal stays unexecuted.
+- **Bounded:** 1 to `MAX_BATCH_ACTIONS` (10) actions, otherwise `InvalidBatch` (28).
+- **No nesting:** a batch inside a batch is rejected with `NestedBatch` (29).
+- Every inner action is validated at proposal time, the same way it would be on its own (e.g. `SetAdmins` → `InvalidAdminSet`).
+- `WithdrawChildFees` inside a batch keeps its own rule: a child that fails is reported in `ChildFeesWithdrawn` and does not fail the batch.
+- `Upgrade` inside a batch replaces the coordinator code only after the call ends. Later actions in the same batch still run on the current code.
+
+Event: `AdminBatchExecuted { action_count: u32, executed_by: Address }`, after each inner action's own events.

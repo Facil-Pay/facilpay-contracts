@@ -2911,10 +2911,9 @@ impl EscrowContract {
             }
             sorted.insert(index, tier);
         }
-        env.storage().instance().set(
-            &DataKey::Config(ConfigKey::ReputationFeeDiscounts),
-            &sorted,
-        );
+        env.storage()
+            .instance()
+            .set(&DataKey::Config(ConfigKey::ReputationFeeDiscounts), &sorted);
         ReputationFeeDiscountsUpdated {
             tiers: sorted.clone(),
         }
@@ -3068,6 +3067,39 @@ impl EscrowContract {
                 token,
             )))
             .unwrap_or(0)
+    }
+
+    /// Returns the amount of `token` this contract has recorded as owed to
+    /// others: escrow principal still locked (`volume - released - refunded`
+    /// from the per-token analytics, floored at zero) plus escrow fees
+    /// accumulated in `token` and not yet withdrawn.
+    ///
+    /// Used by the admin coordinator's `check_solvency`. Read-only.
+    ///
+    /// # Arguments
+    /// * `env` - Soroban environment.
+    /// * `token` - The token to report on.
+    pub fn get_token_liabilities(env: Env, token: Address) -> i128 {
+        let analytics: TokenEscrowAnalytics = env
+            .storage()
+            .instance()
+            .get(&DataKey::EscrowExt(EscrowExtKey::TokenAnalytics(
+                token.clone(),
+            )))
+            .unwrap_or_default();
+        let locked = analytics
+            .volume
+            .saturating_sub(analytics.released)
+            .saturating_sub(analytics.refunded)
+            .max(0);
+        let fees: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Participant(ParticipantKey::AccumulatedFees(
+                token,
+            )))
+            .unwrap_or(0);
+        locked.saturating_add(fees)
     }
 
     /// Executes withdraw escrow fees.
@@ -6306,9 +6338,8 @@ impl EscrowContract {
             .publish(&env);
         }
 
-        let recipient = recipient_override.unwrap_or_else(|| {
-            Self::escrow_payout_destination(&env, escrow_id, &escrow.merchant)
-        });
+        let recipient = recipient_override
+            .unwrap_or_else(|| Self::escrow_payout_destination(&env, escrow_id, &escrow.merchant));
 
         // Issue #689: split payout among configured beneficiaries when present.
         let shares: Option<Vec<BeneficiaryShare>> = env
@@ -16500,11 +16531,8 @@ impl EscrowContract {
         F: Fn(&mut TokenEscrowAnalytics),
     {
         let key = DataKey::EscrowExt(EscrowExtKey::TokenAnalytics(token.clone()));
-        let mut analytics: TokenEscrowAnalytics = env
-            .storage()
-            .instance()
-            .get(&key)
-            .unwrap_or_default();
+        let mut analytics: TokenEscrowAnalytics =
+            env.storage().instance().get(&key).unwrap_or_default();
         update_fn(&mut analytics);
         env.storage().instance().set(&key, &analytics);
     }
@@ -18933,8 +18961,8 @@ mod verification_test;
 //
 // #[cfg(test)]
 // mod beneficiary_transfer_test;
-mod merchant_assignment_test;
 mod large_escrow_cosign_test;
+mod merchant_assignment_test;
 //
 // #[cfg(test)]
 // mod multi_party_dispute_test;
@@ -18986,9 +19014,9 @@ mod reference_test;
 #[cfg(test)]
 mod withdraw_dispute_test;
 
+mod reputation_fee_discount_test;
 #[cfg(test)]
 mod token_fee_config_test;
-mod reputation_fee_discount_test;
 
 #[cfg(test)]
 mod feat_687_688_689_690_test;
