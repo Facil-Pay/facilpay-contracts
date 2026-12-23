@@ -8,7 +8,7 @@ The admin contract gates privileged operations across the other contracts. It ac
 
 ## Role & Permission Model
 
-The contract defines two distinct roles, both stored in instance storage and both set **once** during `initialize`:
+The contract defines several distinct roles:
 
 ### Admin Set (multisig)
 
@@ -19,13 +19,23 @@ The contract defines two distinct roles, both stored in instance storage and bot
 - Only admin-set members may update child contract addresses, upgrade the coordinator, or change the admin set.
 - `get_admin()` returns the first member of the set.
 
-### Pauser Address
+### Roles (Upgrader, Treasurer, Operator) (#878)
 
-- The pauser is a single `Address` stored in contract instance storage under the `Pauser` data key.
-- It is set during `initialize` alongside the admin and cannot be changed after initialization.
-- The pauser stays a **single key** even when the admin set is a multisig, so emergency response stays fast.
-- The pauser is the only role allowed to call `emergency_pause_all`, `emergency_unpause_all`, `emergency_pause_function` and `emergency_unpause_function`. A bounded pause can also be lifted by anyone through `expire_emergency_pause` once it has reached its expiry, and extended by an admin-set member through `extend_emergency_pause` (see [Bounded Emergency Pause](#bounded-emergency-pause)).
-- The pauser address must also be an admin/multisig member of each child contract. Otherwise the child contract's `pause_contract` / `unpause_contract` / `pause_function` / `unpause_function` call rejects the pauser and the emergency call fails.
+The contract supports three roles that can be granted via multisig proposals:
+
+- **Upgrader**: Can execute contract upgrades via proposals (`AdminAction::Upgrade` and `AdminAction::UpgradeChildren`).
+- **Treasurer**: Can perform routine fee withdrawals and financial operations.
+- **Operator**: Can pause/unpause the platform in emergencies. Maps to the pauser set.
+
+On initialization, the initial admin receives all three roles. Roles are managed through `grant_role` and `revoke_role`.
+
+### Pauser Set (#820)
+
+- The pauser is now a **set** of addresses (bounded to `MAX_PAUSERS` = 10), managed by proposals.
+- Any pauser can call `emergency_pause_all` and `emergency_pause_function`.
+- Only an admin-set member can call `emergency_unpause_all` (requires threshold approval).
+- The pauser set is managed through the `Operator` role. Use `add_pauser` and `remove_pauser` for convenience.
+- The pauser addresses must also be admin/multisig members of each child contract.
 
 ### Permission Checks
 
@@ -38,18 +48,27 @@ Every privileged function performs two authorization checks:
 
 | Function | Description | Role Required |
 |---|---|---|
-| `initialize(admin, pauser, payment_contract, escrow_contract, refund_contract)` | Configures the contract with the admin, pauser, and child contract addresses. | Admin (sets both roles) |
-| `emergency_pause_all(pauser, reason, max_pause_seconds, reason_code)` | Pauses the payment, escrow, and refund contracts in one call, optionally with an expiry. See [Bounded Emergency Pause](#bounded-emergency-pause). | Pauser |
-| `emergency_unpause_all(pauser)` | Unpauses the payment, escrow, and refund contracts in one call and clears any pause expiry. | Pauser |
+| `initialize(admin, pauser, payment_contract, escrow_contract, refund_contract)` | Configures the contract with the admin, pauser, and child contract addresses. Grants all roles to admin. | Admin (sets all roles) |
+| `emergency_pause_all(pauser, reason, max_pause_seconds, reason_code)` | Pauses the payment, escrow, and refund contracts in one call, optionally with an expiry. See [Bounded Emergency Pause](#bounded-emergency-pause). | Pauser (Operator role) |
+| `emergency_unpause_all(admin, pauser)` | Unpauses all children and clears pause expiry. Requires both admin member and pauser authorization. | Admin member + Pauser |
 | `extend_emergency_pause(admin, additional_seconds)` | Pushes back the expiry of a bounded pause before it is reached. | Admin member (any threshold) |
-| `expire_emergency_pause()` | Unpauses all children once a bounded pause has reached its expiry. | Anyone (children still check the pauser, see below) |
-| `emergency_pause_function(pauser, target, function_name, reason, reason_code)` | Pauses one function on the targeted child contract only. | Pauser |
-| `emergency_unpause_function(pauser, target, function_name)` | Unpauses one function on the targeted child contract only. | Pauser |
+| `expire_emergency_pause()` | Unpauses all children once a bounded pause has reached its expiry. | Anyone (children check pauser) |
+| `emergency_pause_function(pauser, target, function_name, reason, reason_code)` | Pauses one function on the targeted child contract only. | Pauser (Operator role) |
+| `emergency_unpause_function(pauser, target, function_name)` | Unpauses one function on the targeted child contract only. | Pauser (Operator role) |
+| `grant_role(admin, role, account)` | Grants a role (Upgrader, Treasurer, Operator) to an account via proposal. | Admin member |
+| `revoke_role(admin, role, account)` | Revokes a role from an account via proposal. | Admin member |
+| `add_pauser(admin, pauser)` | Adds a pauser to the pauser set via proposal. | Admin member |
+| `remove_pauser(admin, pauser)` | Removes a pauser from the pauser set via proposal. | Admin member |
+| `set_proposal_ttl(admin, seconds)` | Sets the proposal TTL (time-to-live) via proposal. | Admin member |
+| `queue_admin_change(admin, admins, threshold)` | Queues an admin set change for delayed execution. | Admin member |
+| `cancel_admin_change(admin)` | Cancels a pending admin change. | Admin member |
+| `apply_admin_change(admin)` | Applies a pending admin change after the delay. | Admin member |
+| `set_admin_change_delay(admin, delay_seconds)` | Sets the admin change delay. | Admin member |
 | `set_payment_contract(admin, payment_contract)` | Updates the stored payment contract address. | Admin member, threshold 1 only |
 | `set_escrow_contract(admin, escrow_contract)` | Updates the stored escrow contract address. | Admin member, threshold 1 only |
 | `set_refund_contract(admin, refund_contract)` | Updates the stored refund contract address. | Admin member, threshold 1 only |
 | `upgrade(admin, new_wasm_hash)` | Replaces the coordinator WASM. | Admin member, threshold 1 only |
-| `upgrade_children(admin, payment_hash, escrow_hash, refund_hash)` | Pauses, upgrades and unpauses all three child contracts in one call. See [Coordinated Child Upgrades](#coordinated-child-upgrades). | Admin member, threshold 1 only |
+| `upgrade_children(admin, payment_hash, escrow_hash, refund_hash)` | Pauses, upgrades and unpauses all three child contracts in one call. | Admin member, threshold 1 only |
 | `set_admins(admin, admins, threshold)` | Replaces the admin set and threshold. | Admin member, threshold 1 only |
 | `propose_action(proposer, action, description_hash)` | Proposes a privileged action with an optional hash of its off-chain rationale. | Admin member |
 | `approve_action(approver, proposal_id)` | Approves an open proposal. | Admin member |
@@ -61,7 +80,13 @@ Every privileged function performs two authorization checks:
 |---|---|---|
 | `get_admins()` | The admin set. `NotInitialized` before `initialize`. | `Vec<Address>` |
 | `get_threshold()` | The signature threshold. `NotInitialized` before `initialize`. | `u32` |
-| `get_pauser()` | The stored pauser address. `NotInitialized` before `initialize`. | `Address` |
+| `get_pauser()` | The first pauser address (backwards compatibility). `NotInitialized` before `initialize`. | `Address` |
+| `get_pausers()` | The set of all pausers (Operator role holders). | `Vec<Address>` |
+| `has_role(role, account)` | Checks if an account has a specific role. | `bool` |
+| `get_role_count(role)` | Returns the count of accounts with a role. | `u32` |
+| `get_proposal_ttl()` | The current proposal TTL in seconds. | `u64` |
+| `get_pending_admin_change()` | The pending admin change, if any. | `Option<PendingAdminChange>` |
+| `get_admin_change_delay()` | The current admin change delay in seconds. | `u64` |
 | `get_contracts()` | The stored child contract addresses. `NotInitialized` before `initialize`. | `ContractAddresses` containing `payment`, `escrow`, `refund` |
 | `get_proposal(proposal_id)` | A proposal by id. `ProposalNotFound` if unknown. | `AdminProposal` |
 | `get_emergency_pause_expiry()` | When the current bounded pause may be expired, or `None` if no bounded pause is in effect. | `Option<u64>` |
