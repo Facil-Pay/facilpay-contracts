@@ -1044,6 +1044,8 @@ client.enforce_processing_deadline(&customer, &refund_id);
 - `get_refund_evidence()` — Gets evidence submitted by a specific party.
 - `get_all_refund_evidence()` — Gets all evidence entries for a refund dispute.
 
+Evidence is optional for every `RefundReasonCode`. `request_refund()` takes no evidence hash and does not check for evidence, so a refund can be created and decided with no evidence at all. Evidence is added afterwards with `submit_refund_evidence()`: the refund's customer and merchant can each submit one SHA-256 `evidence_hash`. It is stored as a `RefundEvidence` entry (`refund_id`, `submitter`, `evidence_hash`, `submitted_at`), separately from the `Refund` record. A second submission from the same party fails with `EvidenceAlreadySubmitted`.
+
 ### Refund Messages
 
 - `post_refund_message()` — Customer, merchant, or an assigned arbitrator posts a verifiable reference to an off-chain message about a refund.
