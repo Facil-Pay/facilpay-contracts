@@ -60,19 +60,72 @@ fn spend_counts_only_active_subscriptions_in_the_given_token() {
     let other_token = new_token(&env, &contract_id, &customer);
 
     env.ledger().set_timestamp(1000);
-    assert_eq!(client.get_customer_subscription_spend(&customer, &token), (0, 0, 0));
+    assert_eq!(
+        client.get_customer_subscription_spend(&customer, &token),
+        (0, 0, 0)
+    );
 
     // Monthly: 100 per 30 days, first charge inside the window.
-    create_sub(&env, &client, &customer, &merchant, &token, 100, 30 * DAY, 0, 0);
+    create_sub(
+        &env,
+        &client,
+        &customer,
+        &merchant,
+        &token,
+        100,
+        30 * DAY,
+        0,
+        0,
+    );
     // Weekly: 10 per 7 days => 10 * 30 / 7 = 42 per month; 4 charges in 30 days.
-    create_sub(&env, &client, &customer, &merchant, &token, 10, 7 * DAY, 0, 0);
+    create_sub(
+        &env,
+        &client,
+        &customer,
+        &merchant,
+        &token,
+        10,
+        7 * DAY,
+        0,
+        0,
+    );
     // Different token: excluded.
-    create_sub(&env, &client, &customer, &merchant, &other_token, 500, 30 * DAY, 0, 0);
+    create_sub(
+        &env,
+        &client,
+        &customer,
+        &merchant,
+        &other_token,
+        500,
+        30 * DAY,
+        0,
+        0,
+    );
     // Paused: excluded.
-    let paused = create_sub(&env, &client, &customer, &merchant, &token, 999, 30 * DAY, 0, 0);
+    let paused = create_sub(
+        &env,
+        &client,
+        &customer,
+        &merchant,
+        &token,
+        999,
+        30 * DAY,
+        0,
+        0,
+    );
     client.pause_subscription(&customer, &paused);
     // Cancelled: excluded.
-    let cancelled = create_sub(&env, &client, &customer, &merchant, &token, 999, 30 * DAY, 0, 0);
+    let cancelled = create_sub(
+        &env,
+        &client,
+        &customer,
+        &merchant,
+        &token,
+        999,
+        30 * DAY,
+        0,
+        0,
+    );
     client.cancel_subscription(&customer, &cancelled);
 
     let (active, monthly, due) = client.get_customer_subscription_spend(&customer, &token);
@@ -92,7 +145,17 @@ fn annual_interval_is_normalised_to_a_30_day_month() {
 
     env.ledger().set_timestamp(1000);
     // 1200 per 365 days => 1200 * 30 / 365 = 98 per month; next charge is outside the window.
-    create_sub(&env, &client, &customer, &merchant, &token, 1200, 365 * DAY, 0, 0);
+    create_sub(
+        &env,
+        &client,
+        &customer,
+        &merchant,
+        &token,
+        1200,
+        365 * DAY,
+        0,
+        0,
+    );
 
     let (active, monthly, due) = client.get_customer_subscription_spend(&customer, &token);
     assert_eq!(active, 1);
@@ -111,7 +174,17 @@ fn due_excludes_cycles_at_or_after_ends_at() {
 
     env.ledger().set_timestamp(1000);
     // Charges at +5d and +10d; the subscription ends at +12d, so +15d is never billed.
-    create_sub(&env, &client, &customer, &merchant, &token, 100, 5 * DAY, 12 * DAY, 0);
+    create_sub(
+        &env,
+        &client,
+        &customer,
+        &merchant,
+        &token,
+        100,
+        5 * DAY,
+        12 * DAY,
+        0,
+    );
 
     let (_, _, due) = client.get_customer_subscription_spend(&customer, &token);
     assert_eq!(due, 2 * 100);
@@ -129,7 +202,17 @@ fn due_skips_cycles_inside_a_free_trial() {
     env.ledger().set_timestamp(1000);
     // 7-day trial with 5-day interval: the +5d cycle is free, billing starts at +10d.
     // Charges at +10d, +15d, +20d, +25d, +30d fall within the 30-day window.
-    create_sub(&env, &client, &customer, &merchant, &token, 100, 5 * DAY, 0, 7 * DAY);
+    create_sub(
+        &env,
+        &client,
+        &customer,
+        &merchant,
+        &token,
+        100,
+        5 * DAY,
+        0,
+        7 * DAY,
+    );
 
     let (active, _, due) = client.get_customer_subscription_spend(&customer, &token);
     assert_eq!(active, 1);

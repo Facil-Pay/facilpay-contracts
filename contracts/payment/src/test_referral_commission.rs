@@ -11,7 +11,13 @@ mod tests {
 
     const AMOUNT: i128 = 10_000;
 
-    fn setup_env() -> (Env, PaymentContractClient<'static>, Address, Address, Address) {
+    fn setup_env() -> (
+        Env,
+        PaymentContractClient<'static>,
+        Address,
+        Address,
+        Address,
+    ) {
         let env = Env::default();
         env.mock_all_auths_allowing_non_root_auth();
 
@@ -68,7 +74,10 @@ mod tests {
             &env, &client, &admin, &customer, &merchant, &token, &referrer,
         );
 
-        assert_eq!(client.get_payment(&payment_id).status, PaymentStatus::Completed);
+        assert_eq!(
+            client.get_payment(&payment_id).status,
+            PaymentStatus::Completed
+        );
         let token_client = token::Client::new(&env, &token);
         assert_eq!(token_client.balance(&referrer), 1_000);
         assert_eq!(token_client.balance(&merchant), 9_000);
@@ -91,7 +100,10 @@ mod tests {
             &metadata,
             &customer,
         );
-        assert_eq!(self_referred, Err(Ok(Error::FeatureExt(FeatureExtError::InvalidReferrer))));
+        assert_eq!(
+            self_referred,
+            Err(Ok(Error::FeatureExt(FeatureExtError::InvalidReferrer)))
+        );
 
         let as_merchant = client.try_create_payment_with_referrer(
             &customer,
@@ -103,7 +115,10 @@ mod tests {
             &metadata,
             &merchant,
         );
-        assert_eq!(as_merchant, Err(Ok(Error::FeatureExt(FeatureExtError::InvalidReferrer))));
+        assert_eq!(
+            as_merchant,
+            Err(Ok(Error::FeatureExt(FeatureExtError::InvalidReferrer)))
+        );
     }
 
     #[test]
@@ -122,7 +137,12 @@ mod tests {
             &String::from_str(&env, "referral test"),
             &referrer,
         );
-        assert_eq!(result, Err(Ok(Error::FeatureExt(FeatureExtError::ReferralProgramNotFound))));
+        assert_eq!(
+            result,
+            Err(Ok(Error::FeatureExt(
+                FeatureExtError::ReferralProgramNotFound
+            )))
+        );
     }
 
     #[test]

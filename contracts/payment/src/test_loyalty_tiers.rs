@@ -105,16 +105,28 @@ fn completed_payments_accrue_at_tier_multiplier_and_emit_on_crossing() {
     // Lifetime volume 1_000 reaches tier 0 (1.5x): 1_000 / 100 = 10 base points -> 15.
     let first = create(&s, 1_000);
     assert!(has_event(&s.env, "LoyaltyTierChanged"));
-    assert_eq!(s.client.get_customer_loyalty_tier(&s.customer), Some((0, 15_000)));
+    assert_eq!(
+        s.client.get_customer_loyalty_tier(&s.customer),
+        Some((0, 15_000))
+    );
     s.client.complete_payment(&s.admin, &first);
-    assert_eq!(s.client.get_loyalty_balance(&s.customer).unwrap().points, 15);
+    assert_eq!(
+        s.client.get_loyalty_balance(&s.customer).unwrap().points,
+        15
+    );
 
     // Lifetime volume 5_000 reaches tier 1 (2x): 4_000 / 100 = 40 base points -> 80.
     let second = create(&s, 4_000);
     assert!(has_event(&s.env, "LoyaltyTierChanged"));
-    assert_eq!(s.client.get_customer_loyalty_tier(&s.customer), Some((1, 20_000)));
+    assert_eq!(
+        s.client.get_customer_loyalty_tier(&s.customer),
+        Some((1, 20_000))
+    );
     s.client.complete_payment(&s.admin, &second);
-    assert_eq!(s.client.get_loyalty_balance(&s.customer).unwrap().points, 95);
+    assert_eq!(
+        s.client.get_loyalty_balance(&s.customer).unwrap().points,
+        95
+    );
 }
 
 #[test]

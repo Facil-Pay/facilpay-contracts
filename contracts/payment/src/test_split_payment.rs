@@ -430,7 +430,9 @@ fn test_fixed_amounts_exceeding_total_rejected() {
     let result = client.try_create_split_payment(&customer, &merchant, &1000, &token, &recipients);
     assert_eq!(
         result,
-        Err(Ok(Error::FeatureExt(FeatureExtError::FixedAmountsExceedTotal)))
+        Err(Ok(Error::FeatureExt(
+            FeatureExtError::FixedAmountsExceedTotal
+        )))
     );
 }
 

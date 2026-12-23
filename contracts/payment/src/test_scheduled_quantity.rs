@@ -155,8 +155,7 @@ fn schedule_rejects_invalid_requests() {
         Err(Ok(Error::Subscription(SubscriptionError::InvalidQuantity)))
     );
     assert_eq!(
-        f.client
-            .try_schedule_quantity_change(&f.customer, &999, &2),
+        f.client.try_schedule_quantity_change(&f.customer, &999, &2),
         Err(Ok(Error::Subscription(SubscriptionError::NotFound)))
     );
     f.client

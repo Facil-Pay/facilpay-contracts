@@ -1705,3 +1705,11 @@ pub struct ArbitrationStake {
 ## 🔗 Links
 
 - [Root README](../../README.md)
+
+## Solvency
+
+### `get_token_liabilities(token) -> i128`
+
+Read-only. Returns what the contract records as owed in `token`: the sum of every merchant's refund reserve in `token`, plus slashed arbitrator bonds held for the treasury in `token`. Used by the admin coordinator's `check_solvency`. No errors, no events.
+
+The per-token reserve total (`RefundExtKey::TotalRefundReserve(token)`) is kept in step by every reserve deposit, withdrawal and debit. A reserve last changed before this total was introduced is counted from its next change onward.

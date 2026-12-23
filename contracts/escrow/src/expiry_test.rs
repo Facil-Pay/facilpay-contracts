@@ -336,7 +336,10 @@ fn test_expire_escrows_batch_expires_eligible_and_skips_rest() {
     let expired = client.expire_escrows_batch(&keeper, &ids);
 
     assert_eq!(expired, soroban_sdk::vec![&env, expired_id]);
-    assert_eq!(client.get_escrow(&expired_id).status, EscrowStatus::Cancelled);
+    assert_eq!(
+        client.get_escrow(&expired_id).status,
+        EscrowStatus::Cancelled
+    );
     assert_eq!(client.get_escrow(&future_id).status, EscrowStatus::Locked);
 }
 

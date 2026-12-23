@@ -2252,3 +2252,9 @@ This feature adds no error codes and emits no events.
 let usdc = client.get_escrow_analytics_by_token(&usdc_token);
 let released_usdc = usdc.released;
 ```
+
+## Solvency
+
+### `get_token_liabilities(token) -> i128`
+
+Read-only. Returns what the contract records as owed in `token`: escrow principal still locked (`volume - released - refunded` from `get_escrow_analytics_by_token`, floored at 0), plus escrow fees accumulated in `token` and not yet withdrawn. Used by the admin coordinator's `check_solvency`. No errors, no events.

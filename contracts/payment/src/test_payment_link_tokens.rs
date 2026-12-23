@@ -134,7 +134,9 @@ fn test_single_token_link_accepts_only_its_token() {
     );
     client.use_payment_link(&alice, &link_id, &usdc);
     assert_eq!(
-        client.get_payment_link_token_stats(&link_id, &usdc).total_collected,
+        client
+            .get_payment_link_token_stats(&link_id, &usdc)
+            .total_collected,
         100
     );
 }
@@ -185,11 +187,15 @@ fn test_multi_token_link_rejects_invalid_token_lists() {
 
     assert_eq!(
         create(Vec::new(&env)),
-        Err(Ok(Error::PaymentLink(PaymentLinkError::InvalidPaymentLinkTokens)))
+        Err(Ok(Error::PaymentLink(
+            PaymentLinkError::InvalidPaymentLinkTokens
+        )))
     );
     assert_eq!(
         create(pairs(&env, &[(&usdc, 100), (&usdc, 200)])),
-        Err(Ok(Error::PaymentLink(PaymentLinkError::InvalidPaymentLinkTokens)))
+        Err(Ok(Error::PaymentLink(
+            PaymentLinkError::InvalidPaymentLinkTokens
+        )))
     );
     assert_eq!(
         create(pairs(&env, &[(&usdc, 100), (&eurc, 0)])),
@@ -201,7 +207,9 @@ fn test_multi_token_link_rejects_invalid_token_lists() {
     }
     assert_eq!(
         create(too_many),
-        Err(Ok(Error::PaymentLink(PaymentLinkError::InvalidPaymentLinkTokens)))
+        Err(Ok(Error::PaymentLink(
+            PaymentLinkError::InvalidPaymentLinkTokens
+        )))
     );
 }
 
@@ -223,7 +231,9 @@ fn test_multi_token_link_has_no_single_link_stats() {
     );
     assert_eq!(
         client.try_get_payment_link_stats(&link_id),
-        Err(Ok(Error::PaymentLink(PaymentLinkError::MultiTokenStatsRequired)))
+        Err(Ok(Error::PaymentLink(
+            PaymentLinkError::MultiTokenStatsRequired
+        )))
     );
     let unused = client.get_payment_link_token_stats(&link_id, &usdc);
     assert_eq!(unused.usage_count, 0);

@@ -3,8 +3,8 @@ use escrow::EscrowContractClient;
 use payments::PaymentContractClient;
 use refund::RefundContractClient;
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, Address,
-    BytesN, Env, String, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN,
+    Env, String, Vec,
 };
 
 /// Schema version of the coordinator itself, reported by `get_platform_versions` (#817).
@@ -28,17 +28,11 @@ pub const DEFAULT_CHILD_UPGRADE_DELAY: u64 = 24 * 60 * 60;
 /// Default number of vetoes that cancel a queued child upgrade (#874).
 pub const DEFAULT_CHILD_UPGRADE_VETOES: u32 = 2;
 
-/// Default delay, in seconds, before a queued admin change takes effect.
-pub const DEFAULT_ADMIN_CHANGE_DELAY: u64 = 24 * 60 * 60;
+/// Maximum number of actions an `AdminAction::Batch` may carry.
+pub const MAX_BATCH_ACTIONS: u32 = 10;
 
-/// Maximum number of pausers allowed (#820).
-pub const MAX_PAUSERS: u32 = 10;
-
-/// Minimum proposal TTL in seconds (1 hour).
-pub const MIN_PROPOSAL_TTL_SECONDS: u64 = 60 * 60;
-
-/// Maximum proposal TTL in seconds (30 days).
-pub const MAX_PROPOSAL_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// Largest fee rate, in basis points, accepted for a child fee action.
+pub const MAX_FEE_BPS: u32 = 10_000;
 
 #[contracterror]
 #[derive(Clone, Debug, PartialEq)]
@@ -74,21 +68,12 @@ pub enum Error {
     UpgradeVetoed = 23,
     InvalidUpgradeConfig = 24,
     AlreadyVetoed = 25,
-    // #878: role-based access control
-    RoleAlreadyGranted = 26,
-    RoleNotGranted = 27,
-    InvalidRole = 28,
-    MaxPausersReached = 29,
-    PauserNotFound = 30,
-    // #879: configurable proposal TTL
-    InvalidProposalTtl = 31,
-    ProposalTtlNotConfigurable = 32,
-    // #880: queued admin changes
-    NoPendingAdminChange = 33,
-    AdminChangePending = 34,
-    AdminChangeTooEarly = 35,
-    AdminChangeCancelled = 36,
-    InvalidAdminChangeDelay = 37,
+    // Fee actions executed on the children through the coordinator.
+    CoordinatorNotChildAdmin = 26,
+    InvalidFeeSettings = 27,
+    // AdminAction::Batch
+    InvalidBatch = 28,
+    NestedBatch = 29,
 }
 
 #[contracttype]
@@ -176,6 +161,121 @@ pub enum AdminAction {
     SetAdmins(Vec<Address>, u32),
     /// Upgrade the payment, escrow and refund contracts together (#819).
     UpgradeChildren(BytesN<32>, BytesN<32>, BytesN<32>),
+    /// Replace the payment contract's platform fee configuration.
+    SetPaymentFee(PaymentFeeSettings),
+    /// Replace the escrow contract's global escrow fee configuration.
+    SetEscrowFee(EscrowFeeSettings),
+    /// Withdraw every child's accumulated fees in `token` (first field) to
+    /// `treasury` (second field). A child that fails is reported, not fatal.
+    WithdrawChildFees(Address, Address),
+    /// Run every listed action in order, or none of them. Holds 1 to
+    /// `MAX_BATCH_ACTIONS` actions; a batch may not contain another batch.
+    Batch(Vec<AdminAction>),
+}
+
+/// Payment fee configuration pushed by `AdminAction::SetPaymentFee`. Mirrors
+/// the payment contract's `FeeConfig`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentFeeSettings {
+    /// Platform fee in basis points (0..=10000).
+    pub fee_bps: u32,
+    /// Smallest fee charged per payment (>= 0).
+    pub min_fee: i128,
+    /// Largest fee charged per payment (>= `min_fee`).
+    pub max_fee: i128,
+    /// Address fees are withdrawn to by the payment contract's own `withdraw_fees`.
+    pub treasury: Address,
+    /// Token fees are accounted in.
+    pub fee_token: Address,
+    /// Whether fees are charged at all.
+    pub active: bool,
+}
+
+/// Escrow fee configuration pushed by `AdminAction::SetEscrowFee`. Mirrors
+/// the escrow contract's `EscrowFeeConfig`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowFeeSettings {
+    /// Escrow fee in basis points (0..=10000).
+    pub fee_bps: i128,
+    /// Recipient recorded in the escrow fee configuration.
+    pub fee_recipient: Address,
+    /// Whether escrow fees are charged at all.
+    pub enabled: bool,
+    /// Optional absolute cap per escrow (>= 0); `None` means uncapped.
+    pub max_fee: Option<i128>,
+}
+
+/// Emitted when a fee action updates a child's fee configuration.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChildFeeConfigured {
+    pub child_kind: ChildKind,
+    pub fee_bps: i128,
+    pub recipient: Address,
+    pub enabled: bool,
+    pub configured_by: Address,
+    pub configured_at: u64,
+}
+
+/// One child's part of an `AdminAction::WithdrawChildFees`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChildFeeWithdrawal {
+    pub child_kind: ChildKind,
+    pub contract: Address,
+    /// Amount transferred to the treasury; 0 when nothing was due or the call failed.
+    pub amount: i128,
+    /// `false` when the child rejected the call (e.g. the coordinator is not its admin).
+    pub succeeded: bool,
+}
+
+/// Summary emitted once per `AdminAction::WithdrawChildFees`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChildFeesWithdrawn {
+    pub token: Address,
+    pub treasury: Address,
+    pub withdrawals: Vec<ChildFeeWithdrawal>,
+    pub total: i128,
+    pub failed: u32,
+    pub executed_by: Address,
+}
+
+/// Emitted after every action of an `AdminAction::Batch` has been applied.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminBatchExecuted {
+    pub action_count: u32,
+    pub executed_by: Address,
+}
+
+/// Outcome of a solvency check for one child.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SolvencyStatus {
+    /// Token balance covers recorded liabilities.
+    Solvent,
+    /// Recorded liabilities exceed the token balance.
+    Deficit,
+    /// The balance or the liabilities could not be read.
+    Unknown,
+}
+
+/// Per-child result of `check_solvency`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChildSolvency {
+    pub child_kind: ChildKind,
+    pub contract: Address,
+    /// The child's balance of the token (0 if it could not be read).
+    pub balance: i128,
+    /// What the child records as owed in the token (0 if it could not be read).
+    pub liabilities: i128,
+    /// `balance - liabilities`; negative means a deficit.
+    pub surplus: i128,
+    pub status: SolvencyStatus,
 }
 
 /// A pending or executed multisig proposal (#816).
@@ -791,7 +891,10 @@ fn upgrade_wasm(env: &Env, new_wasm_hash: BytesN<32>, upgraded_by: Address) {
     .publish(env);
 }
 
-fn apply_action(env: &Env, action: AdminAction, executed_by: Address) {
+/// Applies an action. An `Err` (or a failing child call) aborts the whole
+/// invocation, so every write made by this action, and by earlier actions of
+/// the same batch, is reverted.
+fn apply_action(env: &Env, action: AdminAction, executed_by: Address) -> Result<(), Error> {
     match action {
         AdminAction::SetPaymentContract(addr) => env
             .storage()
@@ -808,12 +911,272 @@ fn apply_action(env: &Env, action: AdminAction, executed_by: Address) {
         AdminAction::Upgrade(hash) => upgrade_wasm(env, hash, executed_by),
         AdminAction::SetAdmins(admins, threshold) => store_admin_set(env, admins, threshold),
         AdminAction::UpgradeChildren(payment_hash, escrow_hash, refund_hash) => {
-            if let Err(e) =
-                upgrade_children_wasm(env, payment_hash, escrow_hash, refund_hash, executed_by)
-            {
-                panic_with_error!(env, e);
+            upgrade_children_wasm(env, payment_hash, escrow_hash, refund_hash, executed_by)?
+        }
+        AdminAction::SetPaymentFee(settings) => set_payment_fee(env, settings, executed_by)?,
+        AdminAction::SetEscrowFee(settings) => set_escrow_fee(env, settings, executed_by)?,
+        AdminAction::WithdrawChildFees(token, treasury) => {
+            withdraw_child_fees(env, token, treasury, executed_by)?;
+        }
+        AdminAction::Batch(actions) => {
+            validate_batch(&actions)?;
+            let action_count = actions.len();
+            for inner in actions.iter() {
+                apply_action(env, inner, executed_by.clone())?;
+            }
+            AdminBatchExecuted {
+                action_count,
+                executed_by,
+            }
+            .publish(env);
+        }
+    }
+    Ok(())
+}
+
+/// Checks an action's arguments before it is stored as a proposal.
+fn validate_action(action: &AdminAction) -> Result<(), Error> {
+    match action {
+        AdminAction::SetAdmins(admins, threshold) => validate_admin_set(admins, *threshold),
+        AdminAction::SetPaymentFee(settings) => validate_payment_fee(settings),
+        AdminAction::SetEscrowFee(settings) => validate_escrow_fee(settings),
+        AdminAction::Batch(actions) => validate_batch(actions),
+        _ => Ok(()),
+    }
+}
+
+/// A batch holds 1..=`MAX_BATCH_ACTIONS` actions, none of them a batch, and
+/// each of them valid on its own.
+fn validate_batch(actions: &Vec<AdminAction>) -> Result<(), Error> {
+    if actions.is_empty() || actions.len() > MAX_BATCH_ACTIONS {
+        return Err(Error::InvalidBatch);
+    }
+    for inner in actions.iter() {
+        if let AdminAction::Batch(_) = inner {
+            return Err(Error::NestedBatch);
+        }
+        validate_action(&inner)?;
+    }
+    Ok(())
+}
+
+fn validate_payment_fee(settings: &PaymentFeeSettings) -> Result<(), Error> {
+    if settings.fee_bps > MAX_FEE_BPS || settings.min_fee < 0 || settings.max_fee < settings.min_fee
+    {
+        return Err(Error::InvalidFeeSettings);
+    }
+    Ok(())
+}
+
+fn validate_escrow_fee(settings: &EscrowFeeSettings) -> Result<(), Error> {
+    if settings.fee_bps < 0
+        || settings.fee_bps > i128::from(MAX_FEE_BPS)
+        || settings.max_fee.is_some_and(|cap| cap < 0)
+    {
+        return Err(Error::InvalidFeeSettings);
+    }
+    Ok(())
+}
+
+/// Fails with `CoordinatorNotChildAdmin` unless the coordinator's own address
+/// is in the child's multisig admin list. Only payment and escrow carry fee
+/// configurations set through the coordinator; refund is never checked here.
+fn require_coordinator_is_child_admin(
+    env: &Env,
+    target: ChildKind,
+    child: &Address,
+) -> Result<(), Error> {
+    let coordinator = env.current_contract_address();
+    let is_admin = match target {
+        ChildKind::Payment => matches!(
+            PaymentContractClient::new(env, child).try_get_multisig_config(),
+            Ok(Ok(config)) if config.admins.contains(&coordinator)
+        ),
+        ChildKind::Escrow => matches!(
+            EscrowContractClient::new(env, child).try_get_multisig_config(),
+            Ok(Ok(config)) if config.admins.contains(&coordinator)
+        ),
+        ChildKind::Refund => false,
+    };
+    if !is_admin {
+        return Err(Error::CoordinatorNotChildAdmin);
+    }
+    Ok(())
+}
+
+fn set_payment_fee(
+    env: &Env,
+    settings: PaymentFeeSettings,
+    configured_by: Address,
+) -> Result<(), Error> {
+    validate_payment_fee(&settings)?;
+    let child = child_contract(env, ChildKind::Payment)?;
+    require_coordinator_is_child_admin(env, ChildKind::Payment, &child)?;
+    let config = payments::FeeConfig {
+        fee_bps: settings.fee_bps,
+        min_fee: settings.min_fee,
+        max_fee: settings.max_fee,
+        treasury: settings.treasury.clone(),
+        fee_token: settings.fee_token,
+        active: settings.active,
+    };
+    PaymentContractClient::new(env, &child)
+        .set_fee_config(&env.current_contract_address(), &config);
+    ChildFeeConfigured {
+        child_kind: ChildKind::Payment,
+        fee_bps: i128::from(settings.fee_bps),
+        recipient: settings.treasury,
+        enabled: settings.active,
+        configured_by,
+        configured_at: env.ledger().timestamp(),
+    }
+    .publish(env);
+    Ok(())
+}
+
+fn set_escrow_fee(
+    env: &Env,
+    settings: EscrowFeeSettings,
+    configured_by: Address,
+) -> Result<(), Error> {
+    validate_escrow_fee(&settings)?;
+    let child = child_contract(env, ChildKind::Escrow)?;
+    require_coordinator_is_child_admin(env, ChildKind::Escrow, &child)?;
+    let config = escrow::EscrowFeeConfig {
+        fee_bps: settings.fee_bps,
+        fee_recipient: settings.fee_recipient.clone(),
+        enabled: settings.enabled,
+        max_fee: settings.max_fee,
+    };
+    EscrowContractClient::new(env, &child)
+        .set_escrow_fee_config(&env.current_contract_address(), &config);
+    ChildFeeConfigured {
+        child_kind: ChildKind::Escrow,
+        fee_bps: settings.fee_bps,
+        recipient: settings.fee_recipient,
+        enabled: settings.enabled,
+        configured_by,
+        configured_at: env.ledger().timestamp(),
+    }
+    .publish(env);
+    Ok(())
+}
+
+/// Withdraws each child's fees in `token` to `treasury`. Every child call is a
+/// `try_` call: a child that fails is rolled back on its own and reported with
+/// `succeeded: false`, and the other children are still withdrawn.
+///
+/// - payment: `withdraw_fees_to` (accumulated platform fees).
+/// - escrow: `withdraw_escrow_fees` (accumulated escrow fees).
+/// - refund: `withdraw_slashed_bonds` (slashed arbitrator bonds held for the
+///   treasury). Refund and arbitration fees are paid to the treasury when
+///   they are charged, so refund has no other fee balance.
+fn withdraw_child_fees(
+    env: &Env,
+    token: Address,
+    treasury: Address,
+    executed_by: Address,
+) -> Result<Vec<ChildFeeWithdrawal>, Error> {
+    let (payment, escrow, refund) = child_contracts(env)?;
+    let coordinator = env.current_contract_address();
+
+    let payment_result = match PaymentContractClient::new(env, &payment).try_withdraw_fees_to(
+        &coordinator,
+        &token,
+        &treasury,
+    ) {
+        Ok(Ok(amount)) => (amount, true),
+        _ => (0, false),
+    };
+    let escrow_result = match EscrowContractClient::new(env, &escrow).try_withdraw_escrow_fees(
+        &coordinator,
+        &token,
+        &treasury,
+    ) {
+        Ok(Ok(amount)) => (amount, true),
+        _ => (0, false),
+    };
+    let refund_client = RefundContractClient::new(env, &refund);
+    let refund_result = match refund_client.try_get_slashed_bond_balance(&token) {
+        // Nothing to withdraw: report success without calling the child,
+        // whose withdrawal rejects an empty balance.
+        Ok(Ok(balance)) if balance <= 0 => (0, true),
+        Ok(Ok(_)) => {
+            match refund_client.try_withdraw_slashed_bonds(&coordinator, &token, &treasury) {
+                Ok(Ok(amount)) => (amount, true),
+                _ => (0, false),
             }
         }
+        _ => (0, false),
+    };
+
+    let mut withdrawals = Vec::new(env);
+    let mut total: i128 = 0;
+    let mut failed: u32 = 0;
+    for (child_kind, contract, (amount, succeeded)) in [
+        (ChildKind::Payment, payment, payment_result),
+        (ChildKind::Escrow, escrow, escrow_result),
+        (ChildKind::Refund, refund, refund_result),
+    ] {
+        total = total.saturating_add(amount);
+        if !succeeded {
+            failed += 1;
+        }
+        withdrawals.push_back(ChildFeeWithdrawal {
+            child_kind,
+            contract,
+            amount,
+            succeeded,
+        });
+    }
+
+    ChildFeesWithdrawn {
+        token,
+        treasury,
+        withdrawals: withdrawals.clone(),
+        total,
+        failed,
+        executed_by,
+    }
+    .publish(env);
+    Ok(withdrawals)
+}
+
+/// Reads one child's token balance and recorded liabilities. Never panics: a
+/// call that fails yields `SolvencyStatus::Unknown`.
+fn child_solvency(env: &Env, target: ChildKind, child: Address, token: &Address) -> ChildSolvency {
+    let balance = match token::TokenClient::new(env, token).try_balance(&child) {
+        Ok(Ok(balance)) => Some(balance),
+        _ => None,
+    };
+    let liabilities = match target {
+        ChildKind::Payment => PaymentContractClient::new(env, &child)
+            .try_get_token_liabilities(token)
+            .ok()
+            .and_then(|r| r.ok()),
+        ChildKind::Escrow => EscrowContractClient::new(env, &child)
+            .try_get_token_liabilities(token)
+            .ok()
+            .and_then(|r| r.ok()),
+        ChildKind::Refund => RefundContractClient::new(env, &child)
+            .try_get_token_liabilities(token)
+            .ok()
+            .and_then(|r| r.ok()),
+    };
+    let status = match (balance, liabilities) {
+        (Some(b), Some(l)) if b >= l => SolvencyStatus::Solvent,
+        (Some(_), Some(_)) => SolvencyStatus::Deficit,
+        _ => SolvencyStatus::Unknown,
+    };
+    let balance = balance.unwrap_or(0);
+    let liabilities = liabilities.unwrap_or(0);
+    ChildSolvency {
+        child_kind: target,
+        contract: child,
+        balance,
+        liabilities,
+        surplus: balance.saturating_sub(liabilities),
+        status,
     }
 }
 
@@ -1772,7 +2135,10 @@ impl AdminContract {
     ///
     /// # Errors
     /// `NotInitialized`, `Unauthorized` (proposer not in the admin set), and for
-    /// `SetAdmins`, `InvalidAdminSet` / `InvalidThreshold`.
+    /// `SetAdmins`, `InvalidAdminSet` / `InvalidThreshold`; for `SetPaymentFee` /
+    /// `SetEscrowFee`, `InvalidFeeSettings`; for `Batch`, `InvalidBatch` (empty
+    /// or more than `MAX_BATCH_ACTIONS` actions), `NestedBatch`, or any error
+    /// of an inner action's own validation.
     ///
     /// # Events
     /// Emits `AdminProposalCreated`.
@@ -1783,9 +2149,7 @@ impl AdminContract {
         description_hash: Option<BytesN<32>>,
     ) -> Result<u64, Error> {
         require_admin_member(&env, &proposer)?;
-        if let AdminAction::SetAdmins(admins, threshold) = &action {
-            validate_admin_set(admins, *threshold)?;
-        }
+        validate_action(&action)?;
 
         let id: u64 = env
             .storage()
@@ -1861,11 +2225,15 @@ impl AdminContract {
     ///
     /// # Errors
     /// `NotInitialized`, `Unauthorized`, `ProposalNotFound`,
-    /// `ProposalAlreadyExecuted`, `ProposalExpired` and `ThresholdNotMet`.
+    /// `ProposalAlreadyExecuted`, `ProposalExpired` and `ThresholdNotMet`;
+    /// `CoordinatorNotChildAdmin` when a fee action targets a child that does
+    /// not list the coordinator as an admin. Any error reverts the whole
+    /// call, including every earlier action of a batch.
     ///
     /// # Events
     /// Emits `AdminProposalExecuted`, plus the action's own event
-    /// (`AdminContractUpgraded` or `AdminSetUpdated`) where it has one.
+    /// (`AdminContractUpgraded`, `AdminSetUpdated`, `ChildFeeConfigured`,
+    /// `ChildFeesWithdrawn`, `AdminBatchExecuted`) where it has one.
     pub fn execute_action(env: Env, executor: Address, proposal_id: u64) -> Result<(), Error> {
         require_admin_member(&env, &executor)?;
         let mut proposal = load_proposal(&env, proposal_id)?;
@@ -1886,7 +2254,7 @@ impl AdminContract {
             .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
 
-        apply_action(&env, proposal.action, executor.clone());
+        apply_action(&env, proposal.action, executor.clone())?;
 
         AdminProposalExecuted {
             proposal_id,
@@ -2178,6 +2546,38 @@ impl AdminContract {
     pub fn get_threshold(env: Env) -> Result<u32, Error> {
         load_admins(&env)?;
         Ok(load_threshold(&env))
+    }
+
+    /// Reports, for each child, whether its balance of `token` covers what it
+    /// has recorded as owed in `token` (escrowed funds, reserves, fees).
+    ///
+    /// Read-only: writes no storage and emits no events. A deficit is
+    /// reported, never raised as an error; a child whose balance or
+    /// liabilities cannot be read is reported as `SolvencyStatus::Unknown`.
+    ///
+    /// Liabilities come from each child's `get_token_liabilities(token)`:
+    /// - payment: rolling reserve held + accumulated platform fees (fee token only);
+    /// - escrow: locked escrow principal + accumulated escrow fees;
+    /// - refund: merchant refund reserves + slashed bonds held for the treasury.
+    ///
+    /// # Parameters
+    /// - `token`: the token contract to check.
+    ///
+    /// # Returns
+    /// One `ChildSolvency` per child, in the order payment, escrow, refund.
+    ///
+    /// # Errors
+    /// `NotInitialized` if a child address is not set.
+    pub fn check_solvency(env: Env, token: Address) -> Result<Vec<ChildSolvency>, Error> {
+        let (payment, escrow, refund) = child_contracts(&env)?;
+        Ok(Vec::from_array(
+            &env,
+            [
+                child_solvency(&env, ChildKind::Payment, payment, &token),
+                child_solvency(&env, ChildKind::Escrow, escrow, &token),
+                child_solvency(&env, ChildKind::Refund, refund, &token),
+            ],
+        ))
     }
 
     /// Returns the coordinator's own schema version (#817).
@@ -3871,5 +4271,287 @@ mod test {
             client.try_execute_child_upgrade(&admin, &ChildKind::Payment),
             Err(Ok(Error::UpgradeVetoed))
         );
+    }
+}
+
+#[cfg(test)]
+mod treasury_test {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Events};
+    use soroban_sdk::token::{StellarAssetClient, TokenClient};
+    use soroban_sdk::{Map, Symbol, TryFromVal, Val};
+
+    struct Setup<'a> {
+        client: AdminContractClient<'a>,
+        admin: Address,
+        payment: Address,
+        escrow: Address,
+        refund: Address,
+    }
+
+    /// Registers the coordinator and three children. Children whose flag is
+    /// `true` are initialized with the coordinator as their admin; the others
+    /// with an unrelated address.
+    fn setup(env: &Env, payment_admin: bool, escrow_admin: bool) -> Setup<'_> {
+        let coordinator = env.register(AdminContract, ());
+        let client = AdminContractClient::new(env, &coordinator);
+        let outsider = Address::generate(env);
+        let pick = |own: bool| {
+            if own {
+                coordinator.clone()
+            } else {
+                outsider.clone()
+            }
+        };
+
+        let payment = env.register(payments::PaymentContract, ());
+        PaymentContractClient::new(env, &payment).initialize(&pick(payment_admin));
+        let escrow = env.register(escrow::EscrowContract, ());
+        EscrowContractClient::new(env, &escrow).initialize(&pick(escrow_admin));
+        let refund = env.register(refund::RefundContract, ());
+        RefundContractClient::new(env, &refund).initialize(&coordinator);
+
+        let admin = Address::generate(env);
+        let pauser = Address::generate(env);
+        client.initialize(&admin, &pauser, &payment, &escrow, &refund);
+        Setup {
+            client,
+            admin,
+            payment,
+            escrow,
+            refund,
+        }
+    }
+
+    fn run(s: &Setup<'_>, action: AdminAction) -> Result<(), Error> {
+        let id = s.client.propose_action(&s.admin, &action, &None);
+        match s.client.try_execute_action(&s.admin, &id) {
+            Ok(_) => Ok(()),
+            Err(Ok(e)) => Err(e),
+            Err(Err(_)) => panic!("unexpected invoke error"),
+        }
+    }
+
+    fn payment_fee(env: &Env, bps: u32) -> PaymentFeeSettings {
+        PaymentFeeSettings {
+            fee_bps: bps,
+            min_fee: 0,
+            max_fee: 1_000,
+            treasury: Address::generate(env),
+            fee_token: Address::generate(env),
+            active: true,
+        }
+    }
+
+    fn escrow_fee(env: &Env, bps: i128) -> EscrowFeeSettings {
+        EscrowFeeSettings {
+            fee_bps: bps,
+            fee_recipient: Address::generate(env),
+            enabled: true,
+            max_fee: None,
+        }
+    }
+
+    #[test]
+    fn test_fee_actions_update_children_when_coordinator_is_admin() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let s = setup(&env, true, true);
+
+        let settings = payment_fee(&env, 150);
+        run(&s, AdminAction::SetPaymentFee(settings.clone())).unwrap();
+        let stored = PaymentContractClient::new(&env, &s.payment).get_fee_config();
+        assert_eq!(stored.fee_bps, 150);
+        assert_eq!(stored.treasury, settings.treasury);
+
+        run(&s, AdminAction::SetEscrowFee(escrow_fee(&env, 75))).unwrap();
+        let stored = EscrowContractClient::new(&env, &s.escrow).get_escrow_fee_config();
+        assert_eq!(stored.fee_bps, 75);
+        assert!(stored.enabled);
+    }
+
+    #[test]
+    fn test_fee_actions_fail_clearly_when_coordinator_is_not_admin() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let s = setup(&env, false, false);
+
+        assert_eq!(
+            run(&s, AdminAction::SetPaymentFee(payment_fee(&env, 150))),
+            Err(Error::CoordinatorNotChildAdmin)
+        );
+        assert_eq!(
+            run(&s, AdminAction::SetEscrowFee(escrow_fee(&env, 75))),
+            Err(Error::CoordinatorNotChildAdmin)
+        );
+    }
+
+    #[test]
+    fn test_invalid_fee_settings_are_rejected_at_proposal() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let s = setup(&env, true, true);
+
+        let action = AdminAction::SetPaymentFee(payment_fee(&env, MAX_FEE_BPS + 1));
+        assert_eq!(
+            s.client.try_propose_action(&s.admin, &action, &None),
+            Err(Ok(Error::InvalidFeeSettings))
+        );
+        let action = AdminAction::SetEscrowFee(escrow_fee(&env, -1));
+        assert_eq!(
+            s.client.try_propose_action(&s.admin, &action, &None),
+            Err(Ok(Error::InvalidFeeSettings))
+        );
+    }
+
+    #[test]
+    fn test_withdraw_child_fees_reports_each_child_and_isolates_failures() {
+        let env = Env::default();
+        env.mock_all_auths();
+        // Payment has no fee config, so its withdrawal fails; escrow and
+        // refund have nothing to withdraw and succeed with 0.
+        let s = setup(&env, true, true);
+        let token = env
+            .register_stellar_asset_contract_v2(Address::generate(&env))
+            .address();
+        let treasury = Address::generate(&env);
+
+        run(&s, AdminAction::WithdrawChildFees(token, treasury)).unwrap();
+
+        let name = Symbol::new(&env, "child_fees_withdrawn");
+        let event = env
+            .events()
+            .all()
+            .iter()
+            .find_map(|(contract, topics, data)| {
+                let topic = Symbol::try_from_val(&env, &topics.get(0)?).ok()?;
+                if contract != s.client.address || topic != name {
+                    return None;
+                }
+                let map = Map::<Symbol, Val>::try_from_val(&env, &data).ok()?;
+                let withdrawals = map.get(Symbol::new(&env, "withdrawals"))?;
+                Vec::<ChildFeeWithdrawal>::try_from_val(&env, &withdrawals).ok()
+            })
+            .expect("ChildFeesWithdrawn event");
+        assert_eq!(event.len(), 3);
+        let payment = event.get(0).unwrap();
+        assert_eq!(payment.child_kind, ChildKind::Payment);
+        assert!(!payment.succeeded);
+        let escrow = event.get(1).unwrap();
+        assert!(escrow.succeeded);
+        assert_eq!(escrow.amount, 0);
+        let refund = event.get(2).unwrap();
+        assert!(refund.succeeded);
+        assert_eq!(refund.contract, s.refund);
+    }
+
+    #[test]
+    fn test_batch_length_is_bounded_and_nesting_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let s = setup(&env, true, true);
+
+        let empty = AdminAction::Batch(Vec::new(&env));
+        assert_eq!(
+            s.client.try_propose_action(&s.admin, &empty, &None),
+            Err(Ok(Error::InvalidBatch))
+        );
+
+        let mut too_long = Vec::new(&env);
+        for _ in 0..=MAX_BATCH_ACTIONS {
+            too_long.push_back(AdminAction::SetRefundContract(s.refund.clone()));
+        }
+        assert_eq!(
+            s.client
+                .try_propose_action(&s.admin, &AdminAction::Batch(too_long), &None),
+            Err(Ok(Error::InvalidBatch))
+        );
+
+        let inner = AdminAction::Batch(Vec::from_array(
+            &env,
+            [AdminAction::SetRefundContract(s.refund.clone())],
+        ));
+        let nested = AdminAction::Batch(Vec::from_array(&env, [inner]));
+        assert_eq!(
+            s.client.try_propose_action(&s.admin, &nested, &None),
+            Err(Ok(Error::NestedBatch))
+        );
+
+        let bad_inner = AdminAction::Batch(Vec::from_array(
+            &env,
+            [AdminAction::SetAdmins(Vec::new(&env), 1)],
+        ));
+        assert_eq!(
+            s.client.try_propose_action(&s.admin, &bad_inner, &None),
+            Err(Ok(Error::InvalidAdminSet))
+        );
+    }
+
+    #[test]
+    fn test_batch_applies_every_action_or_none() {
+        let env = Env::default();
+        env.mock_all_auths();
+        // Escrow does not list the coordinator, so SetEscrowFee fails.
+        let s = setup(&env, true, false);
+        let new_refund = Address::generate(&env);
+        let new_payment = Address::generate(&env);
+
+        let failing = AdminAction::Batch(Vec::from_array(
+            &env,
+            [
+                AdminAction::SetRefundContract(new_refund.clone()),
+                AdminAction::SetEscrowFee(escrow_fee(&env, 75)),
+            ],
+        ));
+        assert_eq!(run(&s, failing), Err(Error::CoordinatorNotChildAdmin));
+        assert_eq!(s.client.get_contracts().refund, s.refund);
+
+        let ok = AdminAction::Batch(Vec::from_array(
+            &env,
+            [
+                AdminAction::SetRefundContract(new_refund.clone()),
+                AdminAction::SetPaymentContract(new_payment.clone()),
+            ],
+        ));
+        run(&s, ok).unwrap();
+        let contracts = s.client.get_contracts();
+        assert_eq!(contracts.refund, new_refund);
+        assert_eq!(contracts.payment, new_payment);
+    }
+
+    #[test]
+    fn test_check_solvency_reports_surplus_and_deficit_without_panicking() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let s = setup(&env, true, true);
+        let issuer = Address::generate(&env);
+        let token = env.register_stellar_asset_contract_v2(issuer).address();
+        let merchant = Address::generate(&env);
+        StellarAssetClient::new(&env, &token).mint(&merchant, &1_000);
+
+        let report = s.client.check_solvency(&token);
+        assert_eq!(report.len(), 3);
+        for entry in report.iter() {
+            assert_eq!(entry.status, SolvencyStatus::Solvent);
+            assert_eq!(entry.surplus, 0);
+        }
+
+        // A reserve deposit is both held and owed.
+        RefundContractClient::new(&env, &s.refund).deposit_refund_reserve(&merchant, &token, &600);
+        let refund = s.client.check_solvency(&token).get(2).unwrap();
+        assert_eq!(refund.balance, 600);
+        assert_eq!(refund.liabilities, 600);
+        assert_eq!(refund.status, SolvencyStatus::Solvent);
+
+        // Burning tokens out of the refund contract leaves it short.
+        TokenClient::new(&env, &token).burn(&s.refund, &100);
+        let refund = s.client.check_solvency(&token).get(2).unwrap();
+        assert_eq!(refund.surplus, -100);
+        assert_eq!(refund.status, SolvencyStatus::Deficit);
+
+        // A token address that is not a contract is reported, not panicked on.
+        let bogus = Address::generate(&env);
+        let report = s.client.check_solvency(&bogus);
+        assert_eq!(report.get(0).unwrap().status, SolvencyStatus::Unknown);
     }
 }

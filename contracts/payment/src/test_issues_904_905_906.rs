@@ -80,7 +80,9 @@ fn test_payment_link_stats_unchanged_on_failed_use() {
         &String::from_str(&env, ""),
     );
     client.use_payment_link(&alice, &link_id, &token);
-    assert!(client.try_use_payment_link(&alice, &link_id, &token).is_err());
+    assert!(client
+        .try_use_payment_link(&alice, &link_id, &token)
+        .is_err());
     let stats = client.get_payment_link_stats(&link_id);
     assert_eq!(stats.usage_count, 1);
     assert_eq!(stats.total_collected, 100);

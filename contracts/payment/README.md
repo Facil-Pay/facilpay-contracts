@@ -2689,3 +2689,21 @@ stellar contract invoke --id $CONTRACT_ID \
 1. Upload the new WASM (`stellar contract upload`) and note its hash.
 2. Call `upgrade` (or execute an `UpgradeContract` proposal). Keep the storage layout compatible.
 3. If the new code changes the storage layout, call `migrate_schema(admin, target_version)` from the new code.
+
+## Solvency and Coordinator Fee Withdrawal
+
+### `get_token_liabilities(token) -> i128`
+
+Read-only. Returns what the contract records as owed in `token`: rolling reserve held for all merchants in `token`, plus accumulated platform fees when `token` is the configured `fee_token`. Used by the admin coordinator's `check_solvency`. Rolling reserve withheld before this total was introduced is not counted until it is released. No errors, no events.
+
+### `withdraw_fees_to(admin, token, to) -> i128`
+
+Withdraws all accumulated platform fees to `to` (unlike `withdraw_fees`, which always pays the configured treasury). Used by the coordinator's `AdminAction::WithdrawChildFees`.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `admin` | `Address` | A multisig admin; must authorize. |
+| `token` | `Address` | Token to withdraw. Only the configured `fee_token` holds fees; any other token returns 0. |
+| `to` | `Address` | Recipient. |
+
+Returns the amount transferred (0 when nothing is due). Errors: `MultiSigNotInitialized`, `Unauthorized`, `FeeConfigNotFound` (existing codes). Event: `FeesWithdrawn { amount, treasury: to }` when an amount is transferred.
