@@ -418,6 +418,7 @@ Returns the number of entries recorded with the given structured reason code. Re
 - The pauser must be an admin/multisig member of each child contract, otherwise the child's `pause_contract` call rejects it.
 - The child contract addresses are **mutable**: the admin can point the contract at new payment, escrow, or refund contracts via `set_payment_contract`, `set_escrow_contract`, and `set_refund_contract`. Review these setters carefully, as they redirect all future emergency calls.
 - The admin set can be changed through `set_admins` (threshold 1) or a `SetAdmins` proposal. The pauser role is permanent. Review deployment scripts carefully before calling `initialize`.
+- There is no recovery path if admin keys are lost. Only admin-set members can change the admin set, and only if enough of them remain to meet the threshold. The contract records no admin activity and has no recovery address or inactivity timeout. If too few admin keys remain, `set_admins`, upgrades, child-address setters, child-upgrade queueing and proposals can never run again. The pauser can still call `emergency_pause_all` / `emergency_unpause_all` and the function-level pauses. Keep admin keys backed up, and use a threshold below the admin-set size so that one lost key does not lock the contract.
 
 ---
 
