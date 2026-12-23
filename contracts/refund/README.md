@@ -1092,6 +1092,8 @@ Emits `RefundMessagePosted { refund_id, message_id, sender, posted_at }` from `p
 - `set_voucher_revoke_threshold()` / `get_voucher_revoke_threshold()` — Admin sets / reads the remaining balance above which revocation needs co-approval.
 - `is_voucher_revoked()` — Whether a voucher has been revoked.
 
+Vouchers are not limited to any product category. A `RefundVoucher` stores no category, and redemption never reads the category a merchant set with `tag_payment_category()`. `redeem_refund_voucher(customer, voucher_id, payment_id)` checks only the owner, revocation, whether the voucher was already redeemed, expiry and the merchant's minimum purchase (see below). `redeem_voucher_amount()` takes no `payment_id` at all. So a voucher can be redeemed against any purchase from the merchant.
+
 #### Minimum purchase for voucher redemption
 
 | Function | Parameters | Returns |
