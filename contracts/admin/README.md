@@ -542,3 +542,15 @@ Events:
 A successful execution also emits `ChildContractUpgraded` and the child's own
 pause/unpause events. As with `upgrade_children`, the coordinator must be an
 authorized admin on the child contract and the WASM must already be uploaded.
+
+### Upgrade history and rollback
+
+The coordinator keeps no record of earlier WASM hashes. `upgrade`,
+`upgrade_children` and `execute_child_upgrade` replace the code in place, and
+`execute_child_upgrade` deletes the queue entry once it has run. No getter
+returns a contract's previous hash, and there is no rollback action. The only
+on-chain trace of past upgrades is the event stream: `AdminContractUpgraded`,
+`ChildContractUpgraded` and `ChildUpgradeExecuted` all carry the new hash.
+Operators who may need to roll back should record each hash before upgrading.
+To roll back, upgrade again with the previous hash using the same functions,
+for example `queue_child_upgrade` so the rollback goes through the veto window.
