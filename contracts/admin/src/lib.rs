@@ -3214,4 +3214,37 @@ mod test {
             Err(Ok(Error::UpgradeVetoed))
         );
     }
+
+    // Issue #1029: baseline for scheduled maintenance pauses. A pause cannot
+    // be scheduled in advance today: `emergency_pause_all` with
+    // `IncidentReason::Maintenance` pauses every child at the time of the
+    // call, and the incident log records that same timestamp.
+    #[test]
+    fn test_maintenance_pause_takes_effect_immediately() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        set_time(&env, 5_000);
+        let (client, _, pauser, _, _, _) = setup_initialized(&env);
+        assert_eq!(all_paused(&env, &client), [false; 3]);
+
+        client.emergency_pause_all(
+            &pauser,
+            &String::from_str(&env, "planned maintenance"),
+            &Some(PAUSE_SECONDS),
+            &IncidentReason::Maintenance,
+        );
+
+        assert_eq!(all_paused(&env, &client), [true; 3]);
+        assert_eq!(
+            client.get_emergency_pause_expiry(),
+            Some(5_000 + PAUSE_SECONDS)
+        );
+        assert_eq!(
+            client.get_incident_count_by_reason(&IncidentReason::Maintenance),
+            1
+        );
+        let entry = client.get_incident_log(&0, &1).get(0).unwrap();
+        assert_eq!(entry.action, IncidentAction::PauseAll);
+        assert_eq!(entry.at, 5_000);
+    }
 }
