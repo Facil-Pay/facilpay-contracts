@@ -7716,3 +7716,40 @@ fn test_recurring_billing_blocked_when_merchant_paused_mid_cycle() {
     assert_eq!(sub.status, SubscriptionStatus::Active);
     assert_eq!(sub.payment_count, 1);
 }
+
+// Issue #972: baseline for a date-range query over a customer's payments.
+// `get_payments_by_customer` lists payments in creation order and each
+// payment's `created_at` is the ledger time at creation, so `created_at`
+// never decreases across the list.
+#[test]
+fn test_get_payments_by_customer_records_created_at_in_creation_order() {
+    let env = Env::default();
+    let contract_id = env.register(PaymentContract, ());
+    let client = PaymentContractClient::new(&env, &contract_id);
+
+    let customer = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+
+    env.mock_all_auths();
+
+    let timestamps = [1_000u64, 2_000u64, 3_000u64];
+    for ts in timestamps.iter() {
+        env.ledger().set_timestamp(*ts);
+        client.create_payment(
+            &customer,
+            &merchant,
+            &100,
+            &token,
+            &Currency::USDC,
+            &0,
+            &String::from_str(&env, ""),
+        );
+    }
+
+    let payments = client.get_payments_by_customer(&customer, &10, &0);
+    assert_eq!(payments.len(), 3);
+    for (i, ts) in timestamps.iter().enumerate() {
+        assert_eq!(payments.get(i as u32).unwrap().created_at, *ts);
+    }
+}

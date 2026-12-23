@@ -123,7 +123,8 @@ fn mrr_follows_quantity_and_price_changes_at_renewal() {
     assert_eq!(recomputed_mrr(&f, &[sub], &token), 300);
 
     // The accepted price is applied when the next renewal is charged.
-    f.client.propose_subscription_price(&f.merchant, &sub, &500, &0);
+    f.client
+        .propose_subscription_price(&f.merchant, &sub, &500, &0);
     f.client.accept_subscription_price(&f.customer, &sub);
     assert_eq!(mrr(&f, &token), 300);
 

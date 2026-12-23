@@ -2,7 +2,9 @@
 //! Tests for #975: merchant-issued service credits on subscriptions.
 
 use super::*;
-use soroban_sdk::{testutils::Address as _, testutils::Ledger, token, Address, Env, String, Symbol};
+use soroban_sdk::{
+    testutils::Address as _, testutils::Ledger, token, Address, Env, String, Symbol,
+};
 
 struct Fixture<'a> {
     client: PaymentContractClient<'a>,

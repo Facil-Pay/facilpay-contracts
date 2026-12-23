@@ -631,6 +631,7 @@ fn test_set_default_refund_policy_by_admin_succeeds() {
         created_at: env.ledger().timestamp(),
         updated_at: env.ledger().timestamp(),
         default_window_seconds: 30 * 24 * 60 * 60,
+        terms_hash: None,
     };
 
     client.set_default_refund_policy(&admin, &policy);
@@ -666,6 +667,7 @@ fn test_set_default_refund_policy_by_non_admin_fails() {
         created_at: env.ledger().timestamp(),
         updated_at: env.ledger().timestamp(),
         default_window_seconds: 30 * 24 * 60 * 60,
+        terms_hash: None,
     };
 
     // attacker != stored admin → should panic with Unauthorized
@@ -731,6 +733,7 @@ fn test_request_refund_uses_global_default_when_no_merchant_policy() {
         created_at: env.ledger().timestamp(),
         updated_at: env.ledger().timestamp(),
         default_window_seconds: 30 * 24 * 60 * 60,
+        terms_hash: None,
     };
     client.set_default_refund_policy(&admin, &default_policy);
     client.set_requires_admin_approval(&admin, &false);
@@ -832,6 +835,7 @@ fn test_default_policy_change_does_not_affect_pending_refunds() {
         created_at: env.ledger().timestamp(),
         updated_at: env.ledger().timestamp(),
         default_window_seconds: 30 * 24 * 60 * 60,
+        terms_hash: None,
     };
     client.set_default_refund_policy(&admin, &new_default);
     client.set_requires_admin_approval(&admin, &false);

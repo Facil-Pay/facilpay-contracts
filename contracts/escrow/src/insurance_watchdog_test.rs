@@ -363,7 +363,10 @@ fn test_claim_window_runs_from_close_time() {
     resolve_for_customer(&s, escrow_id);
 
     let deadline = closed_at + CLAIM_WINDOW;
-    assert_eq!(s.client.get_insurance_claim_deadline(&escrow_id), Some(deadline));
+    assert_eq!(
+        s.client.get_insurance_claim_deadline(&escrow_id),
+        Some(deadline)
+    );
 
     // The deadline is inclusive.
     set_time(&s, deadline);

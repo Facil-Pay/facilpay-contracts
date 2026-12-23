@@ -623,6 +623,8 @@ stellar contract invoke --id <REFUND_CONTRACT_ID> --source <ADMIN_SECRET> --netw
 - `process_refund_batch()` — Processes multiple approved refunds in a single batch.
 - `batch_reject_refunds()` — Batch rejects multiple refunds.
 
+These functions act on refunds that already exist. There is no batch entry point for creating refund requests: `request_refund()` takes a single `payment_id`, so a refund covering several payments needs one `request_refund()` call per payment. Each call runs its own checks (pause state, supported tokens, non-refundable reasons, the single-open-request rule, rate limits, cooldowns and policy limits) and returns its own refund ID.
+
 ### Cross-Contract
 
 - `set_payment_contract_address()` — Admin sets the payment contract address for cross-contract calls.
@@ -1041,6 +1043,8 @@ client.enforce_processing_deadline(&customer, &refund_id);
 - `submit_refund_evidence()` — Customer or merchant submits evidence for a refund dispute.
 - `get_refund_evidence()` — Gets evidence submitted by a specific party.
 - `get_all_refund_evidence()` — Gets all evidence entries for a refund dispute.
+
+Evidence is optional for every `RefundReasonCode`. `request_refund()` takes no evidence hash and does not check for evidence, so a refund can be created and decided with no evidence at all. Evidence is added afterwards with `submit_refund_evidence()`: the refund's customer and merchant can each submit one SHA-256 `evidence_hash`. It is stored as a `RefundEvidence` entry (`refund_id`, `submitter`, `evidence_hash`, `submitted_at`), separately from the `Refund` record. A second submission from the same party fails with `EvidenceAlreadySubmitted`.
 
 ### Refund Messages
 
@@ -1704,6 +1708,89 @@ pub struct ArbitrationStake {
 
 - `get_arbitration_stake_config()` — Returns the active `Option<ArbitrationStakeConfig>`.
 
+## 🧾 Voucher Redemption History
+
+Every redemption is recorded per voucher, so customers can see where a balance went.
+
+| Function | Parameters | Returns |
+|---|---|---|
+| `get_voucher_redemptions` | `voucher_id: u64, offset: u32, limit: u32` | `Vec<VoucherRedemption>`, oldest first |
+| `get_voucher_redemption_count` | `voucher_id: u64` | `u64`: total redemptions ever recorded |
+| `redeem_voucher_amount_for_payment` | `customer: Address, voucher_id: u64, amount: i128, payment_id: u64` | remaining balance (`i128`) |
+
+```rust
+pub struct VoucherRedemption {
+    pub voucher_id: u64,
+    pub amount: i128,
+    pub remaining_balance: i128,
+    pub timestamp: u64,
+    pub payment_id: Option<u64>, // None for redeem_voucher_amount
+}
+```
+
+- `redeem_refund_voucher`, `redeem_voucher_amount` and `redeem_voucher_amount_for_payment` each add an entry.
+- History is bounded: the 20 most recent redemptions are kept per voucher (older ones are overwritten). `offset` counts from the oldest retained entry; `limit` is capped at 20.
+- History is keyed by voucher ID. A merged voucher starts an empty history; the consumed source vouchers keep theirs.
+- `redeem_voucher_amount_for_payment` behaves like `redeem_voucher_amount` (same errors, emits `VoucherAmountRedeemed`) and records the payment ID.
+- **Errors:** `get_voucher_redemptions` returns `VoucherNotFound` (52) for an unknown voucher.
+
+## ⏳ Reserve Withdrawal Notice Period
+
+An admin can require notice before a merchant takes money out of its refund reserve, so a reserve can't be emptied right before a wave of refunds.
+
+| Function | Parameters | Notes |
+|---|---|---|
+| `set_reserve_withdrawal_notice` | `admin: Address, seconds: u64` | Admin-only. `0` (default) turns the notice off. |
+| `get_reserve_withdrawal_notice` | — | `u64` seconds |
+| `request_reserve_withdrawal` | `merchant: Address, token: Address, amount: i128` | Merchant auth. Returns the withdrawal ID. |
+| `execute_reserve_withdrawal` | `merchant: Address, withdrawal_id: u64` | Merchant auth, after `executable_at`. Returns the new reserve balance. |
+| `cancel_reserve_withdrawal` | `merchant: Address, withdrawal_id: u64` | Merchant auth. |
+| `get_reserve_withdrawal` | `withdrawal_id: u64` | `Option<ReserveWithdrawalRequest>` (pending only) |
+| `get_pending_reserve_withdrawals` | `merchant: Address, token: Address` | Sum of pending requests |
+| `get_available_refund_reserve` | `merchant: Address, token: Address` | Balance less pending requests, the minimum and locked third-party funds |
+
+- `executable_at = requested_at + notice`, fixed when the request is made.
+- Pending amounts stay in the reserve (they can still fund refunds) but do not count toward the available balance for new requests or for `withdraw_refund_reserve`.
+- While the notice is non-zero, `withdraw_refund_reserve` is refused.
+- At execution the reserve is checked again against its current balance, minimum and locked funds.
+- **Errors:** `ReserveWithdrawalNoticeRequired` (105), `ReserveWithdrawalNotFound` (106), `ReserveWithdrawalNotReady` (107), plus the existing `InvalidAmount` (1), `Unauthorized` (3), `InsufficientRefundReserve` (67), `ReserveBelowMinimum` (68), `ThirdPartyReserveLocked` (99).
+- **Events:** `ReserveWithdrawalNoticeSet { seconds }`, `ReserveWithdrawalRequested { withdrawal_id, merchant, token, amount, executable_at }`, `ReserveWithdrawalExecuted { withdrawal_id, merchant, token, amount, new_balance }` (plus the existing `RefundReserveWithdrawn`), `ReserveWithdrawalCancelled { withdrawal_id, merchant, token, amount }`.
+
+## 📜 Refund Policy Terms Hash
+
+`RefundPolicy` has an optional `terms_hash: Option<BytesN<32>>` that links the numeric rules to the human-readable terms shown to customers. It is stored in each `RefundPolicyVersion` and returned by `get_refund_policy` and `get_effective_refund_policy`.
+
+| Function | Parameters | Returns |
+|---|---|---|
+| `set_refund_policy_terms_hash` | `merchant: Address, terms_hash: Option<BytesN<32>>` | `u32`: the policy version after the call |
+
+- Merchant auth. Setting a different hash (or clearing it with `None`) writes a new policy version; setting the hash already in place writes nothing and returns the current version.
+- `set_refund_policy`, scheduled policy changes and template application keep the existing hash.
+- **Errors:** `PolicyNotFound` (13) if the merchant has no policy.
+- **Events:** `RefundPolicyTermsHashSet { merchant, terms_hash, version }`.
+
+## ⛔ Per-Merchant Refund Pause
+
+Lets the admin stop new refund requests for one merchant (e.g. while offboarding it) without pausing the whole contract.
+
+| Function | Parameters | Notes |
+|---|---|---|
+| `pause_merchant_refunds` | `admin: Address, merchant: Address, reason_code: u32` | Admin-only |
+| `unpause_merchant_refunds` | `admin: Address, merchant: Address` | Admin-only |
+| `get_merchant_refund_pause_state` | `merchant: Address` | `Option<MerchantRefundPause { reason_code, paused_at, paused_by }>` |
+
+- While paused, `request_refund` for that merchant fails with `MerchantRefundsPaused`. Refunds already requested continue through approval, arbitration and processing.
+- **Errors:** `MerchantRefundsPaused` (108), `MerchantRefundsAlreadyPaused` (109), `MerchantRefundsNotPaused` (110), `Unauthorized` (3).
+- **Events:** `MerchantRefundPaused { merchant, reason_code, paused_by }`, `MerchantRefundUnpaused { merchant, reason_code, unpaused_by }` (carries the reason code the pause was placed with).
+
 ## 🔗 Links
 
 - [Root README](../../README.md)
+
+## Solvency
+
+### `get_token_liabilities(token) -> i128`
+
+Read-only. Returns what the contract records as owed in `token`: the sum of every merchant's refund reserve in `token`, plus slashed arbitrator bonds held for the treasury in `token`. Used by the admin coordinator's `check_solvency`. No errors, no events.
+
+The per-token reserve total (`RefundExtKey::TotalRefundReserve(token)`) is kept in step by every reserve deposit, withdrawal and debit. A reserve last changed before this total was introduced is counted from its next change onward.
